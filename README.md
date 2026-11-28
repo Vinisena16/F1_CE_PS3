@@ -325,6 +325,7 @@ are kept on a Deck too.
 | `F1CE_CACHE_DIR=<dir>` | shader cache folder instead of `shader_cache/` next to the executable (set by the Linux launcher: the AppImage is read-only) |
 | `F1CE_NO_LOG=1` | no `f1ce_recomp.log` (launcher: "No log file"); info lines are dropped before formatting, warnings and errors still go to the console |
 | `F1CE_PM_NATIVE=0` | runs the job manager policy module's functions as SPU code instead of their native versions (`runtime/spu_pm.cpp`) |
+| `F1CE_GEOM_QUEUE_X=<1-6>` | room of the frame job queues w0 / w1 / w2, times the game's (default 4; the w0 job descriptor pool gets 16x; 1 = the game's own buffers, which car LOD 0 overflowed in a full field and when leaving the director replay: freezes, `runtime/hle_geom.cpp`) |
 | `F1CE_GEOM_HLE=0` | the geometry jobs of workloads w1 / w2 run through the SPURS job manager again (default: taken from their queues by the SPU workers and run without it, `runtime/hle_geom.cpp`, GEOMETRY_JOB.md) |
 | `F1CE_GEOM_NJ=0` | no native geometry job: the job's own transform and cull run (default: computed natively for the common mesh pieces, `runtime/geom_native_job.cpp`; `=2` also runs every 16th job twice and compares the outputs) |
 | `F1CE_GEOM_SK=0` | skinned mesh pieces (drivers, pit crew) run the job's own command handlers (default: native skinning, vertex decode and output, `runtime/geom_skin_job.cpp`; `F1CE_GEOM_SK_CHECK=1` compares every native handler with the SPU one) |

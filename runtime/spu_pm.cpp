@@ -26,7 +26,8 @@
 #include <map>
 #include <mutex>
 
-bool g_pm_native = !(getenv("F1CE_PM_NATIVE") && atoi(getenv("F1CE_PM_NATIVE")) == 0);
+extern u32 g_geom_queue[2], g_w0_queue;   // hle_geom.cpp: the w1 / w2 queues (F1CE_GEOM_DUMP), the w0 queue (joblist log)
+bool g_pm_native =!(getenv("F1CE_PM_NATIVE") && atoi(getenv("F1CE_PM_NATIVE")) == 0);
 static const int g_pm_check = getenv("F1CE_PM_CHECK") ? atoi(getenv("F1CE_PM_CHECK")) : 0;
 int g_native_check = getenv("F1CE_NATIVE_CHECK") ? atoi(getenv("F1CE_NATIVE_CHECK")) : 0;   // (spu_native_check below)
 // diagnostics (SPURS report): job queue entries the grab passed over as skips (kind 3), and the longest run of them
@@ -77,7 +78,7 @@ static bool taken_open(Taken& e, u64 key, u64 now) {
 }
 void joblist_w0_event(char kind, u32 idx, u32 spu, u32 a, u32 b);   // hle_joblist.cpp (F1CE_JOBLIST_LOG)
 static void inflight_add(u32 q, u32 idx) {
-    if (q == 0x10410D80) joblist_w0_event('G', idx, 0, 0, 0);
+    if (q == g_w0_queue) joblist_w0_event('G', idx, 0, 0, 0);
     const u64 v = (u64)q << 32 | idx, now = time_usec();
     for (int pass = 0; pass < 2; pass++)
         for (auto& e : g_taken) {
@@ -97,7 +98,7 @@ static void inflight_add(u32 q, u32 idx) {
 void spu_pm_job_end(const SPUThread& t) {
     const u32 info = 0x1430 + (t.ls32(0x12E0) & 3) * 32;
     const u64 v = (u64)t.ls32(info) << 32 | (t.ls32(info + 8) & 0xFFFF);
-    if ((u32)(v >> 32) == 0x10410D80) joblist_w0_event('E', (u32)v, t.id, 0, 0);
+    if ((u32)(v >> 32) == g_w0_queue) joblist_w0_event('E', (u32)v, t.id, 0, 0);
     for (auto& e : g_taken)
         if (e.key.load(std::memory_order_acquire) == v) { e.ended.store(true, std::memory_order_release); return; }
 }
@@ -903,7 +904,7 @@ bool Pm::grab() {
         set_r3(e0, e1, 0, h);
         inflight_add(ea, h);
         static const int geom_dump = getenv("F1CE_GEOM_DUMP") ? atoi(getenv("F1CE_GEOM_DUMP")) : 0;
-        if (geom_dump && (ea == 0x10C15100 || ea == 0x10C29100)) {   // debug: job descriptors of w1/w2
+        if (geom_dump && (ea == g_geom_queue[0] || ea == g_geom_queue[1])) {   // debug: job descriptors of w1/w2
             static std::atomic<int> dumped{0};
             static const u64 t0 = time_usec();
             {   // every binary seen in the queue, once

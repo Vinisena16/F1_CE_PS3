@@ -45,7 +45,7 @@
 #include <vector>
 
 extern u64 g_rsx_idle_us;   // hle_gcm.cpp: time the FIFO reader waited for commands (profiling)
-bool gfx_skip_program(u64 fh);   // hle_gfxopts.cpp: draws left out (motion blur off: its plain copy pass)
+bool gfx_skip_program(u64 fh, bool blend);   // hle_gfxopts.cpp: draws left out (motion blur off: its plain copy pass)
 namespace rsx {
 namespace vk {
 void zpass_service();
@@ -1858,7 +1858,7 @@ void draw(bool indexed) {
         memcpy(g_dyn.set0, dyn, sizeof(dyn));
     }
     static const u64 skip_fp = getenv("F1CE_SKIP_FP") ? strtoull(getenv("F1CE_SKIP_FP"), nullptr, 16) : 0;   // debug: one program's draws left out
-    if ((skip_fp && (p->fh & 0xFFFFFFFFFFFFull) == skip_fp) || gfx_skip_program(p->fh)) return;   // (hle_gfxopts.cpp)
+    if ((skip_fp && (p->fh & 0xFFFFFFFFFFFFull) == skip_fp) || gfx_skip_program(p->fh, reg(0x0310) & 1)) return;   // (hle_gfxopts.cpp)
     if (g_draw_prof) {
         const u64 lab = 1ull << 63 | (u64)(p->vs_id & 0x7FFF) << 48 | (p->fh & 0xFFFFFFFFFFFFull);
         Slot& sl = g_slots[g_slot];

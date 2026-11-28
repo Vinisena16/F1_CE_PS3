@@ -19,6 +19,7 @@
 #include "spu.h"
 
 extern std::atomic<int> g_worker_wid[8];   // hle_spurs.cpp: workload each SPU worker runs
+extern u32 g_geom_queue[2], g_w0_queue;     // hle_geom.cpp: the w1 / w2 queues, the w0 queue
 
 namespace {
 struct Ev {
@@ -71,7 +72,7 @@ void print_cycle(u32 q, const Timeline& t) {
     print_events(q, t.ev, t.t0, "current");
 }
 
-int tl_index(u32 q) { return q == 0x10C15100 ? 0 : q == 0x10C29100 ? 1 : q == 0x10410D80 ? 2 : -1; }
+int tl_index(u32 q) { return q == g_geom_queue[0] ? 0 : q == g_geom_queue[1] ? 1 : q == g_w0_queue ? 2 : -1; }
 
 void tl_add(u32 q, char src, char kind, u32 idx, u32 count, u32 who, u32 tid = 0, u32 caller = 0) {
     const int i = tl_index(q);
@@ -185,15 +186,14 @@ void joblist_pad(PPUContext& c) { if (enabled()) record(c, (u32)c.r[4], 'P', 1);
 // entry written at or below the consumers' head is logged (the job manager has passed it: it never runs).
 void joblist_spu_write(const char* who, u32 pc, u32 ea, const u8* data, u32 size, const u8* ls) {
     if (!enabled()) return;
-    if (ea <= 0x10410D80 && ea + size >= 0x10410DA0) {   // the w0 queue line: head and SPU halfwords after the write
-        const u8* p = data + (0x10410D90 - ea);
+    if (ea <= g_w0_queue && ea + size >= g_w0_queue + 0x20) {   // the w0 queue line: head and SPU halfwords after the write
+        const u8* p = data + (g_w0_queue + 0x10 - ea);
         auto w = [&](int o) { return (u32)p[o] << 24 | p[o + 1] << 16 | p[o + 2] << 8 | p[o + 3]; };
         void joblist_w0_event(char, u32, u32, u32, u32);
-        if (memcmp(p, gmem(0x10410D90), 16)) joblist_w0_event('H', w(12), w(8), w(0), w(4));
+        if (memcmp(p, gmem(g_w0_queue + 0x10), 16)) joblist_w0_event('H', w(12), w(8), w(0), w(4));
     }
-    static const u32 queues[3] = {0x10C15100, 0x10C29100, 0x10410D80};
-    for (u32 q : queues) {
-        const u32 lo = q + 0x20, hi = q + 0x20 + 8 * (q == 0x10410D80 ? 0x7FC : 0x27FC);
+    for (u32 q : {g_geom_queue[0], g_geom_queue[1], g_w0_queue}) {
+        const u32 lo = q + 0x20, hi = q + 0x20 + 8 * ld32(q + 0x0C);
         if (ea + size <= lo || ea >= hi) continue;
         const u32 head = ld16(q + 0x12), top = ld16(q + 0x10);
         static std::atomic<u64> writes{0}, behind{0}, window{0};
@@ -234,9 +234,9 @@ void joblist_dump_current() {
     std::lock_guard lk(g_tl_m);
     if (done) return;
     done = true;
-    print_cycle(0x10C15100, g_tl[0]);
-    print_cycle(0x10C29100, g_tl[1]);
-    print_cycle(0x10410D80, g_tl[2]);
+    print_cycle(g_geom_queue[0], g_tl[0]);
+    print_cycle(g_geom_queue[1], g_tl[1]);
+    print_cycle(g_w0_queue, g_tl[2]);
     extern void print_drains_fwd();
     print_drains_fwd();
     extern void joblist_w0_print();
@@ -256,7 +256,7 @@ void joblist_compact(PPUContext& c) {
 // probes: 0x489cb8 (fn 0x489c90: the wait for the w0 queue to drain returned), 0x48aca8 (fn 0x48ac34: the wait for the
 // previous frame list returned); marked in both frame lists' timelines
 static void mark_both(char kind, u32 lr) {
-    for (u32 q : {0x10C15100u, 0x10C29100u}) tl_add(q, 'P', kind, 9999, 1, lr, t_self ? t_self->id : 0, ld16(q + 0x10));
+    for (u32 q : {g_geom_queue[0], g_geom_queue[1]}) tl_add(q, 'P', kind, 9999, 1, lr, t_self ? t_self->id : 0, ld16(q + 0x10));
 }
 // snapshots at the last drain returns: the w0 queue's header and each worker's workload and PM slot infos
 struct DrainSnap { u64 t; u32 hdr[8]; int wid[6]; u32 slot[6][3][4]; u32 cur[6]; };
@@ -267,10 +267,10 @@ void joblist_w0_drained(PPUContext&) {
     if (!enabled()) return;
     mark_both('D', 0x489CB8);
     extern void joblist_w0_event(char, u32, u32, u32, u32);
-    joblist_w0_event('D', ld16(0x10410D80 + 0x12), 9, ld32(0x10410D80 + 0x10), ld32(0x10410D80 + 0x1C));
+    joblist_w0_event('D', ld16(g_w0_queue + 0x12), 9, ld32(g_w0_queue + 0x10), ld32(g_w0_queue + 0x1C));
     DrainSnap& d = g_drain[g_drain_pos++ % 4];
     d.t = time_usec();
-    for (int k = 0; k < 8; k++) d.hdr[k] = ld32(0x10410D80 + 0x10 + 4 * k);
+    for (int k = 0; k < 8; k++) d.hdr[k] = ld32(g_w0_queue + 0x10 + 4 * k);
     for (u32 k = 0; k < 6; k++) {
         d.wid[k] = g_worker_wid[k].load();
         SPUThread* t = spurs_worker_spu(k);
@@ -299,7 +299,7 @@ void joblist_push(PPUContext& c) {
     const u32 obj = (u32)c.r[4];
     if (!mem::readable(obj, 8)) return;
     const u32 q = ld32(obj + 4);
-    if (q == 0x10410D80) tl_add(q, 'P', 'J', 9000 + ld16(q + 0x10), 1, (u32)c.lr, t_self ? t_self->id : 0, 0);
+    if (q == g_w0_queue) tl_add(q, 'P', 'J', 9000 + ld16(q + 0x10), 1, (u32)c.lr, t_self ? t_self->id : 0, 0);
 }
 
 // ring of w0 events (F1CE_JOBLIST_LOG): native grabs (G), job service ends (E), drain returns (D), compactions (C),

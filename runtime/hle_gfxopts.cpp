@@ -59,10 +59,12 @@ void stf(u32 ea, float v) { st32(ea, std::bit_cast<u32>(v)); }
 // With motion blur off the game still draws its full-screen pass, as a plain copy (0x4475AC) of the resolved scene
 // (02190000 in the race) back into the antialiased target with the same 10-tap shader: no visible change, but ~0.8 ms
 // of GPU time a frame on a 5600G (2.6 ms on a Steam Deck) plus the target's MSAA resolves that feed it. The renderers
-// leave its draws out (state changes still applied) when this returns true for the program's hash (hash_fp of its
-// code, low 48 bits; the same game data everywhere).
-bool gfx_skip_program(u64 fh) {
-    return g_no_motion_blur && (fh & 0xFFFFFFFFFFFFull) == 0xAAA398817194ull;
+// leave its draw out (state changes still applied) when this returns true for the program's hash (hash_fp of its
+// code, low 48 bits; the same game data everywhere). Only the unblended draw: the game draws the same program again
+// later in the frame with alpha blending, compositing the layer drawn into 02190000 after the copy (the dynamic
+// shadows among it) back onto the scene; leaving that one out too lost the shadows.
+bool gfx_skip_program(u64 fh, bool blend) {
+    return g_no_motion_blur && !blend && (fh & 0xFFFFFFFFFFFFull) == 0xAAA398817194ull;
 }
 
 // 0x447704: Post Effects -> Motion Blur.Enable

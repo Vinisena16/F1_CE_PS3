@@ -1,4 +1,4 @@
-// HLE: the frame job lists of workloads w1 / w2 (queues 0x10C15100 / 0x10C29100, the geometry job 0x100A1280) run
+// HLE: the frame job lists of workloads w1 / w2 (queues g_geom_queue, the geometry job 0x100A1280) run
 // without the SPURS policy module (on by default, F1CE_GEOM_HLE=0: the job manager as before; GEOMETRY_HLE_HANDOFF.md
 // step 1). The SPU worker that the scheduler gives the workload (hle_spurs.cpp, same rules as before) takes the jobs
 // straight from the queue and runs each on a private SPU of its thread: the job's own code (generated / translated as
@@ -47,6 +47,7 @@ extern thread_local std::atomic<u32>* t_spu_pc_hist;   // spu.cpp
 extern thread_local bool t_geom_list_dead;
 extern thread_local u32 t_geom_list_kept;
 extern bool g_geom_op_prof;   // below (F1CE_GEOM_OP_PROF)
+extern u32 g_geom_queue[2];   // below: the w1 / w2 queues
 void geom_op_prof(u32 handler, u64 tsc);
 
 // debug (F1CE_GEOM_SNAP=<n>): for n jobs after 20 s of jobs, files snap_<job>_<where>.bin in the run directory with the
@@ -623,7 +624,7 @@ struct Pool {
         static std::map<std::string, u64> count;
         static u64 total = 0, next = time_usec() + 10000000;
         std::lock_guard lk(m);
-        count[(queue == 0x10C15100 ? "w1:" : "w2:") + key]++;
+        count[(queue == g_geom_queue[0] ? "w1:" : "w2:") + key]++;
         total++;
         if (time_usec() < next) return;
         next = time_usec() + 10000000;
@@ -970,8 +971,54 @@ struct Pool {
 
 }  // namespace
 
+// More room for the frame's jobs. The game's job buffers live in its data, back to back, and nothing checks their ends:
+//   w1 / w2 queues 0x10C15100 / 0x10C29100, 0x14000 bytes (0x27FC entries); w2's is followed by the w0 list object
+//   w0 queue 0x10410D80, 0x4000 bytes (0x7FC entries); w0 job descriptors 0x103F0D80, 0x20000 bytes just before it
+// With every car at its level of detail 0 (F1CE_CAR_LOD=0) a full field fills the w1 / w2 queues to ~98%. A heavy race
+// frame ran past w2's end and overwrote the w0 list's queue pointer: its wait (fn 0x55127c) polled a garbage queue
+// forever (Hockenheim, 2026-11-28). Leaving the director replay for the menu needed 1457 w0 jobs (a race frame ~490):
+// the descriptor pool (910 of 0x90 bytes) ran into the w0 queue's header, and the frame end's w0 wait never returned.
+// The game and the PM read a queue's capacity from the queue (+0x0C) and its list (+8), both set from the size given
+// to the setup 0x551FC4 (r3 = list, r4 = queue, r5 = bytes); the pool is a bump allocator set up by 0x54FEF0 (r3 =
+// allocator, r4 = base, r5 = bytes) and reset to its base every frame. These hooks hand both setups bigger blocks on the
+// HLE heap: queues 4x, the pool 16x (more descriptors than the w0 queue has entries). Each block is allocated once and
+// given again to later setups. F1CE_GEOM_QUEUE_X=1: the game's own buffers; 2-6: the queues' factor.
+u32 g_geom_queue[2] = {0x10C15100, 0x10C29100}, g_w0_queue = 0x10410D80;
+namespace {
+const u32 g_queue_x = getenv("F1CE_GEOM_QUEUE_X") ? std::clamp(atoi(getenv("F1CE_GEOM_QUEUE_X")), 1, 6) : 4;
+u32 bigger_block(int i, const char* what, u32 old, u32 bytes, u32 new_bytes) {
+    static u32 blocks[4] = {};
+    if (!blocks[i]) {
+        blocks[i] = mem::alloc(new_bytes, 128);
+        LOG_I("geom: %s %08x -> %08x, %x bytes (was %x)", what, old, blocks[i], new_bytes, bytes);
+    }
+    return blocks[i];
+}
+}  // namespace
+bool job_queue_hook(PPUContext& c) {   // 0x551FC4
+    static const struct { u32 q, bytes; const char* name; } queues[3] = {
+        {0x10C15100, 0x14000, "w1 queue"}, {0x10C29100, 0x14000, "w2 queue"}, {0x10410D80, 0x4000, "w0 queue"}};
+    if (g_queue_x == 1) return false;
+    for (int i = 0; i < 3; i++) {
+        if ((u32)c.r[4] != queues[i].q || (u32)c.r[5] != queues[i].bytes) continue;
+        const u32 bytes = queues[i].bytes * g_queue_x;   // (at most 0xEFFC entries: the PM's halfword indices stay below 0xFFFF)
+        const u32 q = bigger_block(i, queues[i].name, queues[i].q, queues[i].bytes, bytes);
+        (i < 2 ? g_geom_queue[i] : g_w0_queue) = q;
+        c.r[4] = q;
+        c.r[5] = bytes;
+        break;
+    }
+    return false;
+}
+bool job_pool_hook(PPUContext& c) {   // 0x54FEF0
+    if (g_queue_x == 1 || (u32)c.r[4] != 0x103F0D80 || (u32)c.r[5] != 0x20000) return false;
+    c.r[4] = bigger_block(3, "w0 job descriptors", 0x103F0D80, 0x20000, 0x200000);
+    c.r[5] = 0x200000;
+    return false;
+}
+
 // hle_spurs.cpp: a workload added with this argument (its queue line) runs here instead of its policy module
-bool geom_hle_claims(u32 queue) { return g_on && (queue == 0x10C15100 || queue == 0x10C29100); }
+bool geom_hle_claims(u32 queue) { return g_on && (queue == g_geom_queue[0] || queue == g_geom_queue[1]); }
 bool (*g_geom_nj_handler)(SPUThread& s, u32 handler) = nullptr;   // spu_ops.h spu_fast_cmdlist
 bool (*g_geom_nj_list)(SPUThread& s) = nullptr;
 void geom_hle_add(u32 spurs, u32 wid, u32 queue) {
