@@ -3,7 +3,8 @@
   python tools/content_manager.py [<launcher folder> [<pack> [<tab> [<team id>]]]]
 
 The launcher folder holds MODS/ (season packs) and PLAYER_HELMETS/ (helmet packs) and f1ce_launcher.ini, whose
-[game] path is the default game folder. Settings are kept in content_manager.ini in the launcher folder.
+[game] path is the default game folder. Settings are kept in content_manager.ini in the launcher folder; the last
+launcher folder is remembered per user (USER_CFG) and opened when none is given.
 Pack contents (see season_pack.py): edits are saved to the pack's files (DATABASE/entities.json, dynamics.json,
 points.txt, the PNGs); Build compiles them into the files the game loads. The original game files are only read.
 Each picture says where the game uses it: in game (the race car in races and time trials, from offline.wad), the
@@ -330,6 +331,8 @@ def blend_layer(dst, src, layer, w, h):
 # opaque above a straight bottom edge. Per pixel it is S - U * (255 - colour) / 255 (S: brightness, U: how much
 # team colour), found by fitting every original photo with the colour of its top right corner; the median over the
 # photos drops the drivers and cars, and the place every photo covers (behind the driver) is filled smoothly.
+USER_CFG = (Path(os.environ['APPDATA']) / 'F1CE' if os.environ.get('APPDATA') else
+            Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'f1ce') / 'content_manager.ini'
 BACKDROP_CACHE = 'content_manager_backdrop'     # .png (S, U, known, alpha) and .json (original colours), launcher folder
 
 
@@ -1323,6 +1326,7 @@ class App(tk.Tk):
             except configparser.Error:
                 game = ''
         self.game_var.set(game)
+        save_last_launcher_dir(d)
         self.refresh()
 
     def save_settings(self):
@@ -1974,8 +1978,29 @@ class App(tk.Tk):
         self.logbox.configure(state='disabled')
 
 
+def last_launcher_dir():
+    cfg = configparser.ConfigParser(interpolation=None)
+    try:
+        cfg.read(USER_CFG, encoding='utf-8')
+    except configparser.Error:
+        return None
+    d = cfg.get('paths', 'launcher', fallback='')
+    return Path(d) if d and Path(d).is_dir() else None
+
+
+def save_last_launcher_dir(d):
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg['paths'] = {'launcher': str(d)}
+    try:
+        USER_CFG.parent.mkdir(parents=True, exist_ok=True)
+        with open(USER_CFG, 'w', encoding='utf-8') as f:
+            cfg.write(f)
+    except OSError:
+        pass
+
+
 def main(argv):
-    app = App(argv[0] if argv else Path.cwd())
+    app = App(argv[0] if argv else last_launcher_dir() or Path.cwd())
     if len(argv) > 1:   # a pack to open: its folder name (season packs first)
         for kind, d in app.folders().items():
             iid = f'{kind}|{d / argv[1]}'
