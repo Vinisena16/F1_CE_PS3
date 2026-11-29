@@ -35,8 +35,9 @@ DRIVER_FIELDS = [('first_name', 'First name'), ('last_name', 'Last name'), ('sho
                  ('display_name', 'Display name'), ('abbreviation', 'Abbreviation'), ('car_number', 'Car number'),
                  ('nationality', 'Nationality'),
                  ('helmet_model', 'Helmet shape (0-2)'), ('helmet_vent', 'Helmet vent (0-5, -1 none)'),
-                 ('rating1', 'Rating 1'), ('rating2', 'Rating 2'), ('rating3', 'Rating 3'), ('rating4', 'Rating 4'),
-                 ('rating5', 'Rating 5'), ('rating6', 'Rating 6'), ('position_best', 'Expected position: best'),
+                 ('rating1', 'Braking point, traffic (1)'), ('rating2', 'Cornering speed (2)'),
+                 ('rating3', 'Racing line, traffic (3)'), ('rating4', 'Consistency, all errors (4)'),
+                 ('rating5', 'Braking power (5)'), ('rating6', 'Braking power, decisions (6)'), ('position_best', 'Expected position: best'),
                  ('position_typical', 'Expected position: typical'), ('position_worst', 'Expected position: worst'),
                  ('grid_pace', 'Quick Race grid pace (0-100, 50 = neutral)')]
 # the driver profile in the menus (texts: "1 (x 8)" = best result 1st, reached 8 times, "-" = none)
