@@ -81,7 +81,8 @@ struct RawRegion {
     u32 off = ~0u, bytes = 0;   // heap block
     u32 base_ea = 0, stride = 0, elem = 0, first = 0, count = 0;
     u64 hash = 0, checked_frame = ~0ull, last_frame = 0, seen_frame = 0, last_change = 0;
-    u64 sentinel = 0;   // sparse hash (one word per KB) taken with the last full hash of a large region; 0: none
+    u64 sentinel = 0;   // sparse hash (one word per 256 bytes) taken with the last full hash of a large region; 0: none
+    bool partial = false;   // a change was seen that the sparse words did not show: always checked in full
 };
 std::unordered_map<u64, RawRegion> g_raw_regions;
 // ~18000 lookups per frame over ~6500 regions (cleared when entries go)
@@ -219,20 +220,35 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                 bool small = re.count * stride <= 16384 && g_frame - re.last_change < 60;
                 if (small || re.checked_frame != g_frame) {
                     const u32 n = region_bytes(re.count), ea = base_ea + re.first * stride;
-                    // Meshes over 16 KB that have not changed for 60 frames: on 7 frames of 8 (staggered) only a word per 256 bytes
+                    // Meshes over 64 KB that have not changed for 60 frames: on 7 frames of 8 (staggered) only a word per 256 bytes
                     // is compared (the full checks read ~6 MB per frame, memory-bound); a mesh streamed into the buffer
                     // rewrites nearly every line, so the sparse words see it in the same frame, anything else within 8.
+                    // Not for buffers the CPU rewrites in part: the interface's vertices (51 KB buffers in video memory)
+                    // change a few quads on a screen change or a team switch in the garage, the sparse words missed that
+                    // and the menus drew old vertices for up to 7 frames (UI flashes, more often at 60 fps, where 60
+                    // frames are 1 s). Such a change, once seen, keeps a region on full checks (partial).
+                    static const u32 sparse_min = getenv("F1CE_VTX_SPARSE_MIN") ? (u32)atoi(getenv("F1CE_VTX_SPARSE_MIN")) : 65536;   // debug
                     bool sparse_ok = false;
-                    if (n > 16384 && re.sentinel && g_frame - re.last_change > 60 && (g_frame + (key >> 7)) % 8 != 0) {
+                    if (n > sparse_min && re.sentinel && !re.partial && g_frame - re.last_change > 60 && (g_frame + (key >> 7)) % 8 != 0) {
                         u64 th = prof_usec();
                         sparse_ok = (hash_range(gmem(ea), n, 256) | 1) == re.sentinel;
                         g_prof.t_hash += prof_usec() - th;
                         g_prof.hashed += n / 32;
+                        // debug (F1CE_STALE_CHECK=1): logs the changes the sparse words did not see (draws with old vertices)
+                        static const bool stale_check = getenv("F1CE_STALE_CHECK") != nullptr;
+                        static u32 stale_n = 0;
+                        if (stale_check && sparse_ok && hash_of(ea, n) != re.hash && stale_n++ < 100)
+                            LOG_W("stale check: vertex region %08x (%u bytes) changed, the sparse check missed it (frame %llu, last change %llu)",
+                                  ea, n, (unsigned long long)g_frame, (unsigned long long)re.last_change);
                     }
                     if (!sparse_ok) {
                         u64 h = hash_of(ea, n);
-                        if (h != re.hash) { upload(re.first, re.count); re.hash = h; g_prof.conv_changed += re.count; re.last_change = g_frame; }
-                        re.sentinel = n > 16384 ? hash_range(gmem(ea), n, 256) | 1 : 0;
+                        const u64 sentinel = n > 16384 ? hash_range(gmem(ea), n, 256) | 1 : 0;
+                        if (h != re.hash) {
+                            upload(re.first, re.count); re.hash = h; g_prof.conv_changed += re.count; re.last_change = g_frame;
+                            if (sentinel && sentinel == re.sentinel) re.partial = true;
+                        }
+                        re.sentinel = sentinel;
                     }
                     re.checked_frame = g_frame;
                 }
