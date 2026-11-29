@@ -213,6 +213,10 @@ std::vector<Option> make_options() {
     v.push_back(choice(GENERAL, "Player helmets", "F1CE_HELMET_PACK", {{"Original", nullptr}}, 0,
                        "The folders of PLAYER_HELMETS next to the launcher: your own helmet designs for the profile, "
                        "used with every season pack."));
+    v.push_back(toggle(GENERAL, "Unlock classic cars and Jerez", "F1CE_UNLOCK_ALL",
+                       "All the classic cars and the Jerez circuit in Time Trial, without winning the races, "
+                       "championships and medals that unlock them. Your save keeps its real progress: turn it off and "
+                       "they are locked again until won."));
     v.push_back(header(GENERAL, "Debug"));
     v.push_back(toggle(GENERAL, "No log file", "F1CE_NO_LOG",
                        "No f1ce_recomp.log. Keep it off when reporting a bug: the log is what tells what went wrong."));

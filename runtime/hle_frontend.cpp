@@ -455,6 +455,44 @@ function H.patchNavigation(env)
   print("F1CE: Quit Game added to the navigation bar (Main Menu only)")
 end
 
+-- "Unlock all classic cars and Jerez" (launcher: F1CE_UNLOCK_ALL). The menus ask game.reward_classiccar(n) (the
+-- unlockable classic cars, n = 1..4: team select, pre-race, garage, Records) and game.reward_circuit(1) (Jerez:
+-- circuit select, pre-race) whether a reward was earned; the answer is bits of the game state (+0x244 / +0x248,
+-- 0x1FBEE8 / 0x1FBD60) set by the reward screens. Only the question is answered here, nothing is written: the
+-- profile keeps its real progress and the reward screens still come when a reward is won. reward_circuit(2) is
+-- asked too (pre-race) and has no track behind it.
+-- game is a userdata whose functions are the fields of its metatable: they are replaced there (storing a field in
+-- game itself faults in the engine, outside Lua's error handling).
+if os.getenv("F1CE_UNLOCK_ALL") and type(getmetatable(game)) == "table" then
+  if F1CEUnlockAll == nil then
+    xmove("F1CEUnlockAll", {})
+  end
+  local U = F1CEUnlockAll
+  local mt = getmetatable(game)
+  local reward = rawget(mt, "reward_classiccar")
+  if reward ~= nil and reward ~= U.classic then
+    U.classic = function(n, set)
+      if set == nil then
+        return true
+      end
+      return reward(n, set)
+    end
+    rawset(mt, "reward_classiccar", U.classic)
+    print("F1CE: classic cars unlocked")
+  end
+  local rewardCircuit = rawget(mt, "reward_circuit")
+  if rewardCircuit ~= nil and rewardCircuit ~= U.circuit then
+    U.circuit = function(n, set)
+      if set == nil and n == 1 then
+        return true
+      end
+      return rewardCircuit(n, set)
+    end
+    rawset(mt, "reward_circuit", U.circuit)
+    print("F1CE: Jerez unlocked")
+  end
+end
+
 if gClassTextMenu ~= nil and Q.menuPatched ~= tostring(gClassTextMenu) then
   Q.menuPatched = tostring(gClassTextMenu)
   H.patchMenu(gClassTextMenu, true)
@@ -608,14 +646,24 @@ bool lua_os_exit_hook(PPUContext& c) {
 }
 
 // 0x5A8EF0 os.getenv (never called by the game's scripts): os.getenv("F1CE_SCENE3D") is true while the frame shown
-// is a 3D scene (garage, race, pause menus: >= 800 draws), where the patch keeps the button away
+// is a 3D scene (garage, race, pause menus: >= 800 draws), where the patch keeps the button away;
+// os.getenv("F1CE_UNLOCK_ALL") is the launcher option
 bool lua_os_getenv_hook(PPUContext& c) {
+    static const bool unlock_all = [] {
+        const char* e = getenv("F1CE_UNLOCK_ALL");
+        return e && *e && *e != '0';
+    }();
     const u32 L = (u32)c.r[3];
     const u32 s = (u32)call_code(c, kLuaToString, {L, 1});
-    if (!s || gstr(s, 64) != "F1CE_SCENE3D") return false;
+    if (!s) return false;
+    const std::string name = gstr(s, 64);
+    bool value;
+    if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
+    else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
+    else return false;
     const u32 top = ld32(L + 8);   // a C function always has room for its results
     st32(top, 1);                  // LUA_TBOOLEAN
-    st32(top + 4, rsx::g_last_frame_draws >= 800 ? 1 : 0);
+    st32(top + 4, value ? 1 : 0);
     st32(L + 8, top + 8);
     c.r[3] = 1;
     return true;
