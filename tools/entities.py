@@ -51,8 +51,9 @@ DRIVER_FIELDS = {
     23: ('i', 'helmet_icon_u'), 24: ('i', 'helmet_icon_v'),     # 25x25 helmet icon atlas U/V
     25: ('i', 'helmet_model'), 26: ('i', 'helmet_vent'),        # Animations/Driver/Helmet/Helmet<n>.sg, Vent<n>.sg (-1 none)
     27: ('f', 'height_m'), 28: ('i', 'car_number'), 29: ('i', 'order'),
-    # 0-100; the race copies them x 0.01 into the AI driver's skill block (0x104AD4: order 1 2 3 6 4 5, clamped to
-    # 0-1 by 0x1072A4, which also forms six pair terms 1 - (a + b) x k; rating 4 is in four of them)
+    # 0-100; the race copies them x 0.01 into the AI driver's skill block (0x104AD4), where pairs of them size six
+    # random driving errors (runtime/ai_skill.cpp): 1+4 braking point, 1+3 room around other cars, 2+4 corner speed
+    # (the one that sets the pace), 3+4 line offset, 4+6 a decision margin, 5+6 braking deceleration. Lower = slower
     30: ('f', 'rating1'), 31: ('f', 'rating2'), 32: ('f', 'rating3'), 33: ('f', 'rating4'), 34: ('f', 'rating5'),
     35: ('f', 'rating6'),
     # finishing positions the driver is expected to reach, best / typical / worst (Alonso 1 / 2.75 / 6, Monteiro

@@ -35,8 +35,11 @@ DRIVER_FIELDS = [('first_name', 'First name'), ('last_name', 'Last name'), ('sho
                  ('display_name', 'Display name'), ('abbreviation', 'Abbreviation'), ('car_number', 'Car number'),
                  ('nationality', 'Nationality'),
                  ('helmet_model', 'Helmet shape (0-2)'), ('helmet_vent', 'Helmet vent (0-5, -1 none)'),
-                 ('rating1', 'Rating 1'), ('rating2', 'Rating 2'), ('rating3', 'Rating 3'), ('rating4', 'Rating 4'),
-                 ('rating5', 'Rating 5'), ('rating6', 'Rating 6'), ('position_best', 'Expected position: best'),
+                 ('rating1', 'Braking point, room in traffic (1)'), ('rating2', 'Corner speed (2)'),
+                 ('rating3', 'Room in traffic, racing line (3)'),
+                 ('rating4', 'Braking point, corner speed,\nracing line, corner reaction (4)'),
+                 ('rating5', 'Braking power (5)'), ('rating6', 'Braking power, corner reaction (6)'),
+                 ('position_best', 'Expected position: best'),
                  ('position_typical', 'Expected position: typical'), ('position_worst', 'Expected position: worst'),
                  ('grid_pace', 'Quick Race grid pace (0-100, 50 = neutral)')]
 # the driver profile in the menus (texts: "1 (x 8)" = best result 1st, reached 8 times, "-" = none)
@@ -212,7 +215,7 @@ class Form(ttk.Frame):
             try:
                 new = parse_like(self.text(key), old)
             except ValueError:
-                raise ValueError(f'{label}: "{self.text(key)}" is not a valid value')
+                raise ValueError(f'{label.replace(chr(10), " ")}: "{self.text(key)}" is not a valid value')
             if new != old and fmt(new) != fmt(old):
                 put(self.data, key, new)
                 n += 1
