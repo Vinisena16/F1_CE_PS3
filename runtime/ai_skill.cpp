@@ -12,7 +12,8 @@
 //  1 = ratings 1+3: room kept around other cars, 1.65 m x (1 + out) (0xE0064)
 //  2 = ratings 2+4: corner target speeds (20-80 m/s) x (1 - out) (0xE4944 -> 0xE22B0): the pace lever
 //  3 = ratings 3+4: lateral offset from the racing line, out x 0.9 within the lane (0xDDF80, 0xE433C)
-//  4 = ratings 4+6: a margin in a decision test (flag 0x800 in 0xE4944), no measurable pace effect
+//  4 = ratings 4+6: late reaction to the next speed-plan segment (corner entry): it counts as in range
+//      (flag 0x800 in 0xE4944) only once start - position - out x 10 m is inside the look-ahead; no pace effect
 //  5 = ratings 5+6: braking deceleration (-36 / -46 m/s2, controller +0x228) x (1 - out) (0xE4944)
 // Measured (Silverstone, 90 s, field mean): every channel off +3.8 %; channel 2 x5 -15 %, 5 x20 -2.9 %; 0 x5, 1 x10,
 // 3 x4, 4 x20 no change. The AI-driven player car has all terms 0 (no errors).
