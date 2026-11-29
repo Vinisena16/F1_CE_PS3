@@ -153,6 +153,14 @@ KNOWN = {
     'countries': COUNTRY_FIELDS,
 }
 
+# names of packs made before the full decode (2026-11-29): the cars / tracks / countries strings were field<n>
+LEGACY_RENAMES = {
+    'drivers': {'unknown23': 'helmet_icon_u', 'unknown24': 'helmet_icon_v'},
+    'teams': {'stat_a': 'wins', 'stat_b': 'races'},
+    **{sec: {f'field{i}': k for i, k in KNOWN[sec].items() if isinstance(k, str)}
+       for sec in ('cars', 'tracks', 'countries')},
+}
+
 RACE_TEAMS, RACE_DRIVERS = 11, 22   # the season's teams / drivers: the first records (fixed counts in the game)
 TEAM_ORDER_WORD, DRIVER_ORDER_WORD = 23, 29
 
@@ -323,8 +331,25 @@ def export(sections):
     return out
 
 
+def migrate(edits) -> int:
+    """Renames the fields of an older pack's entities.json in place (LEGACY_RENAMES; the new name wins when a row
+    has both). Returns the number of renamed fields."""
+    n = 0
+    for sec, names in LEGACY_RENAMES.items():
+        for row in edits.get(sec, []):
+            for old, new in names.items():
+                if old in row:
+                    v = row.pop(old)
+                    row.setdefault(new, v)
+                    n += 1
+    return n
+
+
 def apply(sections, edits):
-    """Set the string and number fields named in edits (export's layout; rows matched by id)."""
+    """Set the string and number fields named in edits (export's layout; rows matched by id; older field names are
+    read too, see migrate)."""
+    edits = {sec: [dict(row) for row in rows] if isinstance(rows, list) else rows for sec, rows in edits.items()}
+    migrate(edits)
     changed = 0
     hash_maps = {
         'c': ('country', _id_map(sections, 'countries')),

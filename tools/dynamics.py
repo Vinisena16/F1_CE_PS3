@@ -149,6 +149,17 @@ FIELDS = {
     },
 }
 
+# names of packs made before the full decode (2026-11-29): renamed fields, and lists that cover other words than
+# their new names (applied before the new names, so a new name in the same group wins); migrate() renames the first
+LEGACY_RENAMES = {
+    'aero': {'aero_w20': 'brake_grip_shift_gain', 'aero_w26': 'grip_multiplier'},
+    'engine': {'engine_w16': 'idle_rad_s', 'max_speed_rad_s': 'rev_limit_rad_s', 'engine_w18': 'peak_torque_nm'},
+}
+LEGACY_FIELDS = {
+    'engine': {'speeds_rad_s': (2, 1, 6, 'f'),          # = upshift_rad_s[1:7]
+               'speed_table_rad_s': (2, 10, 6, 'f')},   # = downshift_rad_s[2:8]
+}
+
 # Standalone keyed sections (0, 6, 7, 8, 9): top-level JSON key -> (section, {field: (first word, count, dtype)})
 STANDALONE_SECTIONS = {
     'global_offline': (0, {
@@ -509,6 +520,23 @@ def export(d):
     return out
 
 
+def migrate(js) -> int:
+    """Renames the fields of an older pack's dynamics.json in place (LEGACY_RENAMES; the new name wins when a team
+    has both). The LEGACY_FIELDS lists stay: apply() still reads them. Returns the number of renamed fields."""
+    n = 0
+    for t in js.get('teams', {}).values():
+        for group, names in LEGACY_RENAMES.items():
+            gvals = t.get(group) if isinstance(t, dict) else None
+            if not isinstance(gvals, dict):
+                continue
+            for old, new in names.items():
+                if old in gvals:
+                    v = gvals.pop(old)
+                    gvals.setdefault(new, v)
+                    n += 1
+    return n
+
+
 def apply(d, js) -> int:
     changed = 0
     sections = d['sections']
@@ -534,12 +562,23 @@ def apply(d, js) -> int:
         if not isinstance(t, dict):
             continue
         k = name_key(tname)
-        for group, fields in FIELDS.items():
+        for group, fields in LEGACY_FIELDS.items():
             gvals = t.get(group)
             if not isinstance(gvals, dict):
                 continue
             for name, (sec, w, n, dt) in fields.items():
+                rec = sections[sec]['records'].get(k)
+                if rec is not None and gvals.get(name) is not None:
+                    changed += _apply_field(rec, w, n, dt, gvals[name])
+        for group, fields in FIELDS.items():
+            gvals = t.get(group)
+            if not isinstance(gvals, dict):
+                continue
+            old_names = {new: old for old, new in LEGACY_RENAMES.get(group, {}).items()}
+            for name, (sec, w, n, dt) in fields.items():
                 v = gvals.get(name)
+                if v is None and name in old_names:
+                    v = gvals.get(old_names[name])
                 rec = sections[sec]['records'].get(k)
                 if rec is None or v is None:
                     continue
