@@ -8,10 +8,12 @@ entities.bin is in offline.wad and, with a few changed numbers, in update.wad (t
 
 Format (big endian): sections, each {u32 version, u32 record size, u32 count} then count records:
   record   <record size> bytes of fields, u32 pool size, pool (NUL-terminated strings), u32 string count, u32 0
-  fields   u32 id hash, u32 0, u32 nationality hash (both: tools/wad.py name_hash of the lower-case text), then the
-           string fields (byte offsets into the pool, -1 = none) and the numbers; the pool's first string is the id
+  fields   drivers/teams/tracks: u32 id hash, u32 0, u32 nationality hash (tools/wad.py name_hash of lower-case text),
+           then string fields (byte offsets into the pool, -1 = none) and numbers; cars/countries have string field at
+           word 2 ('era' / 'demonym'); the pool's first string (offset 0) is the id
   sections drivers (33 records, 168 bytes), teams (22, 148), cars (19, 312), tracks (19, 272), countries (27, 20)
-String fields are recognised per section: the word positions that hold a pool string start (or -1) in every record.
+String fields are recognised per section: the word positions (>= 2) that hold a pool string start (or -1) in every
+record.
 Pool texts are UTF-8 (the game draws accented names such as Räikkönen from them).
 Import rewrites the strings and numbers given in the JSON; the record ids (id, key) stay.
 
@@ -34,13 +36,20 @@ from pathlib import Path
 
 SECTION_NAMES = ['drivers', 'teams', 'cars', 'tracks', 'countries']
 
-# names of known fields, by word index in the record
+TYRE_SUPPLIERS = {0: 'bridgestone', 1: 'michelin'}
+TYRE_SUPPLIER_CODES = {v: k for k, v in TYRE_SUPPLIERS.items()}
+
+# Names of known fields, by word index in the record:
+#   str                        -> pool string field (detected in Section.string_fields)
+#   (kind, name[, count])      -> numeric/hash/colour field, where kind in {'i', 'f', 'c', 'd', 't', 'tyre', 'rgba'}
 DRIVER_FIELDS = {
     2: ('c', 'nationality'),    # a countries record id (Spain, Britain...); the record stores its name hash
     3: 'first_name', 4: 'last_name', 5: 'short_name', 6: 'abbreviation', 7: 'display_name', 8: 'abbreviation2',
     9: 'birth_date', 10: 'birth_place', 11: 'debut', 12: 'first_win', 13: 'titles', 14: 'races', 15: 'best_grid',
     16: 'best_finish', 17: 'points', 18: 'folder', 19: 'key',
-    25: ('i', 'helmet_model'), 26: ('i', 'helmet_vent'),   # Animations/Driver/Helmet/Helmet<n>.sg, Vent<n>.sg (-1 none)
+    21: ('f', 'unknown21'), 22: ('f', 'unknown22'),
+    23: ('i', 'helmet_icon_u'), 24: ('i', 'helmet_icon_v'),     # 25x25 helmet icon atlas U/V
+    25: ('i', 'helmet_model'), 26: ('i', 'helmet_vent'),        # Animations/Driver/Helmet/Helmet<n>.sg, Vent<n>.sg (-1 none)
     27: ('f', 'height_m'), 28: ('i', 'car_number'), 29: ('i', 'order'),
     # 0-100; the race copies them x 0.01 into the AI driver's skill block (0x104AD4: order 1 2 3 6 4 5, clamped to
     # 0-1 by 0x1072A4, which also forms six pair terms 1 - (a + b) x k; rating 4 is in four of them)
@@ -49,15 +58,109 @@ DRIVER_FIELDS = {
     # finishing positions the driver is expected to reach, best / typical / worst (Alonso 1 / 2.75 / 6, Monteiro
     # 14 / 17 / 22; read from the values, use not traced)
     36: ('f', 'position_best'), 37: ('f', 'position_typical'), 38: ('f', 'position_worst'),
-    21: ('f', 'unknown21'), 22: ('f', 'unknown22'), 23: ('i', 'unknown23'), 24: ('i', 'unknown24'),
+    # 0 -> <team>/Overalls/Torso.pct, 1 -> custom driver overalls (0x3402C8: driver + 0x178)
+    40: ('i', 'has_custom_overalls'),
 }
+
 TEAM_FIELDS = {
     2: ('c', 'nationality'),    # as for the drivers
     3: 'full_name', 4: 'name', 5: 'name_with_engine', 6: 'era', 7: 'driver1', 8: 'driver2', 9: 'test_drivers',
-    10: 'base', 11: 'first_race', 12: 'first_win', 13: 'drivers_titles', 14: 'constructors_titles', 15: 'stat_a',
-    16: 'stat_b', 17: 'points', 18: 'note', 19: 'folder', 20: 'key',
+    10: 'base', 11: 'first_race', 12: 'first_win', 13: 'drivers_titles', 14: 'constructors_titles',
+    15: 'wins', 16: 'races', 17: 'points', 18: 'note', 19: 'folder', 20: 'key',
+    23: ('i', 'order'),
+    24: ('tyre', 'tyre_supplier'),  # 0 = bridgestone, 1 = michelin
+    25: ('f', 'minimap_dot_u'), 26: ('f', 'minimap_dot_v'),
+    27: ('f', 'minimap_dot_small_u'), 28: ('f', 'minimap_dot_small_v'),
 }
-KNOWN = {'drivers': DRIVER_FIELDS, 'teams': TEAM_FIELDS}
+
+CAR_FIELDS = {
+    2: 'era', 3: 'engine', 4: 'chassis', 5: 'folder', 6: 'model_key',
+    # 0 -> Effects/Skids_Treds.gtf (grooved), 1 -> Effects/Skids_Slicks.gtf (slicks) (0x311A78 -> 0x320F6C)
+    7: ('i', 'use_slick_skidmarks'),
+    # 1 -> loads driveshaftrr.anim & driveshaftrl.anim (0x30D974@0x30EAA4 -> L_310630)
+    11: ('i', 'has_driveshaft_anims'),
+    14: 'dynamics_key',
+    15: ('i', 'use_generic_body_shadow'),   # 1 -> Effects/GroundShadowGenericBody.gtf (0x30F9A0)
+    # Front / rear tyre skidmark trail widths in meters (0x3118E8@0x311B60 / 0x311A6C -> foaTrail::SetWidth)
+    16: ('f', 'front_skidmark_width_m'), 17: ('f', 'rear_skidmark_width_m'),
+    # Steering wheel LCD RGBA8888 colour palette (foaSteeringWheelLCDDisplay: 0x2F6E58, 0x2F75DC, 0x2F8CDC)
+    19: ('rgba', 'lcd_primary_colour'),
+    20: ('rgba', 'lcd_secondary_colour'),
+    21: ('rgba', 'lcd_gear_colour'),
+    22: ('rgba', 'lcd_rev_bar_dim_colour'),
+    23: ('rgba', 'lcd_rev_bar_bright_colour'),
+    24: ('rgba', 'lcd_indicator_colours', 8),    # 4 active/dim indicator pairs (0x2F75DC)
+    32: ('rgba', 'lcd_status_colours', 4),       # neutral / bright-green / dark-green / yellow (0x2F6E58)
+    36: ('rgba', 'lcd_bg_colour'),               # LCD background clear colour (0x2F93F8)
+    38: ('rgba', 'lcd_shift_light_colours', 16), # 8 shift-light LEDs x (lit, unlit) (0x2F97A8..0x2F97C8)
+    54: 'driver_wad',
+    55: 'steering_wheel_dir',               # <steering_wheel_dir>SteeringWheel.sg (0x2ECCD0)
+    56: ('i', 'use_long_steer_anim'),       # 1 -> Animations/Driver/Body/SteerLong.anim (0x2EDE1C)
+    60: 'dash_model',                       # dash model stem + .sg (0x2EC7A8 / 0x2EDF04)
+    61: 'shadow_texture',
+    62: 'rim_colour_texture',
+    63: 'rim_normal_texture',
+    64: 'model_dir',                        # base car model directory (0x311AF4 / 0x313004)
+    65: 'wheels_wad',                       # race wheels archive (0x30EB74)
+    67: 'tyre_tread_texture',
+    68: 'tyre_sidewall_texture',
+    72: 'frontend_model',                   # garage car model (0x234048)
+    73: 'frontend_wheels_model',            # garage wheels model (0x234094)
+    77: 'collision_file',
+}
+
+TRACK_FIELDS = {
+    2: ('c', 'nationality'),
+    3: 'circuit_name', 4: 'short_name', 5: 'city', 6: 'official_gp_name', 7: 'gp_name',
+    8: ('i', 'first_gp_year'), 9: ('f', 'length_km'), 10: ('i', 'laps'),
+    11: ('f', 'pit_speed_limit_ms'), 12: ('i', 'pit_lane_side'),
+    16: 'map512_sec1', 17: 'map512_sec2', 18: 'map512_sec3',
+    19: 'map128_sec1', 20: 'map128_sec2', 21: 'map128_sec3',
+    22: ('f', 'map512_sector1_x'), 23: ('f', 'map512_sector2_x'), 24: ('f', 'map512_sector3_x'),
+    25: ('f', 'map512_sector1_y'), 26: ('f', 'map512_sector2_y'), 27: ('f', 'map512_sector3_y'),
+    28: 'map512',
+    # w29..30: 512px menu & HUD big map origin (0x35B2D0 / 0x241650)
+    # w31..32: 720p HD HUD minimap origin, scaled by 2.15 / 1.72 (0x35B298)
+    29: ('f', 'map512_origin_x'), 30: ('f', 'map512_origin_y'),
+    31: ('f', 'map_hud_origin_x'), 32: ('f', 'map_hud_origin_y'),
+    33: ('f', 'map512_rotation_rad'),
+    34: ('f', 'map512_scale_x'), 35: ('f', 'map512_scale_y'),
+    36: ('f', 'map128_scale_x'), 37: ('f', 'map128_scale_y'),
+    38: ('f', 'map_overlay_x'), 39: ('f', 'map_overlay_y'),
+    40: ('f', 'map_overlay_rotation_rad'), 41: ('f', 'map_overlay_scale'),
+    42: ('f', 'rain_probability_1'), 43: ('f', 'rain_probability_2'),
+    44: ('f', 'ambient_temp_c'), 45: ('i', 'weather_climate_zone'),
+    46: ('f', 'reference_lap_times_s', 7),
+    # Fraction of lap before S/F line where AI hands control to player on flying laps (1.0 - w53; 0x614C7C)
+    53: ('f', 'flying_lap_start_offset'),
+    56: 'folder', 57: 'display_name',
+    61: ('d', 'pole_2005_driver'), 62: ('d', 'lap_record_driver'),
+    63: ('d', 'winner_2005_driver'), 64: ('t', 'winner_2005_team'),
+    65: ('f', 'pole_2005_time_s'), 66: ('f', 'track_length_m'), 67: ('f', 'lap_record_s'),
+}
+
+COUNTRY_FIELDS = {
+    1: ('i', 'index'),
+    2: 'demonym',
+    3: 'folder',
+}
+
+KNOWN = {
+    'drivers': DRIVER_FIELDS,
+    'teams': TEAM_FIELDS,
+    'cars': CAR_FIELDS,
+    'tracks': TRACK_FIELDS,
+    'countries': COUNTRY_FIELDS,
+}
+
+# names of packs made before the full decode (2026-11-29): the cars / tracks / countries strings were field<n>
+LEGACY_RENAMES = {
+    'drivers': {'unknown23': 'helmet_icon_u', 'unknown24': 'helmet_icon_v'},
+    'teams': {'stat_a': 'wins', 'stat_b': 'races'},
+    **{sec: {f'field{i}': k for i, k in KNOWN[sec].items() if isinstance(k, str)}
+       for sec in ('cars', 'tracks', 'countries')},
+}
+
 RACE_TEAMS, RACE_DRIVERS = 11, 22   # the season's teams / drivers: the first records (fixed counts in the game)
 TEAM_ORDER_WORD, DRIVER_ORDER_WORD = 23, 29
 
@@ -91,9 +194,10 @@ class Section:
     def __init__(self, version, size, records):
         self.version, self.size, self.records = version, size, records
         n = size // 4
-        # string fields: positions after the 3 header words where every record has -1 or a string start (and at
-        # least one has a string)
-        self.string_fields = [i for i in range(3, n)
+        # string fields: positions from word 2 onward where every record has -1 or a non-zero pool string start
+        # (and at least one has a string); catches cars word 2 ('era') and countries word 2 ('demonym') while
+        # skipping drivers/teams/tracks word 2 (country CRC32 hash)
+        self.string_fields = [i for i in range(2, n)
                               if all(r.words[i] == 0xFFFFFFFF or (r.words[i] in r.starts and r.words[i] != 0)
                                      for r in records)
                               and any(r.words[i] != 0xFFFFFFFF for r in records)]
@@ -144,21 +248,54 @@ def field_name(sec_name, i):
 
 
 def name_hash(text):
-    """tools/wad.py name_hash of a country id ('#xxxxxxxx' = a hash no country id matches)."""
+    """tools/wad.py name_hash of an entity id ('#xxxxxxxx' = a hash no id matches)."""
     if len(text) == 9 and text[0] == '#':
         return int(text[1:], 16)
     return zlib.crc32(text.lower().encode('utf-8'), 0xFFFFFFFF)
 
 
+def _id_map(sections, sec_name):
+    i = SECTION_NAMES.index(sec_name)
+    return {name_hash(r.id): r.id for r in sections[i].records} if i < len(sections) else {}
+
+
 def countries(sections):
     """Country name hash -> country id."""
-    i = SECTION_NAMES.index('countries')
-    return {name_hash(r.id): r.id for r in sections[i].records} if i < len(sections) else {}
+    return _id_map(sections, 'countries')
+
+
+def _u32_to_f32(w: int) -> float:
+    return struct.unpack('>f', struct.pack('>I', w))[0]
+
+
+def _f32_to_u32(f: float) -> int:
+    return struct.unpack('>I', struct.pack('>f', float(f)))[0]
+
+
+def _u32_to_rgba(w: int) -> str:
+    return f'#{w:08X}'
+
+
+def _rgba_to_u32(v) -> int:
+    if isinstance(v, int):
+        return v & 0xFFFFFFFF
+    s = str(v).strip()
+    if s.startswith('#'):
+        s = s[1:]
+    elif s.lower().startswith('0x'):
+        s = s[2:]
+    if len(s) != 8:
+        raise ValueError(f'expected 8-hex-digit RGBA8888 colour, got "{v}"')
+    return int(s, 16) & 0xFFFFFFFF
 
 
 def export(sections):
     out = {}
-    cmap = countries(sections)
+    hash_maps = {
+        'c': _id_map(sections, 'countries'),
+        'd': _id_map(sections, 'drivers'),
+        't': _id_map(sections, 'teams'),
+    }
     for si, s in enumerate(sections):
         name = section_name(si)
         known = KNOWN.get(name, {})
@@ -169,22 +306,56 @@ def export(sections):
                 w = r.words[i]
                 row[field_name(name, i)] = None if w == 0xFFFFFFFF else decode_text(r.starts[w])
             for i, k in known.items():
-                if isinstance(k, tuple):
+                if not isinstance(k, tuple):
+                    continue
+                kind, fname = k[0], k[1]
+                cnt = k[2] if len(k) > 2 else 1
+                if kind in hash_maps:
                     v = r.words[i]
-                    if k[0] == 'c':
-                        row[k[1]] = cmap.get(v, f'#{v:08x}')
-                        continue
-                    row[k[1]] = round(struct.unpack('>f', struct.pack('>I', v))[0], 4) if k[0] == 'f' else \
-                        (v - (1 << 32) if v & 0x80000000 else v)
+                    row[fname] = hash_maps[kind].get(v, f'#{v:08x}')
+                elif kind == 'tyre':
+                    v = r.words[i]
+                    row[fname] = TYRE_SUPPLIERS.get(v, v)
+                elif kind == 'rgba':
+                    vals = [_u32_to_rgba(r.words[i + j]) for j in range(cnt)]
+                    row[fname] = vals[0] if cnt == 1 else vals
+                elif kind == 'f':
+                    vals = [round(_u32_to_f32(r.words[i + j]), 6) for j in range(cnt)]
+                    row[fname] = vals[0] if cnt == 1 else vals
+                else:
+                    vals = [r.words[i + j] - (1 << 32) if r.words[i + j] & 0x80000000 else r.words[i + j]
+                            for j in range(cnt)]
+                    row[fname] = vals[0] if cnt == 1 else vals
             rows.append(row)
         out[name] = rows
     return out
 
 
+def migrate(edits) -> int:
+    """Renames the fields of an older pack's entities.json in place (LEGACY_RENAMES; the new name wins when a row
+    has both). Returns the number of renamed fields."""
+    n = 0
+    for sec, names in LEGACY_RENAMES.items():
+        for row in edits.get(sec, []):
+            for old, new in names.items():
+                if old in row:
+                    v = row.pop(old)
+                    row.setdefault(new, v)
+                    n += 1
+    return n
+
+
 def apply(sections, edits):
-    """Set the string and number fields named in edits (export's layout; rows matched by id)."""
+    """Set the string and number fields named in edits (export's layout; rows matched by id; older field names are
+    read too, see migrate)."""
+    edits = {sec: [dict(row) for row in rows] if isinstance(rows, list) else rows for sec, rows in edits.items()}
+    migrate(edits)
     changed = 0
-    cmap = countries(sections)
+    hash_maps = {
+        'c': ('country', _id_map(sections, 'countries')),
+        'd': ('driver', _id_map(sections, 'drivers')),
+        't': ('team', _id_map(sections, 'teams')),
+    }
     for si, s in enumerate(sections):
         name = section_name(si)
         rows = {row['id']: row for row in edits.get(name, [])}
@@ -206,6 +377,7 @@ def apply(sections, edits):
             if new_strings != strings:
                 # rebuild the pool: the id first, then each string field in order (each field has its own string)
                 pool = bytearray(r.starts[0] + b'\0')
+                starts = {0: r.starts[0]}
                 n = 1
                 for i in s.string_fields:
                     v = new_strings[i]
@@ -213,25 +385,62 @@ def apply(sections, edits):
                         r.words[i] = 0xFFFFFFFF
                     else:
                         r.words[i] = len(pool)
+                        starts[len(pool)] = v
                         pool += v + b'\0'
                         n += 1
-                r.pool, r.nstrings = bytes(pool), n
+                r.pool, r.nstrings, r.starts = bytes(pool), n, starts
                 changed += 1
             for i, k in known.items():
-                if isinstance(k, tuple) and k[1] in row:
-                    v = row[k[1]]
-                    if k[0] == 'c':
-                        nw = name_hash(v)
-                        if nw not in cmap and not v.startswith('#'):
-                            raise ValueError(f'{r.id}: {k[1]} "{v}" is not a country ({", ".join(cmap.values())})')
-                        if nw != r.words[i]:
-                            r.words[i] = nw
-                            changed += 1
-                        continue
-                    nw = struct.unpack('>I', struct.pack('>f', float(v)))[0] if k[0] == 'f' else int(v) & 0xFFFFFFFF
+                if not isinstance(k, tuple):
+                    continue
+                kind, fname = k[0], k[1]
+                cnt = k[2] if len(k) > 2 else 1
+                if fname not in row or row[fname] is None:
+                    continue
+                v = row[fname]
+                if kind in hash_maps:
+                    label, hmap = hash_maps[kind]
+                    nw = name_hash(v)
+                    if nw not in hmap and not v.startswith('#'):
+                        raise ValueError(f'{r.id}: {fname} "{v}" is not a {label} ({", ".join(hmap.values())})')
                     if nw != r.words[i]:
                         r.words[i] = nw
                         changed += 1
+                elif kind == 'tyre':
+                    if isinstance(v, str):
+                        lv = v.lower()
+                        if lv not in TYRE_SUPPLIER_CODES:
+                            raise ValueError(f'{r.id}: {fname} "{v}" is not a tyre supplier '
+                                             f'({", ".join(TYRE_SUPPLIERS.values())})')
+                        nw = TYRE_SUPPLIER_CODES[lv]
+                    else:
+                        nw = int(v) & 0xFFFFFFFF
+                    if nw != r.words[i]:
+                        r.words[i] = nw
+                        changed += 1
+                elif kind == 'rgba':
+                    vals = [v] if cnt == 1 else list(v)[:cnt]
+                    for j, rv in enumerate(vals):
+                        nw = _rgba_to_u32(rv)
+                        if nw != r.words[i + j]:
+                            r.words[i + j] = nw
+                            changed += 1
+                elif kind == 'f':
+                    vals = [v] if cnt == 1 else list(v)[:cnt]
+                    for j, fv in enumerate(vals):
+                        fv = float(fv)
+                        old_f = _u32_to_f32(r.words[i + j])
+                        # unchanged values keep their exact bytes (JSON rounding)
+                        if round(old_f, 6) != round(fv, 6):
+                            r.words[i + j] = _f32_to_u32(fv)
+                            changed += 1
+                else:
+                    vals = [v] if cnt == 1 else list(v)[:cnt]
+                    for j, iv in enumerate(vals):
+                        nw = int(iv) & 0xFFFFFFFF
+                        if nw != r.words[i + j]:
+                            r.words[i + j] = nw
+                            changed += 1
     return changed
 
 

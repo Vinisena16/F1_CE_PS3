@@ -47,8 +47,8 @@ TEAM_FIELDS = [('name', 'Name'), ('full_name', 'Full name'), ('name_with_engine'
                ('driver1', 'Driver 1'), ('driver2', 'Driver 2'), ('nationality', 'Nationality'), ('base', 'Base')]
 # the classic cars' own drivers stay (Extra Drivers tab)
 CLASSIC_FIELDS = [f for f in TEAM_FIELDS if f[0] not in ('driver1', 'driver2')]
-PERF_FIELDS = [('aero', 'drag', 'Drag'), ('aero', 'downforce', 'Downforce'), ('engine', 'engine_w18', 'Engine (w18)'),
-               ('engine', 'max_speed_rad_s', 'Max engine speed (rad/s)'),
+PERF_FIELDS = [('aero', 'drag', 'Drag'), ('aero', 'downforce', 'Downforce'),
+               ('engine', 'peak_torque_nm', 'Peak torque (Nm)'), ('engine', 'rev_limit_rad_s', 'Rev limit (rad/s)'),
                ('engine', 'failure_rates', 'Failure rates'), ('gearbox', 'ratios', 'Gear ratios')]
 EXTRA_DRIVERS = {'playerdriver': 'Player', 'scdriver': 'Safety car', 'ghostdriver': 'Ghost car'}
 THUMB = 150
@@ -1425,8 +1425,12 @@ class App(tk.Tk):
         for pane in self.team_panes + self.driver_panes:
             pane.shown = None     # the pack shown before
         self.ents = self.load_json('DATABASE/entities.json')
+        if self.ents and season_pack.entities.migrate(self.ents):
+            self.log('DATABASE/entities.json: older field names updated (saved with the next Save)')
         self.load_manifest()
         self.dyn = self.load_json('DATABASE/dynamics.json')
+        if self.dyn and season_pack.dynamics.migrate(self.dyn):
+            self.log('DATABASE/dynamics.json: older field names updated (saved with the next Save)')
         self.load_original()
         self.check_lineup()
         self.drivers = (self.ents or {}).get('drivers', [])
@@ -1670,7 +1674,7 @@ class App(tk.Tk):
         makers = season_pack.tyre_makers(self.pack)
         car = season_pack.car_of(self.ents or {'cars': []}, t['id'])
         # the classic cars' wheels are part of the car model: no tyre maker to choose
-        maker = season_pack.tyre_maker_of(car, makers) if car and car.get('field65') else None
+        maker = season_pack.tyre_maker_of(car, makers) if car and car.get('wheels_wad') else None
         self.maker_box['values'] = list(makers)
         self.maker_box.configure(state='readonly' if maker else 'disabled')
         self.maker_var.set(maker or '')
