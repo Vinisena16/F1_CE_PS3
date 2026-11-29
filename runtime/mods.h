@@ -1,5 +1,8 @@
 // Mod packs (season packs): files of MODS/<pack>/ replace or add game files at run time, original files untouched.
 #pragma once
+#include <map>
+#include <string>
+
 #include "kernel.h"
 
 namespace mods {
@@ -20,5 +23,12 @@ s64 wad_size(const std::string& host_path);
 
 // Name hash of the game's Wad lookup (0x1DA20).
 u32 name_hash(const std::string& path);
+
+// DATABASE/grid.txt of the season pack: the Quick Race grid group of teams and grid pace of drivers by id (grid.cpp);
+// both empty when the pack has none.
+struct GridValues {
+    std::map<std::string, double> teams, drivers;
+};
+const GridValues& grid_values();
 
 }  // namespace mods

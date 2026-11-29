@@ -347,6 +347,30 @@ bool points_hook(PPUContext& c) {
     return true;
 }
 
+// DATABASE/grid.txt (season_pack.py build, from entities.json): "team <id> <grid group>" and "driver <id> <grid pace>"
+// lines, '#' starts a comment.
+const mods::GridValues& mods::grid_values() {
+    static const GridValues v = [] {
+        GridValues g;
+        stdfs::path root = season_pack_root();
+        FILE* f = root.empty() ? nullptr : open_read(root / "DATABASE" / "grid.txt");
+        if (!f) return g;
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            if (char* h = strchr(line, '#')) *h = 0;
+            char kind[16], id[128];
+            double x;
+            if (sscanf(line, "%15s %127s %lf", kind, id, &x) != 3) continue;
+            if (!strcmp(kind, "team")) g.teams[id] = x;
+            else if (!strcmp(kind, "driver")) g.drivers[id] = x;
+        }
+        fclose(f);
+        LOG_I("mods: Quick Race grid from the season pack: %zu teams, %zu drivers", g.teams.size(), g.drivers.size());
+        return g;
+    }();
+    return v;
+}
+
 // probe at 0x4A528: Wad::open (0x4A4B8, r30 = the archive) is about to hash the entry name, r4 = {u32 length,
 // u32 string}. F1CE_WAD_NAMES=<file> appends every new name to that file (paths are only stored as hashes in the
 // archives: tools/wad_names.py merges these into tools/wad_names.txt).
