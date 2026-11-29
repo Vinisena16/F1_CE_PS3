@@ -389,7 +389,7 @@ Surface* bind_target() {
     g_frame_targets[s->offset]++;
     if (!main && (s->stale || s->sig_checked != g_frame)) {   // rendered: the surface is the current content again
         s->sig_bytes = std::max(1u, reg(0x020C) & 0xFFFF) * h;
-        s->mem_sig = mem_fingerprint(location_to_ea(reg(0x0210), false), s->sig_bytes);
+        s->mem_sig = mem_mark_rendered(location_to_ea(reg(0x0210), false), s->sig_bytes);
         s->sig_checked = g_frame;
         if (s->stale) g_surf_epoch++;
         s->stale = false;

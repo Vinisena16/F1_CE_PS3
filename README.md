@@ -17,6 +17,7 @@ executable reads your own `PS3_GAME` folder at runtime.
 | `tools/recomp.py` | PPU → C++ translator, jump-table resolver, output in `generated/` |
 | `tools/spu.py` | SPU decoder/disassembler (used to analyse the SPU code) |
 | `tools/frames_to_png.py` | converts frame dumps (`frame_*.argb`) to PNG |
+| `tools/season_pack.py`, `dynamics.py`, `entities.py`, `sg.py`, `gtf.py`, `content_manager.py` | modding: season packs, team performance, entity database, models, textures, the Content Manager (`MODDING_IDEAS.md` in the repo root) |
 | `ghidra/scripts/ExportDecomp.java` | headless Ghidra export of pseudo-C for every function (`out/decomp/`) |
 | `runtime/core.cpp`, `loader.cpp` | guest memory, threads, dispatch, crash diagnostics, ELF loading |
 | `runtime/self_decrypt.cpp` | decrypts the disc's `USRDIR/EBOOT.BIN` (retail SELF) in memory and checks it is the 01.00 executable; also used by the launchers |
@@ -30,6 +31,11 @@ executable reads your own `PS3_GAME` folder at runtime.
 | `runtime/hle_frontend.cpp` | front-end additions as Lua source run in the game's own Lua state ("QUIT GAME" button), native Lua error unwinding |
 | `runtime/hle_gcm.cpp` | RSX FIFO front end (jumps/calls, semaphores, labels, reports, flips) |
 | `runtime/rsx_gl.cpp` | OpenGL 3.3 renderer: RSX vertex/fragment programs → GLSL, textures, blending |
+| `runtime/rsx_vk.cpp`, `rsx_vk_spirv.cpp` | Vulkan renderer (`F1CE_RENDERER=vulkan`) |
+| `runtime/rsx_common.cpp`, `rsx_draw_shared.inl` | shared by both renderers: registers, microcode translators, hashes, index lists, vertex regions, render-target bookkeeping |
+| `runtime/hle_geom.cpp`, `geom_*.cpp` | the game's per-frame geometry SPU jobs (static, skinned) run natively on the host (`F1CE_GEOM_HLE`, on by default) |
+| `runtime/hle_physics.cpp`, `hle_handling.cpp`, `hle_replay.cpp` | 60 fps ticks and the shake filter, handling fixes, replay / ghost re-simulation and Advanced Replay Mode |
+| `runtime/hle_net.cpp`, `overlay.cpp`, `mods.cpp` | virtual LAN for Multiplayer, the save data list dialog, mod / season packs |
 | `runtime/host_sdl.cpp` | SDL3 window, keyboard/gamepad input, audio output |
 | `runtime/host_null.cpp`, `rsx_null.cpp` | headless backend (`-DF1CE_HOST=NULL`) |
 | `cmake/` | toolchains: Windows (llvm-mingw), Linux cross (zig, with `pkg-config.cmd` for the sysroot) |
@@ -85,7 +91,7 @@ it there (log, `ps3_data/` saves and `tvcam_tune.ini` stay next to the executabl
 next to themselves after every build. Version and icon come from `launcher/version.h` and `launcher/f1ce_launcher.rc`
 (bump `F1CE_VERSION*` at every release).
 
-**Old launcher** (`f1ce_launcher`, Windows only): plain Win32 with tabs, plus SDL for the Steering Wheel tab.
+**Old launcher** (`f1ce_launcher`, Windows only, no longer shipped): plain Win32 with tabs, plus SDL for the Steering Wheel tab.
 Sources `launcher/f1ce_launcher.cpp`, `launcher/wheel_tab.cpp`, `launcher/f1ce_launcher.rc`; no extra downloads.
 
 ```sh
@@ -107,11 +113,12 @@ cmake --build build-linux -j 6 --target f1ce_launcher_new   # Linux cross build 
 ```
 
 The new launcher hides its DEVELOPER section (and does not pass its options) unless `F1CE_DEV_MODE=1` is set in the
-environment or under `[game]` in the ini. It is not yet tested starting the game, with a wheel live view or a gamepad,
-or on Linux; once it is, the two targets swap names.
+environment or under `[game]` in the ini. It is the launcher of the releases since 0.4.0 (shipped as
+`f1ce_launcher.exe`) and of the Linux AppImage.
 
-For a release zip, strip the executables (`llvm-strip build-win/f1ce_launcher.exe`, or `-s` at link time), ship the
-template `f1ce_launcher.ini` (game path placeholder, no local paths) and the `wheels/` folder next to the launcher.
+For a release zip, strip the executables (`llvm-strip build-win/f1ce_launcher_new.exe`, or `-s` at link time), ship the
+template `f1ce_launcher.ini` (game path placeholder, no local paths) and the `wheels/` and `ENVIRONMENTS/` folders next
+to the launcher, with `f1ce_online.exe` next to `f1ce.exe`.
 
 `F1CE_HOST` selects the platform backend (`SDL` default, `NULL` = headless).
 `-DF1CE_TRACE_PC=ON` (off by default since 2026-10-31) records the guest PC of memory accesses for crash reports and
@@ -123,9 +130,11 @@ enables `F1CE_WATCH_LINE` on PPU stores; without it crash reports give the funct
 f1ce <path-to>/PS3_GAME [--trace]
 ```
 
-Or use `build-win/f1ce_launcher.exe`: it sets the display and speed options below, remembers them in
-`build-win/f1ce_launcher.ini` and starts the game in `build-win/`, without a console (the new launcher,
-`f1ce_launcher_new.exe`, does the same with sections instead of tabs; see [Launchers](#launchers)). Tabs: General (Video Settings, Game Settings), Quick Race Settings (`F1CE_QR_*` below), Steering Wheel (see below) and Developer Tools (the debugging variables below, grouped, each with its description as a tooltip; value fields; "Other variables" takes any `NAME=value` list).
+Or use the launcher, `build-win/f1ce_launcher_new.exe` (`f1ce_launcher.exe` in the release zips): it sets the
+options below, remembers them in `f1ce_launcher.ini` next to it and starts the game in its folder, without a console.
+Sections: General, Video, Quick Race (`F1CE_QR_*` below), Keyboard, Gamepad, Steering Wheel, Multiplayer and, with
+`F1CE_DEV_MODE=1`, Developer (the debugging variables below; "Other variables" takes any `NAME=value` list). See
+[Launchers](#launchers).
 
 A 1280x720 window opens. Log in `f1ce_recomp.log`, saves in `ps3_data/` (both in the current folder).
 The console shows warnings and errors only; the log file has everything (`F1CE_LOG_CONSOLE=1` prints every line,
@@ -220,8 +229,8 @@ attached the game makes it the player's controller (the pad's ✕ no longer star
 
 ## Linux and Steam Deck
 
-Built and packaged on Windows. First run on a Steam Deck by the user (2026-11-13, direct start): runs well, below
-30 fps at the race start, 22-23 W at peak. Not run on a desktop distribution yet.
+Built and packaged on Windows. Runs on the Steam Deck (first run 2026-11-13; a steady 30 fps since the native
+geometry jobs and the motion blur option of 2026-11-27).
 
 **Building** (on Windows, Git Bash): `sh linux/build_from_windows.sh` makes `out/F1CE-x86_64.AppImage` and
 `out/F1CE-x86_64.tar.gz` (the same AppImage with its executable bit, which most copies from Windows lose). Steps:
@@ -263,8 +272,7 @@ desktop mode; run it once there to pick the game folder and look at the settings
 -> the AppImage, and start it in game mode. Steam Input gives the game an Xbox-style pad (✕ = A, ◯ = B, □ = X,
 △ = Y); the default "Gamepad" layout fits. On a Deck (DMI board vendor Valve, product Jupiter/Galileo) unset options
 default to Vulkan, 1280x800 and full screen; under gamescope the launcher also selects SDL's X11 driver. It keeps the
-original 30 fps mode: 60 fps mode with a 30 fps cap paced better in the 6-CPU estimate (2026-11-06) but can freeze
-(cube map skip, see the 2026-11-07 log). Choices made in the dialog are stored explicitly (`opengl`, `1`, `0`), so they
+original 30 fps mode: at 60 fps the Deck is CPU-bound (Up to 60 fps with the 30 or 45 fps cap is an option). Choices made in the dialog are stored explicitly (`opengl`, `1`, `0`), so they
 are kept on a Deck too.
 
 ### Debugging aids
@@ -415,8 +423,8 @@ are kept on a Deck too.
 - [x] RSX: FIFO front end and OpenGL renderer; the 2D frontend renders at ~58 fps
 - [x] Vulkan renderer (`F1CE_RENDERER=vulkan`), on par with OpenGL; played by hand with no crashes reported
 - [x] SDL3 window, keyboard/gamepad input, audio output (Windows)
-- [x] Linux x86-64 cross build with SDL3 (X11, PulseAudio/ALSA, gamepads) and both renderers, AppImage with a launcher
-      for desktops and the Steam Deck (2026-11-07; built and packaged on Windows, not run on Linux yet)
+- [x] Linux x86-64 cross build with SDL3 (X11, PulseAudio/ALSA, gamepads) and both renderers, AppImage with the ImGui
+      launcher for desktops and the Steam Deck (built and packaged on Windows; runs on the Deck since 2026-11-13)
 - [x] 3D scene of the profile screen: lighting, shadow maps, fog, post-processing chain
 - [x] Profile creation (save data), Single Player menu, Quick Race at Silverstone: the race renders
 - [x] SPURS tasksets: tasks run on SPU interpreters; event flags and queues shared with the SPU side
@@ -432,15 +440,21 @@ are kept on a Deck too.
 - [x] OpenGL crash (guest memory fault) after a cold shader compile (fixed 2026-11-04)
 - [ ] Save data beyond profiles (`cellSaveData*` callbacks for progress): deferred
 - [x] Several profiles: the PS3 save data list (load / create / overwrite / delete) as an overlay dialog (2026-11-12)
-- [ ] First run on Linux and on a Steam Deck
+- [x] Steam Deck: steady 30 fps (2026-11-27)
 - [x] Screen rain drops (smoothed by `F1CE_RAIN_SMOOTH`) and the suspension arms: the user judged both faithful to the
       original on 2026-11-04 (RPCS3 is brighter overall)
 - [x] Car shake at the grid with `F1CE_60FPS` (the game's own wheel-spin swing, also on the original): drawn filtered,
       physics unchanged (2026-11-06, `runtime/hle_physics.cpp`)
+- [x] Replays and Time Trial ghosts at 60 fps (2026-11-15), Advanced Replay Mode (2026-11-20)
+- [x] Steering wheels (G25 emulation with force feedback, separate pedal sets), rumble, keyboard / gamepad mapping
+- [x] Multiplayer: Play LAN over the internet through a virtual LAN room (`f1ce_online`, 2026-11-21)
+- [x] Mod and season packs, player helmet packs, steering wheel packs, Content Manager, Quick Race grid from the pack
+- [x] The game's geometry SPU jobs run natively (static and skinned, on by default since 2026-11-27)
+- [ ] 60 fps mode: flashing shadows (cube map skip; a fix waits for a play-test) and odd pit stop animations
 
 ## Roadmap
 
-Steps 1-7 are done; 8 is in progress, 9-11 are next.
+Steps 1-7 and 9 are done; 8 and 10 are in progress, 11 is deferred.
 
 1. **Correctness and a steady 30 fps.** *Done: the 30 fps cap holds on the full grid and while driving on every track
    (SPU code translation, renderer caches; the grid was ~23-26 fps on 2026-10-25).*
@@ -471,10 +485,10 @@ Steps 1-7 are done; 8 is in progress, 9-11 are next.
    waits for particular jobs (the main thread's job waits), not for SPU time in total: skipping the shadow passes frees
    ~20% of SPU time and gains nothing. Less SPU work still matters on weaker CPUs (step 9). Shadow passes keep running
    every frame (any other rate breaks them visually).*
-9. **Linux backend and Steam Deck.** *Built 2026-11-07: SDL window/input/audio and both renderers in the Linux build,
-   an AppImage with a launcher (see [Linux and Steam Deck](#linux-and-steam-deck)); not run on Linux yet.* Next: a test on
-   a Linux PC and on a Deck. An 8-thread estimate on this PC (2026-10-31) gave 26-30 fps on the grid, so the
-   Deck needs less SPU work, not only a faster runtime.
+9. **Linux backend and Steam Deck.** *Done: SDL window/input/audio and both renderers in the Linux build, an AppImage
+   with the launcher (see [Linux and Steam Deck](#linux-and-steam-deck)). First run on a Deck 2026-11-13 (below 30 fps
+   at the race start); the native geometry jobs (less SPU work) and the motion blur option brought a steady 30 fps
+   (2026-11-27).*
 10. **Remaining visual differences.** Rubber marks not checked since 2026-10-28 (see below). *Screen rain drops and the
     suspension arms were judged faithful by the user on 2026-11-04.*
 11. **Save data beyond profiles.** Deferred by request.

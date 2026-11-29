@@ -48,6 +48,15 @@ u64 mem_fingerprint(u32 ea, u32 bytes) {
     for (u32 o = 0; o + 4 <= bytes; o += step) { u32 v; memcpy(&v, gmem(ea + o), 4); h = (h ^ v) * 1099511628211ull; }
     return h;
 }
+// a render target was drawn into [ea, ea + bytes): the GPU's pixels never reach guest memory, so the words the
+// fingerprint samples get a marker instead. A CPU load there changes them even when it writes the same bytes the
+// memory held before (the title logo reloaded after the attract video was rendered over it), and the surface goes
+// stale. Returns the fingerprint of the marked memory.
+u64 mem_mark_rendered(u32 ea, u32 bytes) {
+    u32 step = std::max(4u, (bytes / 512) & ~3u);
+    for (u32 o = 0; o + 4 <= bytes; o += step) { u32 v = 0x5EED0000u ^ o; memcpy(gmem(ea + o), &v, 4); }
+    return mem_fingerprint(ea, bytes);
+}
 u32 location_to_ea(u32 offset, bool main_memory) {
     return main_memory ? io_offset_to_ea(offset) : mem::RSX_LOCAL + offset;
 }

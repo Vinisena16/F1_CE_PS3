@@ -33,6 +33,7 @@ constexpr u32 CTX_LOCAL = 0xFEED0000, CTX_MAIN = 0xFEED0001;
 
 u32 location_to_ea(u32 offset, bool main_memory);
 u64 mem_fingerprint(u32 ea, u32 bytes);
+u64 mem_mark_rendered(u32 ea, u32 bytes);
 constexpr u32 MAIN_SURFACE_KEY = 0x80000000;   // g_surfaces key bit for main-memory colour buffers
 bool scaled_glsl();
 // physical pixels of a guest length; every size and edge goes through this, so they agree at a fractional scale

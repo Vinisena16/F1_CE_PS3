@@ -274,8 +274,8 @@ std::vector<Option> make_options() {
                        "On, Off or Adaptive (no wait when a frame is late)."));
     {
         Option o = toggle(VIDEO, "Up to 60 fps", "F1CE_60FPS",
-                          "Game speed unchanged. Known issues: flashing shadows, odd pit stop animations, broken "
-                          "replay and ghost car behaviour. Turn it off if anything goes wrong.");
+                          "Game speed unchanged. Known issues: flashing shadows, odd pit stop animations. Turn it off "
+                          "if anything goes wrong.");
         o.experimental = true;
         v.push_back(o);
     }

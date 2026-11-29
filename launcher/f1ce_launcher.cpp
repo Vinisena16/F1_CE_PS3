@@ -273,8 +273,7 @@ Check g_checks[] = {
     {L"Start in full screen (F11 toggles it)", L"F1CE_FULLSCREEN", DISPLAY},
     {L"Stretch to fill (window or screen) instead of keeping the aspect ratio", L"F1CE_STRETCH", DISPLAY},
     {L"Up to 60 fps (game speed unchanged)", L"F1CE_60FPS", FRAMERATE,
-     L"Experimental:|flashing shadows, odd pit stop animations, broken replay and ghost car behaviour. "
-     L"Turn it off if anything goes wrong."},
+     L"Experimental:|flashing shadows, odd pit stop animations. Turn it off if anything goes wrong."},
     {L"Show FPS counter (F3 toggles it)", L"F1CE_SHOW_FPS", FRAMERATE},
     {L"Show fastest lap (F4 toggles it)", L"F1CE_SHOW_LAPTIMES", FRAMERATE},
     {L"Skip the language menu and the intro (start at Press Start)", L"F1CE_SKIP_INTRO", GAME},
