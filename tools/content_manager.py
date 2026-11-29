@@ -37,16 +37,18 @@ DRIVER_FIELDS = [('first_name', 'First name'), ('last_name', 'Last name'), ('sho
                  ('helmet_model', 'Helmet shape (0-2)'), ('helmet_vent', 'Helmet vent (0-5, -1 none)'),
                  ('rating1', 'Rating 1'), ('rating2', 'Rating 2'), ('rating3', 'Rating 3'), ('rating4', 'Rating 4'),
                  ('rating5', 'Rating 5'), ('rating6', 'Rating 6'), ('position_best', 'Expected position: best'),
-                 ('position_typical', 'Expected position: typical'), ('position_worst', 'Expected position: worst')]
+                 ('position_typical', 'Expected position: typical'), ('position_worst', 'Expected position: worst'),
+                 ('grid_pace', 'Quick Race grid pace (0-100, 50 = neutral)')]
 # the driver profile in the menus (texts: "1 (x 8)" = best result 1st, reached 8 times, "-" = none)
 DRIVER_STATS = [('birth_date', 'Birth date (dd/mm/yyyy)'), ('birth_place', 'Birth place'), ('height_m', 'Height (m)'),
                 ('debut', 'Debut (year)'), ('first_win', 'First win (year, - none)'), ('titles', 'World titles'),
                 ('races', 'Races'), ('points', 'Career points'), ('best_grid', 'Best grid: 1 (x 9) = 9 poles'),
                 ('best_finish', 'Best finish: 1 (x 8) = 8 wins')]
 TEAM_FIELDS = [('name', 'Name'), ('full_name', 'Full name'), ('name_with_engine', 'Name with engine'),
-               ('driver1', 'Driver 1'), ('driver2', 'Driver 2'), ('nationality', 'Nationality'), ('base', 'Base')]
-# the classic cars' own drivers stay (Extra Drivers tab)
-CLASSIC_FIELDS = [f for f in TEAM_FIELDS if f[0] not in ('driver1', 'driver2')]
+               ('driver1', 'Driver 1'), ('driver2', 'Driver 2'), ('nationality', 'Nationality'), ('base', 'Base'),
+               ('grid_group', 'Quick Race grid group (1 = front)')]
+# the classic cars' own drivers stay (Extra Drivers tab); they are not on the Quick Race grid
+CLASSIC_FIELDS = [f for f in TEAM_FIELDS if f[0] not in ('driver1', 'driver2', 'grid_group')]
 PERF_FIELDS = [('aero', 'drag', 'Drag'), ('aero', 'downforce', 'Downforce'),
                ('engine', 'peak_torque_nm', 'Peak torque (Nm)'), ('engine', 'rev_limit_rad_s', 'Rev limit (rad/s)'),
                ('engine', 'failure_rates', 'Failure rates'), ('gearbox', 'ratios', 'Gear ratios')]
@@ -1440,6 +1442,9 @@ class App(tk.Tk):
             for r in (self.ents or {}).get(section, []):
                 if 'nationality' not in r and original.get(r['id'], {}).get('nationality'):
                     r['nationality'] = original[r['id']]['nationality']
+        # packs made before 2026-11-29 have no Quick Race grid values: the game's groups, pace 50
+        if self.ents and season_pack.grid_defaults(self.ents):
+            self.log("Quick Race grid: the game's groups and pace 50 filled in (saved with the next Save)")
         for pane in self.team_panes + self.driver_panes:
             pane.form.set_choices('nationality', sorted(c['id'] for c in (self.ents or {}).get('countries', [])))
         self.fill_lists()

@@ -20,6 +20,9 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     pit lane, entry list); each of the 22 drivers needs exactly one seat
   DATABASE/dynamics.json            per-team car performance: aero, engine, gearbox, failure rates (tools/dynamics.py)
   DATABASE/points.txt               the points of 1st, 2nd, ... (read by the game itself, runtime/mods.cpp)
+                                    entities.json also holds the Quick Race grid: teams grid_group (1 = front row
+                                    group; the game's 1 1 1 3 2 2 3 2 4 4 4) and drivers grid_pace (0-100, 50
+                                    neutral); build writes them to DATABASE/grid.txt (runtime/grid.cpp)
   CARS/<team>/livery/*.png          base paint (uv0) and sponsor decals (uv1) of the race model, their low-detail
                                     (LOD) versions for distant cars, panels, driver branding swaps (one per car);
                                     names differ per team: template.json "teams" says which file is which
@@ -142,6 +145,11 @@ HELMET_MODELS = ([('offline.wad', f'Animations/Driver/Helmet/{n}.sg') for n in
 # _Blur0-3.gtf, the higher numbers drawn as the wheel spins faster); a custom maker is a set
 # WHEELS/SideWalls/<name>_SideWall_Blur0-3 made in the pack (new_tyre_maker), which build adds to the archives. The sidewall normal map has no lettering.
 SIDEWALLS = 'Models/TextureSwaps/Wheels/SideWalls/'
+# Quick Race grid (runtime/grid.cpp): each AI driver scores 200 x team grid_group + random(1..200) - 2 x (grid_pace -
+# 50), lowest first, the players last; the game's groups (by team position in its script) as defaults
+GRID_GROUPS = {'Renault': 1.0, 'McLaren': 1.0, 'Ferrari': 1.0, 'Toyota': 3.0, 'Williams': 2.0, 'Honda': 2.0,
+               'RedBull': 3.0, 'BMW': 2.0, 'Midland': 4.0, 'ToroRosso': 4.0, 'SuperAguri': 4.0}
+GRID_BY_POSITION = [1.0, 1.0, 1.0, 3.0, 2.0, 2.0, 3.0, 2.0, 4.0, 4.0, 4.0]
 TYRE_MAKERS = {'Bridgestone': 'Default_SideWall_BS', 'Michelin': 'Default_SideWall_M'}
 SIDEWALL_LEVELS = 4
 # the race model's detail levels (CarParts.sg branches), each exported to its own model file
@@ -375,6 +383,42 @@ def read_entities(path):
     ents = json.loads(Path(path).read_text(encoding='utf-8'))
     entities.migrate(ents)
     return ents
+
+
+def grid_defaults(ents):
+    """Gives the race teams without a grid_group the game's and their drivers without a grid_pace 50; returns how
+    many values were added (packs made before 2026-11-29 have none)."""
+    n = 0
+    teams = ents.get('teams', [])[:entities.RACE_TEAMS]
+    seated = {t.get(k) for t in teams for k in ('driver1', 'driver2')}
+    for i, t in enumerate(teams):
+        if 'grid_group' not in t:
+            t['grid_group'] = GRID_GROUPS.get(t['id'], GRID_BY_POSITION[i])
+            n += 1
+    for d in ents.get('drivers', []):
+        if d['id'] in seated and 'grid_pace' not in d:
+            d['grid_pace'] = 50.0
+            n += 1
+    return n
+
+
+def write_grid(pack, ents):
+    """DATABASE/grid.txt from the grid values of entities.json (removed when there are none)."""
+    lines = [f"team {t['id']} {float(t['grid_group']):g}" for t in ents.get('teams', [])
+             if t.get('grid_group') is not None]
+    lines += [f"driver {d['id']} {float(d['grid_pace']):g}" for d in ents.get('drivers', [])
+              if d.get('grid_pace') is not None]
+    out = Path(pack) / 'DATABASE' / 'grid.txt'
+    text = ('# Quick Race grid (season_pack.py build, from entities.json grid_group / grid_pace)\n' +
+            ''.join(line + '\n' for line in lines)) if lines else ''
+    if not text:
+        if out.exists():
+            out.unlink()
+            print("DATABASE/grid.txt: removed (the game's Quick Race grid)")
+        return
+    if not out.exists() or out.read_text(encoding='utf-8') != text:
+        out.write_text(text, encoding='utf-8', newline='\n')
+        print(f'DATABASE/grid.txt: Quick Race grid ({len(lines)} values)')
 
 
 def car_of(ents, team):
@@ -774,9 +818,11 @@ def cmd_template(usrdir, pack, models):
         team = Path(rel).parts[1] if rel.startswith('CARS/') else None
         info['used_in'] = used_in(rel, info['targets'], team_roles.get(team))
     log(f'{write_reflection_masks(pack, manifest, reflections)} reflection masks (greyscale copies of the alpha)')
-    log('Database files: entities.json, dynamics.json, points.txt')
+    log('Database files: entities.json, dynamics.json, points.txt, grid.txt')
     db = pack / 'DATABASE'
     db.mkdir(parents=True, exist_ok=True)
+    grid_defaults(ents)
+    write_grid(pack, ents)
     (db / 'entities.json').write_text(json.dumps(ents, indent=1, ensure_ascii=False), encoding='utf-8', newline='\n')
     manifest['database'] = sha1(db / 'entities.json')
     dyn = dynamics.export(dynamics.parse(game.get('offline.wad', 'dynamics.bin')))
@@ -1124,6 +1170,9 @@ def cmd_build(usrdir, pack):
         if n:
             outputs['DATABASE/offline.wad/dynamics.bin'] = dynamics.build(dyn)
             print(f'DATABASE/dynamics.json: {n} change(s)')
+    db = pack / 'DATABASE' / 'entities.json'
+    if db.exists():
+        write_grid(pack, read_entities(db))
     for rel in manifest.get('built', []):
         if rel not in outputs and (pack / rel).exists():
             (pack / rel).unlink()
