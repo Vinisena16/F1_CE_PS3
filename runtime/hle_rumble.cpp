@@ -102,7 +102,7 @@ void rumble(u32 ctl, bool active) {
 
 void sub_003574C0(PPUContext& __restrict c);
 void ai_drive_update(PPUContext& c, u32 ctl, bool driving);   // hle_aidrive.cpp
-void mfd_controller_tick(bool driving);                        // hle_mfd.cpp
+void mfd_controller_tick(u32 ctl, bool driving);               // hle_mfd.cpp
 
 // the per-frame controller update (r3 controller, r4 driving); 02.00 vibrates the pad at its end
 bool controller_update_hook(PPUContext& c) {
@@ -132,7 +132,7 @@ bool controller_update_hook(PPUContext& c) {
     sub_003574C0(c);
     inside = false;
     if (runs) {
-        mfd_controller_tick(driving);
+        mfd_controller_tick(ctl, driving);
         ai_drive_update(c, ctl, driving);
     }
     if (wheel_log && runs) {   // the controller's action flags (+0x168) when they change

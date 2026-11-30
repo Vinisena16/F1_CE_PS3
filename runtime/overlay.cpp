@@ -790,6 +790,28 @@ void sample_laptimes(u64 now) {
         for (int s = 0; s < 2; s++) {
             const u32 car = ld32(tl + 0x1AC8 + (u32)(t * 12 + s * 4));
             if (!car || !mem::readable(car + 0xCC, 4)) continue;
+            // Opt-in benchmark trace of consecutive lap crossings. Kept separate
+            // from the fastest-lap display so averages can include ordinary laps.
+            if (getenv("F1CE_TIMING_LOG")) {
+                struct Crossing { u32 car = 0, tick = 0; int lap = 0; };
+                static Crossing crossings[22];
+                Crossing& previous = crossings[t * 2 + s];
+                const int lap = (s16)ld16(car + 0x5C);
+                const u32 tick = ld32(0x100DB35C);
+                if (previous.car != car || lap < previous.lap || tick < previous.tick)
+                    previous = {car, tick, lap};
+                if (lap != previous.lap) {
+                    if (lap == previous.lap + 1 && previous.lap >= 2) {
+                        const u32 phys = ld32(car + 28);
+                        const int type = phys ? ld8(phys + 2489) : -1;
+                        const int compound = phys ? ld8(phys + 2490) : -1;
+                        LOG_I("timing: team=%d seat=%d lap=%d seconds=%.3f wet=%.3f type=%d compound=%d status=%08x best=%d",
+                              t, s, previous.lap, (tick - previous.tick) * dt, cur.wetness,
+                              type, compound, ld32(car + 104), (s16)ld16(car + 0xC8));
+                    }
+                    previous = {car, tick, lap};
+                }
+            }
             const s16 best = (s16)ld16(car + 0xC4 + 4);
             if (best <= 0) continue;
             bool is_human = (ld32(car + 0x64) & 2u) != 0;
@@ -1019,15 +1041,80 @@ void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
     const float S = std::min(W / 1280.0f, H / 720.0f);
     const ImU32 GREEN = IM_COL32(124, 224, 138, 255);
     const ImU32 AMBER = IM_COL32(244, 198, 96, 255);
+    const ImU32 CYAN = IM_COL32(126, 204, 248, 255);
     const ImU32 SILVER = IM_COL32(218, 222, 232, 255);
     const ImU32 tyre_col = mfd_tyre_color(g_mfd_ov.tyre_code);
 
     // Position on the right edge below the native lap timer (and below F4 Fastest Lap when active)
-    const float bw = 204 * S;
+    const float bw = (expanded && g_mfd_ov.menu_mode) ? (224 * S) : (204 * S);
     const float x1 = W - 14 * S, x0 = x1 - bw;
     float cur_y = (lap_on ? 164.0f : 92.0f) * S;
 
-    if (expanded) {
+    if (expanded && g_mfd_ov.menu_mode) {
+        // Integrated 5-row 2006 F1 broadcast Car MFD (UP/DN select row, LT/RT adjust value)
+        const float sz_hdr = 12.5f * S, sz_tag = 12.0f * S, sz_val = 13.5f * S, sz_note = 11.2f * S;
+        const float hdr_h = 19 * S, row_h = 22 * S, cell_w = 52 * S;
+        const float note_h = g_mfd_ov.note.empty() ? 0.0f : 18 * S;
+        const float y0 = cur_y, y1 = y0 + hdr_h + row_h * 5 + note_h;
+
+        // Header bar: 2006 FOM steel-blue metallic gradient
+        f1_grad_rect(dl, ImVec2(x0, y0), ImVec2(x1, y0 + hdr_h), IM_COL32(108, 118, 144, 238), IM_COL32(72, 79, 100, 242));
+        const float hw = text_w(F.medium, sz_hdr, "CAR MFD");
+        f1_shadow_text(dl, F.medium, sz_hdr, ImVec2(x0 + (bw - hw) * 0.5f, y0 + 3 * S), WHITE, "CAR MFD", S);
+
+        const char* tags[5] = {"PIT", "BIAS", "TC", "ABS", "FUEL"};
+        const std::string vals[5] = {
+            g_mfd_ov.tyre_label.empty() ? std::string("AUTO") : g_mfd_ov.tyre_label,
+            g_mfd_ov.bias_label.empty() ? std::string("BAL") : g_mfd_ov.bias_label,
+            g_mfd_ov.tc_label.empty() ? std::string("OFF") : g_mfd_ov.tc_label,
+            g_mfd_ov.abs_on ? std::string("ON") : std::string("OFF"),
+            g_mfd_ov.fuel_label.empty() ? std::string("AUTO") : g_mfd_ov.fuel_label,
+        };
+        const ImU32 cols[5] = {
+            tyre_col,
+            CYAN,
+            g_mfd_ov.tc_on ? GREEN : AMBER,
+            g_mfd_ov.abs_on ? GREEN : AMBER,
+            CYAN,
+        };
+        const int cur_row = std::clamp(g_mfd_ov.cursor, 0, 4);
+        for (int i = 0; i < 5; i++) {
+            const float ry0 = y0 + hdr_h + i * row_h;
+            const float ry1 = ry0 + row_h;
+            const bool sel = (i == cur_row);
+            // Left label cell: metallic white when highlighted, steel-grey otherwise
+            if (sel) f1_grad_rect(dl, ImVec2(x0, ry0), ImVec2(x0 + cell_w, ry1), IM_COL32(244, 246, 250, 246), IM_COL32(206, 211, 220, 246));
+            else f1_grad_rect(dl, ImVec2(x0, ry0), ImVec2(x0 + cell_w, ry1), IM_COL32(118, 124, 138, 236), IM_COL32(84, 89, 102, 240));
+            // Right value cell
+            if (sel) f1_grad_rect(dl, ImVec2(x0 + cell_w, ry0), ImVec2(x1, ry1), IM_COL32(48, 56, 70, 242), IM_COL32(26, 30, 40, 246));
+            else f1_grad_rect(dl, ImVec2(x0 + cell_w, ry0), ImVec2(x1, ry1), IM_COL32(28, 30, 36, 224), IM_COL32(12, 14, 18, 236));
+            // Right accent stripe (compound color on PIT row, highlight color on selected row)
+            dl->AddRectFilled(ImVec2(x1 - (sel ? 5.0f : 3.0f) * S, ry0 + 2 * S), ImVec2(x1 - 1 * S, ry1 - 2 * S),
+                              (i == 0 || sel) ? cols[i] : IM_COL32(76, 82, 98, 200));
+
+            const float tw = text_w(F.medium, sz_tag, tags[i]);
+            if (sel) text(dl, F.medium, sz_tag, ImVec2(x0 + (cell_w - tw) * 0.5f, ry0 + 5.0f * S), IM_COL32(22, 25, 32, 255), tags[i]);
+            else f1_shadow_text(dl, F.medium, sz_tag, ImVec2(x0 + (cell_w - tw) * 0.5f, ry0 + 5.0f * S), WHITE, tags[i], S);
+
+            f1_shadow_text(dl, F.medium, sz_val, ImVec2(x0 + cell_w + 10 * S, ry0 + 3.5f * S), cols[i], vals[i], S);
+            if (sel) {
+                const float aw = text_w(F.medium, sz_note, "< >");
+                f1_shadow_text(dl, F.medium, sz_note, ImVec2(x1 - 10 * S - aw, ry0 + 5.0f * S), WHITE, "< >", S);
+            }
+            dl->AddLine(ImVec2(x0, ry0), ImVec2(x1, ry0), IM_COL32(18, 20, 26, 210), 1.0f);
+        }
+        dl->AddLine(ImVec2(x0 + cell_w, y0 + hdr_h), ImVec2(x0 + cell_w, y0 + hdr_h + row_h * 5), IM_COL32(18, 20, 26, 200), 1.0f);
+
+        if (!g_mfd_ov.note.empty()) {
+            const float ny0 = y0 + hdr_h + row_h * 5;
+            f1_grad_rect(dl, ImVec2(x0, ny0), ImVec2(x1, y1), IM_COL32(62, 68, 86, 236), IM_COL32(42, 46, 60, 240));
+            dl->AddLine(ImVec2(x0, ny0), ImVec2(x1, ny0), IM_COL32(18, 20, 26, 210), 1.0f);
+            const float nw = text_w(F.medium, sz_note, g_mfd_ov.note.c_str());
+            f1_shadow_text(dl, F.medium, sz_note, ImVec2(x0 + (bw - nw) * 0.5f, ny0 + 3 * S), SILVER, g_mfd_ov.note, S);
+        }
+        f1_frame(dl, ImVec2(x0, y0), ImVec2(x1, y1), S);
+        cur_y = y1 + 6 * S;
+    } else if (expanded) {
         // Expanded 4-way 2006 F1 broadcast Pit Tyre MFD card (UP=SOFT, DN=HARD, LT=INTER, RT=WET)
         const float sz_hdr = 12.5f * S, sz_dir = 12.0f * S, sz_val = 14.0f * S, sz_note = 11.5f * S;
         const float hdr_h = 19 * S, row_h = 21 * S, cell_w = 42 * S;
@@ -1099,7 +1186,7 @@ void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
         cur_y = y1 + 6 * S;
     }
 
-    if (aid_toast) {
+    if (aid_toast && !(expanded && g_mfd_ov.menu_mode)) {
         // Optional keyboard-only TC / ABS quick toast (F6 / F7)
         const float bh = 23 * S, tag_w = 48 * S;
         const float y0 = cur_y, y1 = y0 + bh;

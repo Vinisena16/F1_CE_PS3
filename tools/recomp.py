@@ -24,7 +24,13 @@ from ppc import (RA, RB, RC, RD, RS, SIMM, UIMM, DS, BO, BI, BD, LI, AA, LK, CRF
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "generated"
 CHUNK = 400
-HOOKS = {0x3FB310: "camera_projection_hook",   # camera projection and frustum, see runtime/hle_aspect.cpp
+HOOKS = {0x109BF4: "pit_fuel_hook",
+         0x3FB310: "camera_projection_hook",   # camera projection and frustum, see runtime/hle_aspect.cpp
+         0x10E54C: "opening_laps_failure_hook",
+         0x2B5F60: "career_engine_article_hook",
+         0x2AFAE4: "career_engine_review_hook",
+         0x2A5A90: "career_engine_history_hook",
+         0x2B5C98: "career_crash_article_hook", 0x2BE308: "career_crash_article_hook",
          0x2F0D14: "cube_render_hook", 0x2F3B34: "cube_render2_hook", 0x2F0390: "cube_wait_hook", 0x43B528: "cube_scene_hook",   # hle_cubemap.cpp
          0x2F141C: "skip_2f141c_hook", 0x2F1BEC: "skip_2f1bec_hook", 0x43F620: "skip_43f620_hook",   # hle_skipfn.cpp
          0x43FFA0: "skip_43ffa0_hook", 0x30388C: "skip_30388c_hook",
@@ -38,8 +44,10 @@ HOOKS = {0x3FB310: "camera_projection_hook",   # camera projection and frustum, 
          0x17B200: "car_tick_hook",   # hle_physics.cpp
          0x112818: "steer_input_hook", 0x1177F4: "suspension_hook",   # hle_handling.cpp
          0x1D5F50: "track_ai_speeds_hook", 0x1C04DC: "ai_faketimes_hook", 0xCB0E4: "ai_pit_strategies_hook",
-         0xE22B0: "ai_wet_speed_hook", 0x113F90: "tyre_wear_hook", 0x62761C: "career_trial_target_hook",   # hle_ai.cpp
+         0xE22B0: "ai_wet_speed_hook", 0x113F90: "tyre_wear_hook", 0x62761C: "career_trial_target_hook",
+         0xBF5C8: "weather_forecast_hook",   # hle_ai.cpp
          0x12E6D4: "penalty_tick_hook", 0x130EAC: "penalty_flags_hook",
+         0x12B90C: "penalty_finish_hook",
          0x120658: "penalty_issue_hook", 0x151BDC: "penalty_pitbox_hook",
          0x10CBBC: "mechanical_failures_hook",   # hle_penalties.cpp
          0x10D3E8: "tyre_mount_hook",   # hle_mfd.cpp
@@ -55,6 +63,7 @@ HOOKS = {0x3FB310: "camera_projection_hook",   # camera projection and frustum, 
          0x1BFC14: "points_hook"}   # mods.cpp: championship points for a finishing position (season pack)
 # debug probes: runtime code called with the context before the instruction at that address
 PROBES = {0x1187EC: "probe_1187ec", 0x11B05C: "probe_11b05c",   # hle_physics.cpp
+          0x10E6F8: "engine_blowout_probe",  # scheduled failure sets engine power to zero
           0x249518: "shake_tick_probe", 0x249B38: "shake_tick_probe",   # hle_physics.cpp: before a main loop tick
           0x249550: "shake_frame_probe", 0x249B40: "shake_frame_probe",   # and after the frame's last tick
           0x249504: "replay_ticks_probe", 0x249654: "replay_ticks_probe",   # hle_replay.cpp: the frame's tick count

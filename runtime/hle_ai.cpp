@@ -29,6 +29,7 @@
 //    strategies to the AI cars (staggering teammates so they never double-stack) and calls 0x11E7B0(car, &strat) so
 //    0xCC038 recalculates exact per-stint fuel loads automatically.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <chrono>
@@ -49,10 +50,14 @@ __attribute__((weak)) void sub_001D5F50(PPUContext& __restrict c);
 __attribute__((weak)) void sub_001C04DC(PPUContext& __restrict c);
 __attribute__((weak)) void sub_001BFDB0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000CB0E4(PPUContext& __restrict c);
+__attribute__((weak)) void sub_0010D3E8(PPUContext& __restrict c);
+bool hle_2006_tyres_enabled();
+void reliability_grid_start(u32 track_logic);
 __attribute__((weak)) void sub_0011E7B0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000E22B0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00113F90(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0062761C(PPUContext& __restrict c);
+__attribute__((weak)) void sub_000BF5C8(PPUContext& __restrict c);
 
 namespace {
 
@@ -113,7 +118,7 @@ constexpr TrackCalibration kBalancedTracks[] = {
     {"Suzuka",      "suzuka",      5785, 0.00f, 0.00f, 1.00f, 1.000f, 1.000f},   // benchmark (untouched)
     {"France",      "magnycours",  4354, 3.20f, 3.65f, 1.16f, 1.045f, 0.962f},   // Estoril 1.76G, Adelaide 64.6 km/h
     {"Bahrain",     "bahrain",     5425, 3.20f, 3.65f, 1.16f, 1.040f, 0.961f},   // 50% corners < 3.0G, 3.15G median
-    {"Hungary",     "hungaroring", 4307, 3.20f, 3.65f, 1.15f, 1.040f, 0.952f},   // slow corners 2.91G, wide track
+    {"Hungary",     "hungaroring", 4307, 3.05f, 3.45f, 1.10f, 1.020f, 0.970f},   // slow corners 2.91G, wide track
     {"Nurburgring", "nurburgring", 5066, 3.20f, 3.65f, 1.15f, 1.035f, 0.961f},   // wide track (12.1m), conservative corners
     {"Brazil",      "interlagos",  4221, 3.00f, 3.45f, 1.12f, 1.015f, 0.970f},   // 51% corners < 3.0G
     {"Istanbul",    "istanbul",    5232, 3.00f, 3.45f, 1.12f, 1.015f, 0.976f},   // lowest median G (3.03G)
@@ -125,7 +130,7 @@ constexpr TrackCalibration kBalancedTracks[] = {
     {"Monaco",      "montecarlo",  3283, 2.85f, 3.25f, 1.08f, 1.022f, 0.976f},   // tight barriers: safe +2.2% corner lift (-0.75s extra)
     {"Malaysia",    "sepang",      5471, 3.15f, 3.60f, 1.14f, 1.028f, 0.967f},   // fast sweepers T5/T6/T12/T13 (-1.55s extra)
     {"Silverstone", "silverstone", 5033, 2.90f, 3.35f, 1.10f, 1.000f, 0.987f},
-    {"Spain",       "barcelona",   4536, 2.90f, 3.35f, 1.10f, 1.000f, 0.988f},
+    {"Spain",       "barcelona",   4536, 0.00f, 0.00f, 1.00f, 1.000f, 1.000f},
     {"Monza",       "monza",       5680, 3.10f, 3.60f, 1.14f, 1.030f, 0.979f},   // (-0.75s extra)
 };
 
@@ -152,7 +157,10 @@ double menger_curvature(const std::vector<Vec3>& pts, int idx, int h) {
     return 2.0 * std::sqrt(cx * cx + cy * cy + cz * cz) / (ab * bc * ca);
 }
 
+std::atomic<bool> g_balanced_hungary{false};
+
 void apply_track_pace(u32 track_data, const PaceConfig& cfg) {
+    g_balanced_hungary.store(false);
     if (!mem::readable(track_data, 0x100)) return;
     const u32 seg_ptr = ld32(track_data + 0xEC);
     const u32 seg_cnt = ld32(track_data + 0xF4);
@@ -174,6 +182,7 @@ void apply_track_pace(u32 track_data, const PaceConfig& cfg) {
     }
 
     const u32 n_pts = (u32)pts.size();
+    g_balanced_hungary.store(cfg.mode == PaceMode::balanced && n_pts == 4307);
     const char* track_name = "custom";
     float g_slow = 3.00f, g_fast = 3.45f, max_boost = 1.12f, corner_mul = 1.00f;
 
@@ -247,6 +256,14 @@ void apply_track_pace(u32 track_data, const PaceConfig& cfg) {
             }
         }
 
+        // Sepang's final hairpin has narrow side-by-side lines. Preserve native
+        // braking/corner targets there while the rest of Balanced retains its pace.
+        const int start_point = (s16)ld16(s + 0x18);
+        if (cfg.mode == PaceMode::balanced && n_pts == 5471 && sc < 50.0f &&
+            start_point >= (int)(n_pts * 9 / 10)) {
+            boost = 1.0;
+            LOG_I("ai pace: Sepang final slow corner retains native targets (point %d, %.1f m/s)", start_point, sc);
+        }
         const float new_sc = std::clamp((float)((double)sc * boost), 5.0f, 85.0f);
         const float ratio = new_sc / sc;
         if (std::fabs(ratio - 1.0f) > 0.001f) {
@@ -296,6 +313,9 @@ void scale_faketimes(PPUContext& c, u32 fkt_obj, u32 track_info, const PaceConfi
         for (const auto& t : kBalancedTracks) {
             if (stem == t.fkt_name) { bal = t.fkt_scale; break; }
         }
+        // Fast retains its earlier references when Balanced is recalibrated.
+        if (stem == "hungaroring") bal = 0.952f;
+        if (stem == "barcelona") bal = 0.988f;
         scale = std::clamp(bal * 0.975f, 0.90f, 1.0f);
     } else if (cfg.mode == PaceMode::custom) {
         // Corner speed multiplier m moves lap time roughly by 1 / (1 + 0.55 * (m - 1))
@@ -634,9 +654,9 @@ TyreWearConfig parse_tyre_wear() {
         cfg.dry_mult = 1.5f;
         cfg.soft_extra = 1.12f;
         cfg.wet_mult = 1.15f;
-        cfg.dry_threshold = 0.22f;
-        cfg.hard_loss = 0.15f;
-        cfg.soft_loss = 0.18f;
+        cfg.dry_threshold = 0.32f;
+        cfg.hard_loss = 0.12f;
+        cfg.soft_loss = 0.15f;
         cfg.wet_loss = 0.15f;
         cfg.label = "mild (1.5x)";
         return cfg;
@@ -844,12 +864,39 @@ bool career_trial_target_hook(PPUContext& c) {
 // 0xCB0E4(trackLogic): assigns initial pit stop strategies & stint fuel to every AI car before a race.
 bool ai_pit_strategies_hook(PPUContext& c) {
     static thread_local bool inside = false;
-    if (inside || !strategies_enabled()) return false;
+    if (!inside) reliability_grid_start((u32)c.r[3]);
+    if (inside || (!strategies_enabled() && !hle_2006_tyres_enabled())) return false;
     const u32 track_logic = (u32)c.r[3];
     inside = true;
     sub_000CB0E4(c);
     inside = false;
-    diversify_pit_strategies(c, track_logic);
+    if (strategies_enabled()) diversify_pit_strategies(c, track_logic);
+    // Grid tyres may already be fitted when retail assigns the pit strategy. Only revisit dry AI tyres.
+    if (hle_2006_tyres_enabled() && sub_0010D3E8 && track_logic &&
+        mem::readable(track_logic + 0x1AC8, 11 * 12) && (ld64(track_logic + 2056) & (1ull << 61))) {
+        const auto humans = collect_human_entities();
+        unsigned hard = 0, soft = 0;
+        for (unsigned team = 0; team < 11; ++team) {
+            for (unsigned seat = 0; seat < 2; ++seat) {
+                const u32 car = ld32(track_logic + 0x1AC8 + team * 12 + seat * 4);
+                if (!car || !mem::readable(car, 0xA0) || is_human_car(track_logic, car, humans)) continue;
+                const u32 phys = ld32(car + 28);
+                if (!phys || !mem::readable(phys + 2489, 2) || ld8(phys + 2489) != 0) continue;
+                const u32 compound = ld8(car + 0x9F) >= 2 ? 1u : 0u;
+                if (ld8(phys + 2490) != compound) {
+                    PPUContext mount = c;
+                    mount.r[3] = phys;
+                    mount.r[4] = 0;
+                    mount.r[5] = compound;
+                    mount.r[6] = 1;
+                    sub_0010D3E8(mount);
+                }
+                if (ld8(phys + 2490) == 1) ++soft;
+                else ++hard;
+            }
+        }
+        LOG_I("tyre_rule 2006: race grid after strategy assignment: %u Soft, %u Hard (dry AI)", soft, hard);
+    }
     return true;
 }
 
@@ -879,87 +926,206 @@ float ai_wet_drop() {
     return drop;
 }
 
-bool ai_wet_speed_hook(PPUContext& c) {
-    static thread_local bool inside = false;
-    const float drop = ai_wet_drop();
-    if (inside || drop <= 0.171f) return false;
-
-    if (!mem::readable(0x100DB3B8, 4)) return false;
-    const u32 track_logic = ld32(0x100DB3B8);
-    if (!track_logic || !mem::readable(track_logic + 0x80C, 4)) return false;
-    const u32 weather = ld32(track_logic + 0x80C);
-    if (!weather || !mem::readable(weather + 0x24, 4)) return false;
-
-    const float wetness = std::clamp(ldf(weather + 0x24), 0.0f, 1.0f);
-    if (wetness <= 0.01f) return false;
-
-    const u32 out = (u32)c.r[4];
-    inside = true;
-    sub_000E22B0(c);
-    inside = false;
-
-    const float retail_mult = std::clamp(1.0f - 0.17f * wetness, 0.50f, 1.0f);
-    const float target_mult = std::clamp(1.0f - drop * wetness, 0.50f, 1.0f);
-    const float extra = target_mult / retail_mult;
-    const float retail_hi_cut = 80.0f * retail_mult + 0.25f;
-    const float wet_floor = 20.0f - 6.0f * wetness;   // 20 m/s dry -> 14 m/s (50 km/h) in full heavy rain
-
-    auto adjust_one = [&](float v) -> float {
-        if (!std::isfinite(v) || v <= 5.0f || v >= 84.0f) return v;
-        if (v < retail_hi_cut) return std::max(wet_floor, v * extra);
-        if (v >= 79.5f) {
-            // Fast corners (80..84 m/s) that retail's 80 m/s cutoff skipped completely
-            const float t = std::clamp((v - 79.5f) / 4.5f, 0.0f, 1.0f);
-            const float mult = target_mult + (1.0f - target_mult) * t;
-            return std::max(wet_floor, v * mult);
-        }
-        return v;
-    };
-
-    float sp[6];
-    for (int i = 0; i < 6; i++) sp[i] = adjust_one(ldf(out + 68 + 4 * i));
-    // Keep right/left passing-line speeds <= center racing-line speed
-    if (sp[1] > sp[0]) sp[1] = sp[0];
-    if (sp[2] > sp[0]) sp[2] = sp[0];
-    if (sp[4] > sp[3]) sp[4] = sp[3];
-    if (sp[5] > sp[3]) sp[5] = sp[3];
-    for (int i = 0; i < 6; i++) stf(out + 68 + 4 * i, sp[i]);
-
-    using clock = std::chrono::steady_clock;
-    static auto s_last_log = clock::now() - std::chrono::seconds(60);
-    const auto now = clock::now();
-    if (now - s_last_log >= std::chrono::seconds(30)) {
-        s_last_log = now;
-        LOG_I("ai pace: wet scaling active (wetness=%.0f%%, retail=%.3fx -> target=%.3fx, extra=%.3fx)",
-              wetness * 100.0f, retail_mult, target_mult, extra);
-    }
-    return true;
-}
-
-// Retail dynamics.bin section 9 gives Dry Soft only +2.28% more peak grip than Hard (1.79 vs 1.75 -> ~0.35-0.45 s/lap
-// fresh), making Soft strictly worse than Hard once realistic tyre wear is active. F1CE_SOFT_GRIP (default off; 1: 1.042x,
-// lifting effective peak grip to ~1.865 vs 1.75 = +6.6% -> ~0.9-1.2 s/lap faster when new) makes the Soft vs Hard
-// speed/wear trade-off genuinely worthwhile in qualifying, undercuts and multi-stop races.
-float soft_grip_boost() {
-    static const float boost = [] {
-        const char* e = getenv("F1CE_SOFT_GRIP");
-        if (!e || !*e) return 1.0f;   // (off by default: the original grip)
+// ------------------------------------------------------------------ 2007+ Two-Compound Tyre Rule (F1CE_TYRE_RULE)
+// Shared with hle_mfd.cpp: enables AI Soft/Hard grid & pit variety, AI Soft cornering pace/degradation, and player
+// mandatory two-compound tracking in dry races. Default OFF (original 2006).
+bool hle_tyre_rule_enabled() {
+    static const bool on = [] {
+        if (g_online_image) return false;
+        const char* e = getenv("F1CE_TYRE_RULE");
+        if (!e || !*e) return false;
         std::string s(e);
         for (char& ch : s) ch = (char)tolower((unsigned char)ch);
-        if (s == "0" || s == "off" || s == "original") return 1.0f;
-        if (s == "1" || s == "on" || s == "realistic") {
-            LOG_I("tyre_grip: realistic Dry Soft peak grip active (+4.2%% -> ~1.865 vs Hard 1.75)");
-            return 1.042f;
-        }
-        char* end = nullptr;
-        float v = strtof(e, &end);
-        if (end && end != e && std::isfinite(v) && v >= 1.0f && v <= 1.12f) {
-            LOG_I("tyre_grip: custom Dry Soft peak grip multiplier %.3fx", v);
-            return v;
-        }
-        return 1.042f;
+        const bool v = (s == "1" || s == "on" || s == "2007" || s == "mandatory" || s == "both");
+        if (v) LOG_I("tyre_rule: 2007+ mandatory two-compound rule enabled (AI Soft/Hard + pace + player enforcement)");
+        return v;
     }();
-    return boost;
+    return on;
+}
+
+bool hle_2006_tyres_enabled() {
+    static const bool enabled = [] {
+        const char* value = getenv("F1CE_TYRE_RULE");
+        return !g_online_image && value && std::strcmp(value, "2006") == 0;
+    }();
+    return enabled;
+}
+
+namespace {
+bool ai_compounds_enabled() {
+    return hle_2006_tyres_enabled() || hle_tyre_rule_enabled();
+}
+
+float sprint_wear_rate(float rate, bool mild_dry = false) {
+    const u32 tl = ld32(0x100DB3B8);
+    const u32 settings = ld32(0x101108A4);
+    if (!tl || !mem::readable(tl + 2056, 8) || !(ld64(tl + 2056) & (1ull << 61)) ||
+        !settings || !mem::readable(settings + 0xB0, 4)) return rate;
+    const float distance = ldf(settings + 0xB0);
+    if (!(distance > 0.0f && distance < 1.0f) || rate <= 1.0f) return rate;
+    // Mild dry wear needs less amplification on top of native scaled race wear.
+    if (mild_dry) return 1.0f + (rate - 1.0f) * distance * distance;
+    if (distance >= 0.45f) return rate;
+    return 1.0f + (rate - 1.0f) * (distance / 0.45f);
+}
+
+float g_ai_soft_pace[22] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+enum class WeatherDynMode { original, realistic, dramatic };
+
+WeatherDynMode weather_dyn_mode() {
+    static const WeatherDynMode mode = [] {
+        if (g_online_image) return WeatherDynMode::original;
+        const char* e = getenv("F1CE_WEATHER_DYN");
+        if (!e || !*e) return WeatherDynMode::original;
+        std::string s(e);
+        for (char& ch : s) ch = (char)tolower((unsigned char)ch);
+        if (s == "1" || s == "on" || s == "realistic") {
+            LOG_I("weather_dyn: realistic dynamic weather enabled (more showers & shorter-race transitions)");
+            return WeatherDynMode::realistic;
+        }
+        if (s == "2" || s == "dramatic" || s == "high") {
+            LOG_I("weather_dyn: dramatic dynamic weather enabled (frequent showers & mid-race changes)");
+            return WeatherDynMode::dramatic;
+        }
+        return WeatherDynMode::original;
+    }();
+    return mode;
+}
+
+const char* weather_state_name(s32 st) {
+    switch (st) {
+        case 1: return "Sunny";
+        case 2: return "Overcast";
+        case 3: return "LightRain";
+        case 4: return "HeavyRain";
+        default: return "?";
+    }
+}
+}  // namespace
+
+// 0xBF5C8(weatherObj, sessionIdx): builds the multi-phase weather forecast for a session (0..4=Prac/Quali/Warmup, 5=Race).
+// Retail starts rain in only ~6.3% of sessions and splits races into 750 s phases (so 20-25% races can never transition
+// Sunny -> Overcast -> Rain). When F1CE_WEATHER_DYN is enabled, lift rainChance / volatility realistically (preserving
+// desert tracks like Bahrain and leaving fixed weather overrides untouched) and compress multi-phase forecasts to fit
+// 20%-50% races cleanly using the game's own native phase generator.
+bool weather_forecast_hook(PPUContext& c) {
+    static thread_local bool inside = false;
+    const WeatherDynMode mode = weather_dyn_mode();
+    if (inside || mode == WeatherDynMode::original) return false;
+
+    const u32 weather = (u32)c.r[3];
+    const s32 sess = (s32)c.r[4];
+    if (!weather || sess < 0 || sess > 5 || !mem::readable(weather + 4640, 4)) return false;
+
+    // Respect explicit fixed weather choices (1=Sunny, 2=Overcast, 3=LightRain, 4=HeavyRain).
+    // Only enhance Random/Dynamic sessions (0 or 5).
+    const u32 w_mode = ld32(weather + 0);
+    if (w_mode != 0 && w_mode != 5) return false;
+
+    const u32 orig_rain_u = ld32(weather + 4632);
+    const float orig_rain = std::bit_cast<float>(orig_rain_u);
+    const u32 orig_wet_wknd = ld32(weather + 4636);
+    if (!std::isfinite(orig_rain) || orig_rain < 0.0f || orig_rain > 1.0f) return false;
+
+    // Keep desert tracks (Bahrain: orig_rain = 0.10) dry in realistic mode
+    if (orig_rain <= 0.15f && mode == WeatherDynMode::realistic) return false;
+
+    // Read TrackInfo* from global 0x10112988 (TOC - 27052): trackInfo + 192 = weather volatility
+    u32 track_info = 0;
+    if (mem::readable(0x10112988, 4)) {
+        const u32 p1 = ld32(0x10112988);
+        if (p1 && mem::readable(p1, 4)) {
+            const u32 ti = ld32(p1);
+            if (ti && mem::readable(ti + 196, 4)) track_info = ti;
+        }
+    }
+    const u32 orig_vol_u = track_info ? ld32(track_info + 192) : 0;
+    const float orig_vol = track_info ? std::bit_cast<float>(orig_vol_u) : 0.5f;
+
+    float new_rain = orig_rain;
+    float new_vol = orig_vol;
+    float wet_wknd_prob = 0.55f;
+    if (orig_rain <= 0.15f) {
+        // Dramatic mode only: small chance of a rare desert shower
+        new_rain = 0.28f;
+        new_vol = std::max(orig_vol, 0.55f);
+        wet_wknd_prob = 0.25f;
+    } else if (mode == WeatherDynMode::realistic) {
+        new_rain = std::clamp(orig_rain + 0.22f, 0.25f, 0.85f);
+        new_vol = std::max(orig_vol, 0.68f);
+        wet_wknd_prob = 0.55f;
+    } else {
+        new_rain = std::clamp(orig_rain + 0.35f, 0.40f, 0.92f);
+        new_vol = std::max(orig_vol, 0.82f);
+        wet_wknd_prob = 0.75f;
+    }
+
+    // Roll weekend rain bias once per weekend (keyed by weather object + session 0) so sessions share a coherent front
+    static u32 s_last_weather = 0;
+    static u32 s_wknd_wet = 0;
+    if (weather != s_last_weather || sess == 0) {
+        s_last_weather = weather;
+        std::random_device rd;
+        std::mt19937 rng(rd());
+        const float r01 = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+        s_wknd_wet = (r01 < wet_wknd_prob) ? 1u : 0u;
+    }
+
+    const u32 slot_hdr = weather + (u32)(sess * 752) + 0x340u;
+    const u32 orig_dur_u = ld32(slot_hdr + 20);
+    const float orig_dur = std::bit_cast<float>(orig_dur_u);
+    const bool dyn_on = ld8(weather + 12) != 0;
+
+    // For 15%-50% races (450..2400 s), temporarily expand slot duration so the native generator produces 3+ phases,
+    // then compress the resulting phase start/end ticks proportionally back into orig_dur.
+    float boosted_dur = orig_dur;
+    if (dyn_on && sess == 5 && std::isfinite(orig_dur) && orig_dur >= 450.0f && orig_dur < 2400.0f) {
+        boosted_dur = (mode == WeatherDynMode::dramatic) ? 2800.0f : 2400.0f;
+    }
+
+    st32(weather + 4632, std::bit_cast<u32>(new_rain));
+    st32(weather + 4636, s_wknd_wet);
+    if (track_info) st32(track_info + 192, std::bit_cast<u32>(new_vol));
+    if (boosted_dur > orig_dur + 1.0f) st32(slot_hdr + 20, std::bit_cast<u32>(boosted_dur));
+
+    inside = true;
+    sub_000BF5C8(c);
+    inside = false;
+
+    st32(weather + 4632, orig_rain_u);
+    st32(weather + 4636, orig_wet_wknd);
+    if (track_info) st32(track_info + 192, orig_vol_u);
+    if (boosted_dur > orig_dur + 1.0f) st32(slot_hdr + 20, orig_dur_u);
+
+    const s32 num_phases = std::clamp((s32)ld32(slot_hdr + 8), 1, 6);
+    if (boosted_dur > orig_dur + 1.0f && num_phases > 1) {
+        const double ratio = (double)orig_dur / (double)boosted_dur;
+        const s32 max_tick = (s32)std::lround((double)orig_dur * 50.02500915527344);
+        for (s32 k = 0; k < num_phases; k++) {
+            const u32 pbase = weather + (u32)(sess * 752) + 0xB0u + (u32)(k * 92);
+            const s32 st = (s32)ld32(pbase + 12);
+            const s32 en = (s32)ld32(pbase + 16);
+            s32 new_st = (k == 0) ? st : (s32)std::lround((double)st * ratio);
+            s32 new_en = (k + 1 == num_phases) ? max_tick : (s32)std::lround((double)en * ratio);
+            if (new_en < new_st + 50) new_en = new_st + 50;
+            st32(pbase + 12, (u32)new_st);
+            st32(pbase + 16, (u32)new_en);
+        }
+    }
+
+    std::string seq;
+    for (s32 k = 0; k < num_phases; k++) {
+        const u32 pslot = weather + (u32)(sess * 752) + 0x68u + (u32)(k * 92);
+        const s32 wst = (s32)ld32(pslot + 80);
+        if (k > 0) seq += " -> ";
+        seq += weather_state_name(wst);
+    }
+    LOG_I("weather_dyn: session %d (dur %.0fs, rain %.2f->%.2f, wet_wknd=%u) -> %d phases [%s]",
+          sess, orig_dur, orig_rain, new_rain, s_wknd_wet, num_phases, seq.c_str());
+    return true;
 }
 
 float current_track_wetness() {
@@ -971,12 +1137,116 @@ float current_track_wetness() {
     return std::clamp(ldf(weather + 0x24), 0.0f, 1.0f);
 }
 
+bool ai_wet_speed_hook(PPUContext& c) {
+    static thread_local bool inside = false;
+    const float configured_drop = ai_wet_drop();
+    const float drop = (configured_drop > 0.171f && g_balanced_hungary.load())
+        ? std::min(0.40f, configured_drop + 0.08f) : configured_drop;
+    const bool rule_on = ai_compounds_enabled();
+    if (inside || (drop <= 0.171f && !rule_on)) return false;
+
+    const float wetness = current_track_wetness();
+    const bool do_wet = (drop > 0.171f && wetness > 0.01f);
+
+    float soft_mult = 1.0f;
+    if (rule_on && wetness < 0.20f) {
+        const u32 ai_drv = (u32)c.r[3];
+        if (ai_drv && mem::readable(ai_drv + 624, 4)) {
+            const u32 slot = ld32(ai_drv + 624);
+            if (slot < 22) soft_mult = g_ai_soft_pace[slot];
+        }
+    }
+    const bool do_soft = std::fabs(soft_mult - 1.0f) > 0.0005f;
+    if (!do_wet && !do_soft) return false;
+
+    const u32 out = (u32)c.r[4];
+    inside = true;
+    sub_000E22B0(c);
+    inside = false;
+
+    float sp[6];
+    for (int i = 0; i < 6; i++) sp[i] = ldf(out + 68 + 4 * i);
+
+    if (do_wet) {
+        const float retail_mult = std::clamp(1.0f - 0.17f * wetness, 0.50f, 1.0f);
+        const float target_mult = std::clamp(1.0f - drop * wetness, 0.50f, 1.0f);
+        const float extra = target_mult / retail_mult;
+        const float retail_hi_cut = 80.0f * retail_mult + 0.25f;
+        const float wet_floor = 20.0f - 6.0f * wetness;   // 20 m/s dry -> 14 m/s (50 km/h) in full heavy rain
+
+        auto adjust_one = [&](float v) -> float {
+            if (!std::isfinite(v) || v <= 5.0f || v >= 84.0f) return v;
+            if (v < retail_hi_cut) return std::max(wet_floor, v * extra);
+            if (v >= 79.5f) {
+                // Fast corners (80..84 m/s) that retail's 80 m/s cutoff skipped completely
+                const float t = std::clamp((v - 79.5f) / 4.5f, 0.0f, 1.0f);
+                const float mult = target_mult + (1.0f - target_mult) * t;
+                return std::max(wet_floor, v * mult);
+            }
+            return v;
+        };
+        for (int i = 0; i < 6; i++) sp[i] = adjust_one(sp[i]);
+
+        using clock = std::chrono::steady_clock;
+        static auto s_last_log = clock::now() - std::chrono::seconds(60);
+        const auto now = clock::now();
+        if (now - s_last_log >= std::chrono::seconds(30)) {
+            s_last_log = now;
+            LOG_I("ai pace: wet scaling active (wetness=%.0f%%, retail=%.3fx -> target=%.3fx, extra=%.3fx)",
+                  wetness * 100.0f, retail_mult, target_mult, extra);
+        }
+    }
+
+    if (do_soft) {
+        for (int i = 0; i < 6; i++) {
+            if (std::isfinite(sp[i]) && sp[i] > 5.0f && sp[i] < 84.0f) {
+                sp[i] = std::clamp(sp[i] * soft_mult, 5.0f, 85.0f);
+            }
+        }
+    }
+
+    // Keep right/left passing-line speeds <= center racing-line speed
+    if (sp[1] > sp[0]) sp[1] = sp[0];
+    if (sp[2] > sp[0]) sp[2] = sp[0];
+    if (sp[4] > sp[3]) sp[4] = sp[3];
+    if (sp[5] > sp[3]) sp[5] = sp[3];
+    for (int i = 0; i < 6; i++) stf(out + 68 + 4 * i, sp[i]);
+    return true;
+}
+
+// Retail dynamics.bin section 9 gives Dry Soft only +2.28% more peak grip than Hard (1.79 vs 1.75 -> ~0.35-0.45 s/lap
+// fresh), making Soft strictly worse than Hard once realistic tyre wear is active. F1CE_SOFT_GRIP (default off; 1: 1.021x,
+// lifting effective peak grip to ~1.828 vs 1.75 = +4.4% -> lap-time advantage requires track validation) makes the Soft vs Hard
+// speed/wear trade-off genuinely worthwhile in qualifying, undercuts and multi-stop races.
+float soft_grip_boost() {
+    static const float boost = [] {
+        const char* e = getenv("F1CE_SOFT_GRIP");
+        if (!e || !*e) return 1.0f; // Keep the official 0.6.1 opt-in default.
+
+        std::string s(e);
+        for (char& ch : s) ch = (char)tolower((unsigned char)ch);
+        if (s == "0" || s == "off" || s == "original") return 1.0f;
+        if (s == "1" || s == "on" || s == "realistic") {
+            LOG_I("tyre_grip: realistic Dry Soft peak grip active (+2.1%% -> ~1.828 vs Hard 1.75)");
+            return 1.021f;
+        }
+        char* end = nullptr;
+        float v = strtof(e, &end);
+        if (end && end != e && std::isfinite(v) && v >= 1.0f && v <= 1.12f) {
+            LOG_I("tyre_grip: custom Dry Soft peak grip multiplier %.3fx", v);
+            return v;
+        }
+        return 1.021f;
+    }();
+    return boost;
+}
+
 // 0x113F90(car): updates tyre temperature, per-wheel wear (car + 0x8B0), and final 4-wheel tyre grip (car + 0x4D0).
 bool tyre_wear_hook(PPUContext& c) {
     static thread_local bool inside = false;
     const TyreWearConfig& cfg = tyre_wear_config();
     const float s_boost = soft_grip_boost();
-    if (inside || (cfg.mode == TyreWearMode::original && s_boost <= 1.0005f)) return false;
+    if (inside || (cfg.mode == TyreWearMode::original && s_boost <= 1.0005f && !ai_compounds_enabled())) return false;
 
     const u32 car = (u32)c.r[3];
     // Bit 1 of car + 0x1148 is SET when tyre wear is active (0x114988 runs when (flags & 2) != 0)
@@ -996,14 +1266,15 @@ bool tyre_wear_hook(PPUContext& c) {
     const bool is_dry = orig_hi > 0.001f && orig_hi < 0.20f;
     const bool is_soft = is_dry && orig_hi >= 0.080f;
     const bool apply_soft_boost = is_soft && s_boost > 1.0005f;
+    const bool need_ai_soft_track = ai_compounds_enabled() && (ld8(car + 0x2E0) != 0);
 
-    if (!wear_active && !apply_soft_boost) return false;
+    if (!wear_active && !apply_soft_boost && !need_ai_soft_track) return false;
 
     u32 mine_hi_u = orig_hi_u, mine_base_u = orig_base_u, mine_thr_u = orig_thr_u, mine_loss_u = orig_loss_u;
     float new_thr = orig_thr, new_loss = orig_loss;
 
     if (wear_active) {
-        const float rate_mult = is_dry ? (cfg.dry_mult * (is_soft ? cfg.soft_extra : 1.0f)) : cfg.wet_mult;
+        const float rate_mult = sprint_wear_rate(is_dry ? cfg.dry_mult * (is_soft ? cfg.soft_extra : 1.0f) : cfg.wet_mult, is_dry && cfg.mode == TyreWearMode::mild);
         const float new_hi = orig_hi * rate_mult;
         const float new_base = orig_base * rate_mult;
         new_thr = is_dry ? std::min(orig_thr, cfg.dry_threshold) : std::min(orig_thr, 0.35f);
@@ -1046,16 +1317,36 @@ bool tyre_wear_hook(PPUContext& c) {
         }
     }
 
-    if (!wear_active) return true;
-
-    // Apply proportional wear grip degradation to AI cars too (retail skips L_114DDC when car + 0x2E0 != 0)
     const bool is_ai = ld8(car + 0x2E0) != 0;
+    const bool rule_on = ai_compounds_enabled();
     float w[4], avg_w = 0.0f;
     for (int i = 0; i < 4; i++) {
         w[i] = std::clamp(ldf(car + 0x8B0 + 4 * i), 0.0f, 1.0f);
         avg_w += w[i];
     }
     avg_w *= 0.25f;
+
+    // Update per-slot AI Soft tyre cornering pace (used in ai_wet_speed_hook 0xE22B0 when F1CE_TYRE_RULE=2007)
+    if (is_ai && rule_on && mem::readable(car + 4444, 4)) {
+        const u32 ent = ld32(car + 4444);
+        if (ent && mem::readable(ent + 0x6C, 4)) {
+            const u32 slot = ld32(ent + 0x6C);
+            if (slot < 22) {
+                // Native 0x10D40C/0x10D51C use the fitted type and dry compound, even with stock wear.
+                if (ld8(car + 2489) == 0 && ld8(car + 2490) == 1) {
+                    const float thr = wear_active ? new_thr : 0.20f;
+                    const float denom = std::max(0.05f, 1.0f - thr);
+                    const float eff = std::clamp((avg_w - thr) / denom, 0.0f, 1.0f);
+                    // Fresh Soft: +0.8% target cornering speed; worn Soft fades to -1.0% vs Hard
+                    g_ai_soft_pace[slot] = 1.008f - 0.018f * eff;
+                } else {
+                    g_ai_soft_pace[slot] = 1.0f;
+                }
+            }
+        }
+    }
+
+    if (!wear_active) return true;
 
     static float s_ai_wear_sum = 0.0f;
     static int s_ai_wear_cnt = 0;

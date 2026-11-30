@@ -136,10 +136,26 @@ std::vector<Option> make_options() {
                        "threshold, raises end-of-stint grip loss (soft wears faster than hard), and degrades AI tyres fairly."));
     v.push_back(choice(GENERAL, "Soft tyre grip", "F1CE_SOFT_GRIP",
                        {{"Off (original PS3)", nullptr},
-                        {"On (realistic Soft pace)", "1"}}, 0,
-                       "In the original game Dry Soft only has +2.3% more peak grip than Hard (~0.4 s/lap fresh), making "
-                       "Soft rarely worth its higher wear. On raises fresh Dry Soft peak grip by +4.2% (~0.9-1.2 s/lap "
-                       "faster than Hard when new, fading naturally as wear builds) across practice, qualifying and races."));
+                        {"On (balanced Soft pace)", "1"}}, 0,
+                       "Adds 2.1% to Dry Soft peak grip (about 4.4% above Hard in total) across practice, qualifying "
+                       "and races. The bonus fades on wet surfaces. AI fresh Soft target cornering speed gains 0.8%."));
+    v.push_back(choice(GENERAL, "Tyre compound rule", "F1CE_TYRE_RULE",
+                       {{"Original (2006)", nullptr},
+                        {"2007+ (Soft + Hard mandatory)", "2007"},
+                        {"2006 Realistic (AI uses Soft & Hard)", "2006"}}, 0,
+                       "In the original 2006 game AI cars only ever run Hard tyres in the dry (grid and pit stops). "
+                       "2006 Realistic gives AI Soft tyres in dry practice and qualifying and selects race tyres by stop count. "
+                       "2007+ splits the AI grid across Soft and Hard with realistic Soft cornering pace/degradation and "
+                       "requires both player and AI to use at least one Soft and one Hard compound in dry races (waived if "
+                       "Intermediate or Wet tyres are used or the track gets wet)."));
+    v.push_back(choice(GENERAL, "Dynamic weather", "F1CE_WEATHER_DYN",
+                       {{"Original (PS3)", nullptr},
+                        {"Realistic (more showers)", "realistic"},
+                        {"Dramatic (frequent changes)", "dramatic"}}, 0,
+                       "In the original game rain starts in only ~6% of races and short races (<50%) rarely have enough "
+                       "750-second weather phases to transition from dry to rain. Realistic (~25-35% showers) and Dramatic "
+                       "(~50-60% changeable races) raise dynamic transition frequency while preserving track climates "
+                       "(e.g. Bahrain stays dry) and respecting fixed weather selections."));
     v.push_back(choice(GENERAL, "Penalty system", "F1CE_PENALTY_MODE",
                        {{"Original (PS3, rev limiter)", nullptr},
                         {"Drive-Through (2 warnings)", "drivethrough"},
@@ -152,19 +168,20 @@ std::vector<Option> make_options() {
                        "an immediate Drive-Through. In Practice/Qualifying, cuts simply invalidate the lap time."));
     v.push_back(choice(GENERAL, "Mechanical failures", "F1CE_RELIABILITY",
                        {{"Original (PS3)", nullptr},
-                        {"Realistic (player enabled)", "realistic"},
+                        {"Realistic (2006 teams)", "realistic"},
                         {"High (dramatic)", "high"}}, 0,
-                       "Enables full native mechanical failures (gradual engine power loss -> smoke blowout, sudden "
-                       "engine, gearbox, hydraulics, suspension) on the player's car during races while preserving "
-                       "2006 team reliability differences. Realistic: ~8-12% race risk for player; High: ~20-25% + AI."));
+                       "Realistic gives player and AI one team-based failure draw per race, after two protected laps. "
+                       "High increases native component failure rates."));
     v.push_back(choice(GENERAL, "On-track MFD", "F1CE_ONTRACK_MFD",
                        {{"Off (original)", nullptr},
-                        {"On (D-Pad tyres + F5/F6/F7)", "1"},
+                        {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", "1"},
+                        {"Quick D-Pad (Tyres only)", "quick"},
                         {"Keyboard only (F5/F6/F7)", "keyboard"}}, 0,
-                       "On-track Pit Tyre MFD while driving (menus, pause and replays stay normal): "
-                       "D-Pad Up = SOFT, Down = HARD, Left = INTER, Right = WET (tap same direction again for AUTO). "
-                       "Keyboard: F5 cycles pit tyres, F6 cycles Traction Control, F7 toggles ABS. "
-                       "Keyboard arrow steering is never intercepted; choose Keyboard only if you steer with the gamepad D-Pad."));
+                       "On-track MFD while driving (menus, pause and replays stay normal). "
+                       "Integrated MFD: 1st D-Pad press opens a 5-row Car MFD (Pit Tyre, Brake Bias, Traction Control, ABS, Fuel); "
+                       "Up/Down selects the row, Left/Right adjusts live, auto-hides after 5 s. "
+                       "Quick D-Pad: 1-tap pit tyres (Up=SOFT, Down=HARD, Left=INTER, Right=WET). "
+                       "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));
     v.push_back(header(GENERAL, "Discord"));
     v.push_back(toggle(GENERAL, "Discord Rich Presence", "F1CE_DISCORD_RPC",
                        "Shows your current circuit, team and lap on Discord via local IPC (requires a numeric "
