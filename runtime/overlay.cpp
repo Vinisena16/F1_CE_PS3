@@ -688,6 +688,19 @@ void f1_frame(ImDrawList* dl, ImVec2 a, ImVec2 b, float S) {
     dl->AddRect(a, b, IM_COL32(172, 178, 190, 165), 0.0f, 0, std::max(1.0f, 1.0f * S));
 }
 
+// ------------------------------------------------------------------ note (show_note)
+std::string g_note;                   // (g_m)
+std::atomic<u64> g_note_until{0};
+
+void draw_note(ImDrawList* dl, float W, float H) {
+    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float sz = 16 * S, tw = text_w(F.medium, sz, g_note.c_str());
+    const float x0 = (W - tw) * 0.5f - 12 * S, x1 = (W + tw) * 0.5f + 12 * S, y0 = 14 * S, y1 = y0 + 26 * S;
+    f1_grad_rect(dl, ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(34, 37, 44, 228), IM_COL32(14, 16, 20, 238));
+    f1_frame(dl, ImVec2(x0, y0), ImVec2(x1, y1), S);
+    text(dl, F.medium, sz, ImVec2(x0 + 12 * S, y0 + 5 * S), IM_COL32(255, 255, 255, 255), g_note);
+}
+
 void draw_fps(ImDrawList* dl, float W, float H) {
     const float S = std::min(W / 1280.0f, H / 720.0f);
     char num[16], ms[24];
@@ -1150,6 +1163,12 @@ void toggle_laptimes() {
     LOG_I("overlay: fastest lap overlay %s", now_on ? "on" : "off");
 }
 
+void show_note(const std::string& text, u64 duration_us) {
+    std::lock_guard lk(g_m);
+    g_note = text;
+    g_note_until = time_usec() + duration_us;
+}
+
 void set_penalty_banner(const PenaltyBanner& b) {
     std::lock_guard lk(g_m);
     g_pen = b;
@@ -1203,7 +1222,8 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         g_mfd_popup_until = 0;
         g_mfd_aid_until = 0;
     }
-    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !pen_on && !mfd_on) return false;
+    const bool note_on = now < g_note_until.load();
+    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on) return false;
     std::lock_guard lk(g_m);
     static bool inited = false;
     bool dialog = g_open.load() && g_st.kind != Kind::None;
@@ -1218,7 +1238,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         bar_mouse((float)win_w, (float)win_h);
         show_bar = bar_visible((float)win_w, (float)win_h);
     }
-    if (!dialog && !show_bar && !fps_on && !lap_on && !pen_on && !mfd_on) return false;
+    if (!dialog && !show_bar && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on) return false;
     if (!inited) { imgui_init(); inited = true; }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_w, (float)win_h);
@@ -1232,6 +1252,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     if (lap_on && !dialog) draw_laptimes(dl, (float)win_w, (float)win_h);
     if (mfd_on && !dialog) draw_mfd(dl, (float)win_w, (float)win_h, now, lap_on);
     if (pen_on && !dialog) draw_penalty_banner(dl, (float)win_w, (float)win_h);
+    if (note_on && !dialog) draw_note(dl, (float)win_w, (float)win_h);
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     bool tex_changed = false;

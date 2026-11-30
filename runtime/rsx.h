@@ -47,4 +47,7 @@ extern std::atomic<u64> g_report_oldest;   // frame of the oldest report not wri
 extern std::atomic<u64> g_report_want;     // the PPU waits for the reports of frames before this (0: none)
 void zpass_service();   // RSX thread, at its waits and draws: writes the wanted reports (blocking on their queries)
 std::string mem_report();   // the "rsx mem:" line: what the renderer caches hold (RSX thread only)
+void trace_request();       // F9 with F1CE_TRACE_KEY=1: trace the next frame(s) as F1CE_TRACE_FRAME (rsx_common.cpp)
+float gamma();              // display gamma of the presentation pass (F1CE_GAMMA, 1 = unchanged)
+float gamma_step(float delta);   // changes it (0 = back to 1) and returns the new value
 }  // namespace rsx

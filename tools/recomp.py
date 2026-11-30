@@ -68,6 +68,7 @@ PROBES = {0x1187EC: "probe_1187ec", 0x11B05C: "probe_11b05c",   # hle_physics.cp
           0x5514A4: "joblist_push",
           0x551278: "jobwait_551228", 0x551354: "jobwait_55127c", 0x55140C: "jobwait_5513b8",   # spu_pm.cpp: taken jobs
           0x5514A0: "jobpoll_551410",   # spu_pm.cpp: the MP3 decoder's "queue done?" poll
+          0x536E7C: "mp3_result_536e7c",   # spu_pm.cpp: negative MP3 decode results (music ring overrun)
           0x5BBBB4: "audio_cmd",   # hle_misc.cpp: the sound engine's command dispatch (F1CE_AUDIO_CMD_LOG)
           0x7534C: "lua_script_loaded", 0x75428: "lua_script_ran",   # hle_frontend.cpp: front-end script loader
           0x652494: "lineup_speech", 0x4C71CC: "lineup_engine", 0x4BE910: "lineup_player",   # lineup.cpp: season packs

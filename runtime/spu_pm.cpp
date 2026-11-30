@@ -23,6 +23,7 @@
 #include "spu.h"
 
 #include <array>
+#include <cstring>
 #include <map>
 #include <mutex>
 
@@ -1270,4 +1271,24 @@ void jobpoll_551410(PPUContext& c) {
     if (now - w >= 5000000 && window.compare_exchange_strong(w, now))
         LOG_I("job polls: MP3 decode job held back %llu times since the last report (taken, not finished)",
               (unsigned long long)held.exchange(0));
+}
+// fn 0x536dfc before its store of the decode result (0x536e7c): r3 = samples (both channels), r30 = the caller's out
+// word, r29 = stream + 0x10000. The music stream (fn 0xb3a7c) divides the result UNSIGNED by the channel count, so a
+// negative one becomes ~2^31 samples and the ring copy runs off user memory at 0x40000000. That crashed twice on the
+// return from a track to the menus (-12 on 2026-11-09, -2 on 2026-11-30) with the poll above in place. A negative
+// result is logged with the decoder state and treated as no samples.
+void mp3_result_536e7c(PPUContext& c) {
+    const s32 r = (s32)c.r[3];
+    if (r >= 0) return;
+    const u32 s = (u32)c.r[29];
+    const u32 dec = ld32((u32)c.r[2] + 21000);          // decoder work area pointer
+    const u32 buf = ld32(dec), out = buf + 0x2400 + 0x6C04;
+    auto f = [&](u32 off) { const u32 w = ld32(out + off); float v; std::memcpy(&v, &w, 4); return v; };
+    static std::atomic<int> logged{0};
+    if (logged++ < 20)
+        LOG_W("mp3: decode result %d clamped to 0 (stream %08x state %d, words -13168/-13172 %d %d; job out %08x: "
+              "used %.0f samples %.0f +0x0c %.0f +0x10 %08x +0x1c %.0f; path-2 count %d)",
+              r, s - 0x10000, (s32)ld32(s - 13124), (s32)ld32(s - 13168), (s32)ld32(s - 13172), out, f(0), f(4), f(12),
+              ld32(out + 16), f(28), (s32)ld32(buf + 0x1EF4 + 240));
+    c.r[3] = 0;
 }

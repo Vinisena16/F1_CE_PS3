@@ -31,6 +31,7 @@ std::atomic<u32> g_rumble{0};   // low << 16 | high, 0..0xFFFF each (pad_rumble)
 std::atomic<u32> g_debug_keys{0};   // DK_* bits (debug_keys), sampled with the pad
 host::MouseState g_mouse;   // (g_pad_mutex)
 std::atomic<bool> g_quit{false};
+std::atomic<int> g_dump_request{0};   // F9 with F1CE_TRACE_KEY=1: the traced frames are dumped too (dump_frame_due)
 
 std::mutex g_win_mutex;
 std::condition_variable g_win_cv;
@@ -183,6 +184,16 @@ void ui_thread() {
                 mfd_key_tc();
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F7)
                 mfd_key_abs();
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F10) {   // display gamma (rsx::gamma), held = repeats
+                const float g = rsx::gamma_step((e.key.mod & SDL_KMOD_CTRL) ? 0.0f : (e.key.mod & SDL_KMOD_SHIFT) ? -0.05f : 0.05f);
+                char b[48];
+                snprintf(b, sizeof(b), "Gamma %.2f", g);
+                overlay::show_note(b);
+            }
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F9 && getenv("F1CE_TRACE_KEY")) {
+                rsx::trace_request();
+                g_dump_request = 2;
+            }
             if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
                 e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
                 // (the event's own position and button: window coordinates, as SDL_GetWindowSize)
@@ -424,6 +435,11 @@ int audio_queued_ms() {
 
 static u32 g_dump_count = 0;
 bool dump_frame_due() {
+    if (g_dump_request > 0) {
+        g_dump_request--;
+        ++g_dump_count;
+        return true;
+    }
     // debug aid: F1CE_DUMP_FRAMES=N dumps every N-th frame as raw ARGB (tools/frames_to_png.py)
     static const char* env = getenv("F1CE_DUMP_FRAMES");
     // F1CE_DUMP_FROM / F1CE_DUMP_COUNT limit the dump to a window of frames (e.g. to catch flicker)

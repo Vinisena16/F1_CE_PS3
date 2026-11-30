@@ -352,6 +352,9 @@ are kept on a Deck too.
 | `F1CE_DUMP_FROM=<n>`, `F1CE_DUMP_COUNT=<k>` | limit `F1CE_DUMP_FRAMES` to frames n .. n+k-1; `tools/flicker_check.py <dir>` finds flicker in such dumps |
 | `F1CE_FLIP_LOG=<first>,<count>` | per flip: displayed buffer and draws/clears per render target |
 | `F1CE_TRACE_COUNT=<k>` | extends `F1CE_TRACE_FRAME` to k consecutive frames |
+| `F1CE_TRACE_KEY=1`, F9 | F9 traces the next frame(s) as `F1CE_TRACE_FRAME` (OpenGL) and dumps them: for scenes only a player reaches (the Time Trial garage menu ignores scripted presses) |
+| `F1CE_DUMP_TEX_HASH=<fp hash>[,...]` | saves the textures of those fragment programs' draws in the traced frame (`F1CE_DUMP_TEX_PROG` by GL program name) |
+| `F1CE_GAMMA=<g>`, F10 | display gamma of the presentation pass, out = in^(1/g) (default 1 = the original image; 0.3..3). In the game F10 raises it by 0.05, Shift+F10 lowers it, Ctrl+F10 resets it; the value is shown at the top of the window and logged (`display gamma`) |
 | `F1CE_WPOS_CLIP_W_FP=<fp hash>,..` | WPOS.w = clip w for those programs only (`-<hash>,..`: all but those) |
 | `F1CE_FULLSCREEN=1`, F11 / Alt+Enter | start in full screen / toggle it at any time |
 | `F1CE_RUMBLE=<0..200>` | gamepad vibration strength in percent (default 100, 0 off; launcher: "Controller vibration"). Disc version 01.00 has no pad vibration; this is the DualShock 3 vibration of update 02.00 (0x3591e8 there) ported to 01.00's controller update 0x3574c0: impacts, kerbs, slipping wheels, run-off, low grip and engine stall/start, see `runtime/hle_rumble.cpp`. `F1CE_RUMBLE_LOG=1` logs its inputs 10 times a second |

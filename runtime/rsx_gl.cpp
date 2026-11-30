@@ -1976,10 +1976,15 @@ void draw(bool indexed) {
                   reg(0x1A0C + u * 0x20), reg(0x1A14 + u * 0x20), reg(0x1A10 + u * 0x20));
         // redundant state is skipped: the unit's binding and each texture's wrap modes are remembered
         if (g_bound_tex[u] != t) { active_unit(u); bind_tex2d(t); }
-        {   // debug: F1CE_DUMP_TEX_PROG=<prog> saves the textures of that program's draws in the traced frame
+        {   // debug: F1CE_DUMP_TEX_PROG=<prog> saves the textures of that program's draws in the traced frame;
+            // F1CE_DUMP_TEX_HASH=<fp hash>[,<fp hash>...] the same by fragment program hash (GL names change between runs)
             static const int dump_prog = getenv("F1CE_DUMP_TEX_PROG") ? atoi(getenv("F1CE_DUMP_TEX_PROG")) : -1;
+            static const std::string dump_hash = getenv("F1CE_DUMP_TEX_HASH") ? getenv("F1CE_DUMP_TEX_HASH") : "";
             static const long long tf = getenv("F1CE_TRACE_FRAME") ? atoll(getenv("F1CE_TRACE_FRAME")) : -1;
-            if ((int)p->prog == dump_prog && trace_on(tf)) {
+            char fh[17];
+            snprintf(fh, sizeof(fh), "%016llx", (unsigned long long)p->fh);
+            if (((int)p->prog == dump_prog || (!dump_hash.empty() && dump_hash.find(fh) != std::string::npos)) &&
+                trace_on(tf)) {
                 active_unit(u);
                 GLint tw = 0, th = 0;
                 glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
@@ -2429,13 +2434,29 @@ void draw(bool indexed) {
                       vp_consts[465 * 4 + 3], vp_consts[466 * 4], vp_consts[466 * 4 + 1], vp_consts[466 * 4 + 2], vp_consts[466 * 4 + 3],
                       vp_consts[467 * 4], vp_consts[467 * 4 + 1], vp_consts[467 * 4 + 2], vp_consts[467 * 4 + 3]);
             }
+            if (idx_count <= 8 && (reg(0x1740) & 0xF) == 2) {   // small draws (fullscreen passes): float positions
+                const u32 fmt = reg(0x1740), stride = (fmt >> 8) & 0xFF, off = reg(0x1680);
+                const u32 ea = location_to_ea(off & 0x7FFFFFFF, off >> 31) + min_v * stride;
+                std::string ps;
+                for (u32 k = 0; k < 8; k++) {
+                    char b[40];
+                    snprintf(b, sizeof(b), " (%g,%g)", ldf32(ea + k * stride), ldf32(ea + k * stride + 4));
+                    ps += b;
+                }
+                LOG_I("trace attr0 positions:%s", ps.c_str());
+            }
             for (u32 a = 0; a < 16; a++) {   // raw words of the first vertex of byte attributes (colours)
                 u32 fmt = reg(0x1740 + a * 4);
                 if ((fmt & 0xF) != 4 || !((fmt >> 4) & 0xF)) continue;
                 u32 off = reg(0x1680 + a * 4);
                 u32 ea = location_to_ea(off & 0x7FFFFFFF, off >> 31) + min_v * ((fmt >> 8) & 0xFF);
-                LOG_I("trace attr%u fmt=%08x first vertices: %08x %08x %08x", a, fmt, ld32(ea), ld32(ea + ((fmt >> 8) & 0xFF)),
-                      ld32(ea + 2 * ((fmt >> 8) & 0xFF)));
+                std::string vs;
+                for (u32 k = 0; k < 8; k++) {
+                    char b[12];
+                    snprintf(b, sizeof(b), " %08x", ld32(ea + k * ((fmt >> 8) & 0xFF)));
+                    vs += b;
+                }
+                LOG_I("trace attr%u fmt=%08x first vertices:%s", a, fmt, vs.c_str());
             }
             LOG_I("trace draw %d: fp=%08x (fp_%016llx) prog %u -> %08x (%ux%u pitch %x) blend=%x sf=%08x df=%08x cmask=%08x depth=%x/%x/%x aa=%x srgb=%x/%d zc=%x clip=%g/%g vpz=%g/%g poff=%x/%08x/%08x stencil=%x/%08x/%08x cull=%x/%x/%x prim=%u n=%zu%s", ndraw, reg(0x08E4), (unsigned long long)p->fh, p->prog,
                   target->offset, target->width, target->height, reg(0x020C) & 0xFFFF, reg(0x0310), reg(0x0314), reg(0x0318), reg(0x0324), reg(0x0A74), reg(0x0A70), reg(0x0A6C), reg(0x1D7C), reg(0x1FEC), (int)encode, reg(0x1D78), regf(0x0394), regf(0x0398), regf(0x0A28), regf(0x0A38), reg(0x0A68), reg(0x0A78), reg(0x0A7C), reg(0x0348), reg(0x0350), reg(0x0364), reg(0x183C), reg(0x1830), reg(0x1834), g_prim,
@@ -2453,6 +2474,24 @@ void draw(bool indexed) {
                 snprintf(tag, sizeof(tag), "_d%04d", ndraw);
                 dump_surface(target->offset, tag);
                 glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+            }
+            // F1CE_TRACE_PIXEL=<fx>,<fy>: the mean colour of the 16x16 patch at that point (fractions of the size, from
+            // the top left) of the 1280x720 target after each draw into it, to find the draw that changes an area (a
+            // single pixel of a textured surface moves with any sampling offset); run with MSAA off
+            static const char* tp = getenv("F1CE_TRACE_PIXEL");
+            if (tp && strchr(tp, ',') && target->width == 1280 && target->height == 720) {
+                const u32 pw = scaled(target->width, target->scale_x), ph = scaled(target->height, target->scale_y);
+                const GLint x = std::min((GLint)(atof(tp) * pw), (GLint)pw - 16);
+                const GLint y = std::max((GLint)ph - 16 - (GLint)(atof(strchr(tp, ',') + 1) * ph), 0);
+                u8 px[16 * 16 * 4] = {};
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, target->fbo);
+                srgb_write(false);
+                glReadPixels(x, y, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                g_tgt_valid = false;
+                u32 sum[4] = {};
+                for (u32 i = 0; i < 16 * 16; i++)
+                    for (u32 c = 0; c < 4; c++) sum[c] += px[i * 4 + c];
+                LOG_I("trace pixel after draw %d: %u %u %u %u", ndraw, sum[0] / 256, sum[1] / 256, sum[2] / 256, sum[3] / 256);
             }
             ndraw++;
         }
@@ -2674,7 +2713,7 @@ void present_rect(const Surface& s, GLint ww, GLint wh, GLint* x, GLint* y, GLin
 
 bool present_pass(Surface& s, GLint ww, GLint wh) {
     static GLuint prog = 0;
-    static GLint loc_p = -1, loc_win = -1;
+    static GLint loc_p = -1, loc_win = -1, loc_gamma = -1;
     static bool failed = false;
     if (failed || !glGenerateMipmap) return false;
     if (!prog) {
@@ -2686,6 +2725,8 @@ bool present_pass(Surface& s, GLint ww, GLint wh) {
             "uniform sampler2D u_src;\n"
             "uniform vec4 u_p;     // x = mip level, y = FXAA on, zw = 1 / size of that level\n"
             "uniform vec4 u_win;   // xy = origin, zw = size of the image area in the window\n"
+            "uniform vec4 u_g;     // x = display gamma\n"
+            "#define u_gamma u_g.x\n"
             "out vec4 o;\n"
             ;
         const std::string fs_all = fs + present_glsl();
@@ -2703,6 +2744,7 @@ bool present_pass(Surface& s, GLint ww, GLint wh) {
         glUniform1i(glGetUniformLocation(prog, "u_src"), 0);
         loc_p = glGetUniformLocation(prog, "u_p");
         loc_win = glGetUniformLocation(prog, "u_win");
+        loc_gamma = glGetUniformLocation(prog, "u_g");
         LOG_I("rsx: presentation pass (scale %.2f x %.2f, FXAA %s)", res_scale_x(), res_scale_y(), fxaa_on() ? "on" : "off");
     }
     const u32 pw = scaled(s.width, s.scale_x), ph = scaled(s.height, s.scale_y);
@@ -2727,6 +2769,7 @@ bool present_pass(Surface& s, GLint ww, GLint wh) {
     glUseProgram(prog);
     glUniform4f(loc_p, level, fxaa_on() ? 1.0f : 0.0f, 1.0f / lw, 1.0f / lh);
     if (loc_win >= 0) glUniform4f(loc_win, (float)rx, (float)ry, (float)rw, (float)rh);
+    if (loc_gamma >= 0) glUniform4f(loc_gamma, gamma(), 0.0f, 0.0f, 0.0f);
     glBindVertexArray(g_vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     if (level > 0.0f) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -2993,7 +3036,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); g_tgt_valid = false;
         srgb_write(false);
         const u32 pw = scaled(s.width, s.scale_x), ph = scaled(s.height, s.scale_y);
-        if (!((res_scaled() || fxaa_on()) && present_pass(s, ww, wh))) {
+        if (!((res_scaled() || fxaa_on() || gamma() != 1.0f) && present_pass(s, ww, wh))) {
             GLint rx, ry, rw, rh;
             present_rect(s, ww, wh, &rx, &ry, &rw, &rh);
             if (rw != ww || rh != wh) {   // black bars around the image

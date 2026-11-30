@@ -22,6 +22,8 @@ bool input_captured();
 void toggle_fps();
 // Toggles the on-screen Fastest Lap / AI vs Player timing pill (F1CE_SHOW_LAPTIMES=1; F4 in-game).
 void toggle_laptimes();
+// A short line of text at the top of the window for a while (e.g. the display gamma while F10 changes it). Any thread.
+void show_note(const std::string& text, u64 duration_us = 2000000);
 
 // ---- Steward / Penalty notification banner (hle_penalties.cpp): top-center toast or persistent Drive-Through notice
 enum class PenaltySeverity { Info, Warning, FinalWarning, DriveThrough, Serving, Served, BlackFlag };

@@ -9,15 +9,40 @@
 #include "kernel.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <immintrin.h>
 #include <set>
 #include <sstream>
 
 namespace rsx {
-// F1CE_TRACE_FRAME=<n> traces frame n; F1CE_TRACE_COUNT=<k> extends it to frames n .. n+k-1
+// F1CE_TRACE_FRAME=<n> traces frame n; F1CE_TRACE_COUNT=<k> extends it to frames n .. n+k-1. With F1CE_TRACE_KEY=1, F9
+// traces the next frame(s) instead (trace_request), for scenes no script reaches
+static std::atomic<long long> g_trace_from{-1};
+void trace_request() {
+    static const bool on = getenv("F1CE_TRACE_KEY") && atoi(getenv("F1CE_TRACE_KEY")) != 0;
+    if (!on) return;
+    g_trace_from = (long long)g_frame + 1;
+    LOG_I("trace: F9, tracing from frame %lld", (long long)g_frame + 1);
+}
+// F1CE_GAMMA=<g>: display gamma applied when the frame is presented, out = in^(1/g) (1 = the original image, above 1
+// brighter mid-tones, below 1 darker); F10 / Shift+F10 change it in steps of 0.05 while playing, Ctrl+F10 resets it
+static std::atomic<float> g_gamma{[] {
+    const char* e = getenv("F1CE_GAMMA");
+    const float g = e ? (float)atof(e) : 1.0f;
+    return g >= 0.3f && g <= 3.0f ? g : 1.0f;
+}()};
+float gamma() { return g_gamma.load(std::memory_order_relaxed); }
+float gamma_step(float delta) {
+    float g = delta == 0.0f ? 1.0f : std::clamp(std::round((gamma() + delta) * 100.0f) / 100.0f, 0.3f, 3.0f);
+    g_gamma = g;
+    LOG_I("display gamma %.2f", g);
+    return g;
+}
 bool trace_on(long long first) {
     static const long long count = getenv("F1CE_TRACE_COUNT") ? atoll(getenv("F1CE_TRACE_COUNT")) : 1;
+    const long long from = g_trace_from;
+    if (from >= 0) first = from;
     return first >= 0 && (long long)g_frame >= first && (long long)g_frame < first + count;
 }
 
@@ -643,7 +668,10 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
            " int r = int(u_remap[u]), c = " << (aniso_forced() ? "(r >> 16) & 31" : "r >> 16") << "; r &= 0xFFFF;\n"
            " if (c != 0) {\n"
            "  vec4 m = vec4(ivec4(c, c >> 1, c >> 2, c >> 3) & 1);\n"
-           "  v = mix(v, v * (v * (v * 0.305306011 + 0.682171111) + 0.012522878), m);\n"
+           // the exact sRGB curve: the output encode is exact, and a cubic fit without the linear toe lost dark
+           // values on every pass that reads an sRGB target and writes one (Time Trial's post chain crushed asphalt
+           // 25 -> 1 and the car shadows to black)
+           "  v = mix(v, mix(v / 12.92, pow((max(v, 0.0) + 0.055) / 1.055, vec4(2.4)), step(vec4(0.04045), v)), m);\n"
            "  if ((c & 16) != 0) v = v * 2.0 - 1.0;\n"
            " }\n"
            " if (r == 0xaae4) return v;\n"
@@ -1228,16 +1256,17 @@ const char* tex_decode_glsl() {
         " imageStore(u_dst, p, vec4(c) / 255.0);\n"
         "}\n";
 }
-// presentation fragment shader: the part after the declarations (u_src, u_p, u_win, o). A negative u_win.w maps a window
-// whose y runs against the image's (Vulkan).
+// presentation fragment shader: the part after the declarations (u_src, u_p, u_win, u_gamma, o). A negative u_win.w maps
+// a window whose y runs against the image's (Vulkan).
 const char* present_glsl() {
     return
             "vec3 tap(vec2 uv) { return textureLod(u_src, uv, u_p.x).rgb; }\n"
             "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+            "vec3 gam(vec3 c) { return pow(max(c, vec3(0.0)), vec3(1.0 / u_gamma)); }\n"
             "void main() {\n"
             " vec2 uv = (gl_FragCoord.xy - u_win.xy) / u_win.zw, r = u_p.zw;\n"
             " vec3 m = tap(uv);\n"
-            " if (u_p.y < 0.5) { o = vec4(m, 1.0); return; }\n"
+            " if (u_p.y < 0.5) { o = vec4(gam(m), 1.0); return; }\n"
             " vec3 nw = tap(uv + vec2(-1.0, -1.0) * r), ne = tap(uv + vec2(1.0, -1.0) * r);\n"
             " vec3 sw = tap(uv + vec2(-1.0, 1.0) * r), se = tap(uv + vec2(1.0, 1.0) * r);\n"
             " float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se), lm = luma(m);\n"
@@ -1248,7 +1277,7 @@ const char* present_glsl() {
             " vec3 a = 0.5 * (tap(uv + dir * (1.0 / 3.0 - 0.5)) + tap(uv + dir * (2.0 / 3.0 - 0.5)));\n"
             " vec3 b = a * 0.5 + 0.25 * (tap(uv - dir * 0.5) + tap(uv + dir * 0.5));\n"
             " float lb = luma(b);\n"
-            " o = vec4(lb < lmin || lb > lmax ? a : b, 1.0);\n"
+            " o = vec4(gam(lb < lmin || lb > lmax ? a : b), 1.0);\n"
             "}\n";
 }
 

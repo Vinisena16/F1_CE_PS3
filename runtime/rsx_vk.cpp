@@ -397,8 +397,7 @@ Img* make_image(u32 w, u32 h, u32 levels, VkFormat fmt, VkImageUsageFlags usage,
     if (usage & VK_IMAGE_USAGE_SAMPLED_BIT)
         im->view = make_view(im->img, fmt, vt, depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, layers);
     if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
-        im->att = make_view(im->img, fmt, vt, depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layers);
-    if (usage & VK_IMAGE_USAGE_STORAGE_BIT)
+        im->att = make_view(im->img, fmt, vt, depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layers);    if (usage & VK_IMAGE_USAGE_STORAGE_BIT)
         for (u32 l = 0; l < levels; l++) im->levels[l] = make_view(im->img, fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, l, 1, 1);
     image_barrier(g_ucb, im->img, depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
@@ -415,8 +414,7 @@ void destroy_image(Img* im) {
         }
         for (VkImageView v : im->levels) if (v) vkDestroyImageView(g_dev, v, nullptr);
         if (im->view) vkDestroyImageView(g_dev, im->view, nullptr);
-        if (im->att) vkDestroyImageView(g_dev, im->att, nullptr);
-        vkDestroyImage(g_dev, im->img, nullptr);
+        if (im->att) vkDestroyImageView(g_dev, im->att, nullptr);        vkDestroyImage(g_dev, im->img, nullptr);
         im->mem.chunk->heap.used -= im->mem.bytes;
         heap_insert_free(im->mem.chunk->heap, im->mem.block, im->mem.bytes);
         delete im;
@@ -2347,7 +2345,8 @@ void present_pass(Surface& s, u32 index) {
     vkCmdSetRasterizationSamplesEXT(g_cb, VK_SAMPLE_COUNT_1_BIT);
     vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_present_pipe);
     // u_win.w < 0: the window's y runs against the image's
-    struct { float p[4], win[4]; int slot; } pc = {{level, fxaa_on() ? 1.0f : 0.0f, 1.0f / lw, 1.0f / lh}, {(float)rx, (float)(ry + rh), (float)rw, -(float)rh}, (int)slot};
+    struct { float p[4], win[4]; int slot; float gamma; } pc = {{level, fxaa_on() ? 1.0f : 0.0f, 1.0f / lw, 1.0f / lh},
+        {(float)rx, (float)(ry + rh), (float)rw, -(float)rh}, (int)slot, gamma()};
     vkCmdPushConstants(g_cb, g_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
     vkCmdDraw(g_cb, 3, 1, 0, 0);
     vkCmdEndRendering(g_cb);
@@ -2707,7 +2706,7 @@ void create_objects() {
     }
     vkUpdateDescriptorSets(g_dev, 5, w, 0, nullptr);
 
-    VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36};
+    VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40};   // (the presentation pass: + gamma)
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2;
     pl.pSetLayouts = ls;
@@ -2784,7 +2783,7 @@ void create_objects() {
     const std::string pres_fs = std::string(
         "#version 450 core\n#extension GL_EXT_nonuniform_qualifier : require\n"
         "layout(set = 1, binding = 0) uniform sampler2D g_tex[];\n"
-        "layout(push_constant) uniform PC { vec4 u_p; vec4 u_win; int u_slot; };\n"
+        "layout(push_constant) uniform PC { vec4 u_p; vec4 u_win; int u_slot; float u_gamma; };\n"
         "layout(location = 0) out vec4 o;\n"
         "#define u_src g_tex[u_slot]\n") + present_glsl();
     VkShaderModule fvs = shader_module(0, fs_vs);
@@ -2977,7 +2976,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     u64 tp[5] = {ts};
     if (acquire(&index, &sem)) {
         tp[1] = time_usec();
-        if (shown && (res_scaled() || fxaa_on())) present_pass(*shown, index);
+        if (shown && (res_scaled() || fxaa_on() || gamma() != 1.0f)) present_pass(*shown, index);
         else present_blit(shown, index);
         overlay_pass(index);
         submit(sem, g_swap_done[index]);
