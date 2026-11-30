@@ -277,11 +277,11 @@ def write_png(path, w, h, rgba: bytes):
 
 
 def read_png(path) -> tuple:
-    """(w, h, RGBA bytes) of an 8-bit RGB / RGBA / grey PNG (not interlaced, not palette)."""
-    d = open(path, 'rb').read()
+    """(w, h, RGBA bytes) of an 8-bit RGB / RGBA / grey / palette PNG (not interlaced); path or the file's bytes."""
+    d = bytes(path) if isinstance(path, (bytes, bytearray)) else open(path, 'rb').read()
     if d[:8] != b'\x89PNG\r\n\x1a\n':
         raise ValueError('not a PNG file')
-    p, idat = 8, b''
+    p, idat, plte, trns = 8, b'', b'', b''
     while p < len(d):
         n, t = struct.unpack_from('>I4s', d, p)
         body = d[p + 8:p + 8 + n]
@@ -289,10 +289,14 @@ def read_png(path) -> tuple:
             w, h, depth, ctype, _, _, interlace = struct.unpack('>IIBBBBB', body)
         elif t == b'IDAT':
             idat += body
+        elif t == b'PLTE':
+            plte = body
+        elif t == b'tRNS':
+            trns = body
         p += 12 + n
-    ch = {0: 1, 2: 3, 4: 2, 6: 4}.get(ctype)
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(ctype)
     if depth != 8 or ch is None or interlace:
-        raise ValueError('PNG must be 8-bit RGB, RGBA or grey, not interlaced')
+        raise ValueError('PNG must be 8-bit RGB, RGBA, grey or palette, not interlaced')
     raw = zlib.decompress(idat)
     stride = w * ch
     full = (1 << (8 * stride)) - 1
@@ -333,6 +337,10 @@ def read_png(path) -> tuple:
         rows.append(row)
         prev = row
     data = b''.join(rows)
+    if ctype == 3:
+        lut = [plte[3 * i:3 * i + 3] + (trns[i:i + 1] or b'\xff') for i in range(len(plte) // 3)]
+        lut += [b'\0\0\0\xff'] * (256 - len(lut))
+        return w, h, b''.join(lut[i] for i in data)
     if ch == 4:
         return w, h, data
     out = bytearray(w * h * 4)

@@ -1211,7 +1211,7 @@ def cmd_build(usrdir, pack):
             load = lambda data, **kw: sg.import_gltf(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
         else:
             src = (pack / rel).read_text(encoding='utf-8', errors='replace')
-            load = lambda data, **kw: sg.import_obj(data, src, **kw)  # noqa: E731
+            load = lambda data, **kw: sg.import_obj(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
         race, names = imported.get((group, archive, path)) or game.get(archive, path), []
         imported[(group, archive, path)] = load(race, log=lambda m: print('  ' + m), changed=names)
         lod0 = {n for n in names if 'lod0' in n.split('.')}

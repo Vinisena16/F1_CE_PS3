@@ -22,7 +22,9 @@
                                                        tangents are computed. Skinned parts with many bones: no.
                                                        Faces given another of the model's materials become a new
                                                        <node>_subNN child mesh; objects with new names become new
-                                                       mesh nodes (see import_meshes)
+                                                       mesh nodes (see import_meshes); materials the model does
+                                                       not have (made in Blender: base colour PNG texture or
+                                                       colour, alpha) become new materials (add_new_materials)
                                                        --ref: the OBJ was exported from another model with the same
                                                        parts (CarParts.sg for the garage <Team>06_fe.sg): its node
                                                        transforms place the geometry
@@ -617,7 +619,7 @@ REFLECTION_SLOTS = {'BaseColour', 'BaseColour2', 'Reflectivity'}
 
 
 def resource_layout(sg):
-    """Where the resource lists of a scene graph are: {'materials': [(Material, start, end)], 'ntex_at',
+    """Where the resource lists of a scene graph are: {'nmat_at', 'materials': [(Material, start, end)], 'ntex_at',
     'textures': [(name, start, end)], 'nshader_at', 'shaders': [(name, start, end)]}. Each list is a u32 count and
     its nodes, back to back; the file ends with zero padding after the last shader object.
       Texture       string type, u16 1, u16 1, string name, u32 length + path, u32 kind (0x25 / 0x21: u32 size,
@@ -630,8 +632,9 @@ def resource_layout(sg):
     if r.u32() != len(mats):
         raise ValueError('material list not understood')
     ntex_at = d.index(b'\x00\x00\x00\x07Texture', mats[-1].offset) - 4 if mats else r.p
-    out = {'materials': [(m, m.offset, (mats[i + 1].offset if i + 1 < len(mats) else ntex_at))
-                         for i, m in enumerate(mats)], 'ntex_at': ntex_at, 'textures': [], 'shaders': []}
+    out = {'nmat_at': sg.resources_at, 'ntex_at': ntex_at, 'textures': [], 'shaders': [],
+           'materials': [(m, m.offset, (mats[i + 1].offset if i + 1 < len(mats) else ntex_at))
+                         for i, m in enumerate(mats)]}
     r = Reader(d, ntex_at)
     for _ in range(r.u32()):
         at = r.p
@@ -677,28 +680,15 @@ def add_reflection_map(data: bytes, material, tex_name, tex_path, new_gtf: bytes
     target = next((m for m in lay['materials'] if m[0].name == material), None)
     if target is None or set(target[0].samplers) != {'BaseColour', 'BaseColour2'}:
         raise ValueError(f'{material}: not a paint + decal sheet material without a reflection mask')
-    if any(name == tex_name for name, _, _ in lay['textures']):
-        raise ValueError(f'{tex_name}: this model already has a texture of that name')
     src = sg if reflection_donor(sg) else SceneGraph(donor) if donor else None
     dm = src and reflection_donor(src)
     if dm is None:
         raise ValueError(f'{material}: no paint + decals + mask material to take the shaders from')
     src_lay = resource_layout(src) if src is not sg else lay
-    _, ds, de = next(m for m in src_lay['materials'] if m[0] is dm)
-    block, mine = bytearray(src.data[ds:de]), data[target[1]:target[2]]
-    # the material's name, then its textures (names as u32 length + chars, and their hashes, which follow the
-    # sampler name and the names in the texture table near the end)
-    nm = pack_string(dm.name)
-    block[block.index(nm):block.index(nm) + len(nm)] = pack_string(material)
-    names = {dm.samplers['BaseColour']: target[0].samplers['BaseColour'],
-             dm.samplers['BaseColour2']: target[0].samplers['BaseColour2'], dm.samplers['Reflectivity']: tex_name}
-    subs = {}
-    for old, new in names.items():
-        o, n = old.encode('latin1'), new.encode('latin1')
-        subs[struct.pack('>I', len(o)) + o] = struct.pack('>I', len(n)) + n
-        subs[struct.pack('>I', name_hash(old))] = struct.pack('>I', name_hash(new))
-    pat = re.compile(b'|'.join(re.escape(k) for k in sorted(subs, key=len, reverse=True)))
-    block = bytearray(pat.sub(lambda mm: subs[mm.group(0)], bytes(block)))
+    block = _material_block(src, src_lay, dm, material, {
+        dm.samplers['BaseColour']: target[0].samplers['BaseColour'],
+        dm.samplers['BaseColour2']: target[0].samplers['BaseColour2'], dm.samplers['Reflectivity']: tex_name})
+    mine = data[target[1]:target[2]]
     # its constants (16 bytes after each name) except the reflectivity, which the mask replaces; the constant
     # table at the end (fixed size, 0xa4 bytes) likewise, but with the donor's reflectivity and mask flag
     for mm in re.finditer(rb'\x00\x00\x00([\x10-\x30])Constant', mine):
@@ -711,31 +701,93 @@ def add_reflection_map(data: bytes, material, tex_name, tex_path, new_gtf: bytes
     tail, dtail = bytearray(mine[-0xA4:]), block[-0xA4:]
     tail[0:4], tail[0x80:0x84] = dtail[0:4], dtail[0x80:0x84]
     block[-0xA4:] = tail
-    # the mask's Texture node, after the model's other textures
+    return _with_material(data, lay, src, src_lay, block, [(tex_name, tex_path, new_gtf)], (target[1], target[2]))
+
+
+def _material_block(src, src_lay, donor, name, names):
+    """The block of material `donor` (of the scene graph src) renamed `name`, its texture names {old: new} replaced
+    (as u32 length + chars, and their hashes, which follow the sampler name and the names in the texture table near
+    the end of the block)."""
+    _, ds, de = next(m for m in src_lay['materials'] if m[0] is donor)
+    block = bytearray(src.data[ds:de])
+    nm = pack_string(donor.name)
+    block[block.index(nm):block.index(nm) + len(nm)] = pack_string(name)
+    subs = {}
+    for old, new in names.items():
+        o, n = old.encode('latin1'), new.encode('latin1')
+        subs[struct.pack('>I', len(o)) + o] = struct.pack('>I', len(n)) + n
+        subs[struct.pack('>I', name_hash(old))] = struct.pack('>I', name_hash(new))
+    pat = re.compile(b'|'.join(re.escape(k) for k in sorted(subs, key=len, reverse=True)))
+    return bytearray(pat.sub(lambda mm: subs[mm.group(0)], bytes(block)))
+
+
+def _with_material(data, lay, src, src_lay, block, textures, replace=None):
+    """data with a material block (in place of the span `replace` of a material, else after the last material), new
+    embedded Texture nodes [(name, path, GTF bytes)] after the others, and the shader objects the block names that
+    data lacks (from the scene graph src)."""
+    have = {name for name, _, _ in lay['textures']}
     ty = lay['textures'][0][1]
     head = data[ty:ty + 4 + 7 + 4 + 4]      # string 'Texture' + u16 1, u16 1
-    p = tex_path.encode('latin1')
-    gtf.Gtf(new_gtf)        # validates
-    tex = head + pack_string(tex_name) + struct.pack('>I', len(p)) + p + struct.pack('>II', 0x25, len(new_gtf)) + \
-        new_gtf
-    # shader objects the material names that this model lacks
+    tex = b''
+    for name, path, new in textures:
+        if name in have:
+            raise ValueError(f'{name}: this model already has a texture of that name')
+        gtf.Gtf(new)        # validates
+        p = path.encode('latin1')
+        tex += head + pack_string(name) + struct.pack('>I', len(p)) + p + struct.pack('>II', 0x25, len(new)) + new
     have = {name for name, _, _ in lay['shaders']}
     missing = [(s, e) for name, s, e in src_lay['shaders'] if name not in have and pack_string(name) in block]
-    shaders = b''.join(src.data[s:e] for s, e in missing)
-    nshader = len(lay['shaders']) + len(missing)
     shaders_end = lay['shaders'][-1][2] if lay['shaders'] else lay['nshader_at'] + 4
     textures_end = lay['textures'][-1][2]
-    edits = [(target[1], target[2], bytes(block)),
-             (lay['ntex_at'], lay['ntex_at'] + 4, struct.pack('>I', len(lay['textures']) + 1)),
+    edits = [(lay['ntex_at'], lay['ntex_at'] + 4, struct.pack('>I', len(lay['textures']) + len(textures))),
              (textures_end, textures_end, tex),
-             (lay['nshader_at'], lay['nshader_at'] + 4, struct.pack('>I', nshader)),
-             (shaders_end, shaders_end, shaders)]
+             (lay['nshader_at'], lay['nshader_at'] + 4, struct.pack('>I', len(lay['shaders']) + len(missing))),
+             (shaders_end, shaders_end, b''.join(src.data[s:e] for s, e in missing))]
+    if replace:
+        edits.append((replace[0], replace[1], bytes(block)))
+    else:       # after the last material, before the texture count
+        edits += [(lay['nmat_at'], lay['nmat_at'] + 4, struct.pack('>I', len(lay['materials']) + 1)),
+                  (lay['ntex_at'], lay['ntex_at'], bytes(block))]
     out, pos = bytearray(), 0
     for start, end, repl in sorted(edits, key=lambda e: (e[0], e[1])):
         out += data[pos:start] + repl
         pos = end
     out += data[pos:]
     return bytes(out)
+
+
+def material_donor(sg, alpha):
+    """A material of a model that a new one-texture material can be made from: the plain colour texture of the
+    common parts (one BaseColour sampler, e.g. common = common06_ca), or with alpha one whose texture is also its
+    Opacity (floating decals, driverswap); only materials an unskinned mesh uses (it gives the vertex format). None
+    when the model has none (some classic cars)."""
+    used = {n.mesh.material for n, _, _, _ in sg.walk()
+            if n.mesh and not n.mesh.skinned and 'position' in n.mesh.attrs}
+    if alpha:
+        cands = [m for m in sg.materials if set(m.samplers) == {'BaseColour', 'Opacity'} and
+                 m.samplers['BaseColour'] == m.samplers['Opacity'] and m.name in used]
+        return next((m for m in cands if 'float' in m.name), cands[0] if cands else None)
+    tex = {t.name: t.path.lower() for t in sg.textures}
+    cands = [m for m in sg.materials if set(m.samplers) == {'BaseColour'} and m.name in used]
+    return next((m for m in cands if 'common06' in tex.get(m.samplers['BaseColour'], '')), cands[0] if cands else None)
+
+
+def add_material(data: bytes, name, alpha, tex_name, tex_path, new_gtf: bytes, donor: bytes = None) -> bytes:
+    """New .sg bytes with a new material `name` drawing the texture new_gtf (a new Texture node tex_name, tex_path)
+    with the model's uv0: a copy of material_donor's material (its constants and compiled shaders) with the texture
+    swapped. A model without such a material takes it and its shader objects from `donor` (the race model, for the
+    garage model)."""
+    sg = SceneGraph(data)
+    if any(m.name == name for m in sg.materials):
+        raise ValueError(f'{name}: this model already has a material of that name')
+    lay = resource_layout(sg)
+    src = sg if material_donor(sg, alpha) else SceneGraph(donor) if donor else None
+    dm = src and material_donor(src, alpha)
+    if dm is None:
+        raise ValueError(f'{name}: no material to make it from in this model')
+    src_lay = resource_layout(src) if src is not sg else lay
+    block = _material_block(src, src_lay, dm, name, {dm.samplers['BaseColour']: tex_name})
+    return _with_material(data, lay, src, src_lay, block, [(tex_name, tex_path, new_gtf)])
 
 
 def texture_from_file(path, like: gtf.Gtf, flip=False):
@@ -895,13 +947,16 @@ def _quat_matrix(t, q, s):
     return [r[j][i] * s[i] for i in range(3) for j in range(3)] + list(t)
 
 
-def gltf_meshes(data: bytes, base_dir=None):
-    """{node path: (positions, uv0, uv1, normals, triangles, triangle materials)} of a glTF 2.0 (.glb, or .gltf with
-    its buffers as files in base_dir or data: URIs): node path = the names from the scene's top node down, joined by
-    dots (as mesh_paths; Blender's .001 suffixes dropped), node transforms applied (world space), game UVs (v down,
-    from glTF 1 - v), uv1 = TEXCOORD_1 when there is one, the primitives of a mesh joined (each triangle keeps its
-    primitive's material name, .001 suffix dropped, or None)."""
+def _uri_bytes(uri, base_dir):
     import base64
+    from urllib.parse import unquote
+    if uri.startswith('data:'):
+        return base64.b64decode(uri.split(',', 1)[1])
+    return (Path(base_dir or '.') / unquote(uri)).read_bytes()
+
+
+def _gltf_doc(data: bytes, base_dir=None):
+    """(JSON document, [buffer bytes]) of a .glb, or of a .gltf with its buffers as files in base_dir or data URIs."""
     bins = []
     if data[:4] == b'glTF':
         p, doc = 12, None
@@ -915,17 +970,131 @@ def gltf_meshes(data: bytes, base_dir=None):
             p += 8 + n
     else:
         doc = json.loads(data)
-    buffers = []
-    for i, b in enumerate(doc.get('buffers', [])):
-        uri = b.get('uri')
-        if uri is None:
-            buffers.append(bins[0] if bins else b'')
-        elif uri.startswith('data:'):
-            buffers.append(base64.b64decode(uri.split(',', 1)[1]))
-        else:
-            from urllib.parse import unquote
-            buffers.append((Path(base_dir or '.') / unquote(uri)).read_bytes())
-    sizes = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
+    buffers = [(bins[0] if bins else b'') if b.get('uri') is None else _uri_bytes(b['uri'], base_dir)
+               for b in doc.get('buffers', [])]
+    return doc, buffers
+
+
+def _srgb(c):
+    """A linear colour component (glTF factors, Blender) 0-1 -> sRGB byte."""
+    c = min(max(c, 0.0), 1.0)
+    return round(255 * (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055))
+
+
+def gltf_materials(data: bytes, base_dir=None):
+    """{material name (.001 dropped): {'png': base colour image bytes or None, 'color': (r, g, b, a) sRGB bytes,
+    'alpha': blend / mask mode, 'problem': why the image is not usable or None}} of a glTF."""
+    doc, buffers = _gltf_doc(data, base_dir)
+    out = {}
+    for m in doc.get('materials', []):
+        name = re.sub(r'\.\d{3}$', '', m.get('name') or '')
+        if not name:
+            continue
+        pbr = m.get('pbrMetallicRoughness', {})
+        f = pbr.get('baseColorFactor', [1, 1, 1, 1])
+        info = {'png': None, 'color': tuple(_srgb(c) for c in f[:3]) + (round(255 * f[3]),),
+                'alpha': m.get('alphaMode', 'OPAQUE') != 'OPAQUE', 'problem': None}
+        tex = pbr.get('baseColorTexture')
+        if tex is not None:
+            img = doc['images'][doc['textures'][tex['index']]['source']]
+            if 'bufferView' in img:
+                bv = doc['bufferViews'][img['bufferView']]
+                raw = buffers[bv['buffer']][bv.get('byteOffset', 0):bv.get('byteOffset', 0) + bv['byteLength']]
+            else:
+                raw = _uri_bytes(img['uri'], base_dir)
+            if raw[:8] == b'\x89PNG\r\n\x1a\n':
+                info['png'] = raw
+            else:
+                info['problem'] = 'its texture is not a PNG (in Blender: Save As PNG, or export with Images: PNG)'
+        out[name] = info
+    return out
+
+
+def obj_materials(text, base_dir=None):
+    """gltf_materials for an OBJ: its .mtl files (mtllib, next to it): Kd (linear colour), d (alpha), map_Kd."""
+    out = {}
+    for lib in re.findall(r'^mtllib\s+(.+?)\s*$', text, re.M):
+        path = Path(base_dir or '.') / lib
+        if not path.exists():
+            continue
+        cur = None
+        for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+            w = line.strip().split(None, 1)
+            if not w:
+                continue
+            key, rest = w[0], (w[1] if len(w) > 1 else '')
+            if key == 'newmtl':
+                cur = out[re.sub(r'\.\d{3}$', '', rest)] = {'png': None, 'color': (255, 255, 255, 255),
+                                                            'alpha': False, 'problem': None}
+            elif cur is None:
+                continue
+            elif key == 'Kd':
+                cur['color'] = tuple(_srgb(float(c)) for c in rest.split()[:3]) + cur['color'][3:]
+            elif key == 'd':
+                cur['color'] = cur['color'][:3] + (round(255 * float(rest.split()[0])),)
+                cur['alpha'] = float(rest.split()[0]) < 1
+            elif key in ('map_Kd', 'map_d'):
+                f = path.parent / rest.split()[-1]
+                if key == 'map_d':
+                    cur['alpha'] = True
+                elif f.exists() and f.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n':
+                    cur['png'] = f.read_bytes()
+                else:
+                    cur['problem'] = f'{f.name}: not found or not a PNG'
+    return out
+
+
+_material_textures = {}     # (sha1 of the image or colour, alpha) -> GTF bytes (one encoding per build)
+
+
+def material_texture(info):
+    """(GTF bytes, alpha) of a material from gltf_materials / obj_materials: its image (any size; DXT5 when it has
+    alpha, DXT1 otherwise), else an 8x8 texture of its colour."""
+    import hashlib
+    if info['png']:
+        w, h, px = gtf.read_png(info['png'])
+    else:
+        w = h = 8
+        px = bytes(info['color']) * 64
+    alpha = info['alpha'] or any(a < 255 for a in px[3::4])
+    key = (hashlib.sha1(px).hexdigest(), w, h, alpha)
+    if key not in _material_textures:
+        _material_textures[key] = gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, px), kind='DXT5' if alpha else 'DXT1')
+    return _material_textures[key], alpha
+
+
+def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None) -> bytes:
+    """New .sg bytes with a material for each material name the objects' triangles use that the model does not
+    have (a Blender material with its own texture or colour: add_material, named like it, texture
+    textures/<name>.gtf). defs = gltf_materials / obj_materials."""
+    have = {safe(m.name) for m in SceneGraph(data).materials}
+    for name in sorted({mt for obj in objects.values() for mt in obj[5] if mt}):
+        key = safe(name)
+        if key in have or name not in defs:
+            continue
+        info = defs[name]
+        if info['problem']:
+            log(f'material {name}: {info["problem"]}; its colour is used')
+        tex, alpha = material_texture(info)
+        try:
+            data = add_material(data, key, alpha, f'{key}_tex', f'textures/{key}.gtf', tex, donor)
+        except ValueError as e:
+            log(f'material {name}: not made ({e})')
+            continue
+        have.add(key)
+        w, h = gtf.Gtf(tex).w, gtf.Gtf(tex).h
+        log(f'material {name}: new material ({w}x{h} texture{", with alpha" if alpha else ""})')
+    return data
+
+
+def gltf_meshes(data: bytes, base_dir=None):
+    """{node path: (positions, uv0, uv1, normals, triangles, triangle materials)} of a glTF 2.0 (.glb, or .gltf with
+    its buffers as files in base_dir or data: URIs): node path = the names from the scene's top node down, joined by
+    dots (as mesh_paths; Blender's .001 suffixes dropped), node transforms applied (world space), game UVs (v down,
+    from glTF 1 - v), uv1 = TEXCOORD_1 when there is one, the primitives of a mesh joined (each triangle keeps its
+    primitive's material name, .001 suffix dropped, or None)."""
+    doc, buffers = _gltf_doc(data, base_dir)
+    sizes ={'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
     codes = {5120: ('b', 127), 5121: ('B', 255), 5122: ('h', 32767), 5123: ('H', 65535), 5125: ('I', 0),
              5126: ('f', 0)}
 
@@ -1277,22 +1446,27 @@ def mesh_paths(sg):
     return by_path, by_name
 
 
-def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=None, changed=None):
+def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=None, changed=None, base_dir=None):
     """New .sg bytes with the geometry of the meshes named in the OBJ replaced (object names as cmd_obj writes them:
     the node path; Blender's .001 suffixes are ignored). Each mesh keeps its material and vertex format; uv1
     (decal UVs) and occlusion come from the nearest original vertex; tangents are computed.
     ref: the model the OBJ was exported from, when it is another one with the same parts in the same node space
     (the garage model <Team>06_fe.sg has the race model's lod0 with its own occlusion and the suspension at rest):
     its world matrices take the geometry back to node space. only: the object names to import (others are left
-    alone); changed: a list the names of the replaced meshes are appended to."""
-    return import_meshes(data, obj_meshes(obj_text), log, ref, only, changed)
+    alone); changed: a list the names of the replaced meshes are appended to. Materials the model does not have get
+    made from the .mtl next to it (base_dir): add_new_materials."""
+    objects = obj_meshes(obj_text)
+    data = add_new_materials(data, objects, obj_materials(obj_text, base_dir), log, ref)
+    return import_meshes(data, objects, log, ref, only, changed)
 
 
 def import_gltf(data: bytes, gltf: bytes, log=print, ref: bytes = None, only=None, changed=None, base_dir=None):
     """import_obj for a glTF written by cmd_gltf and edited in Blender: the second UV map (TEXCOORD_1) gives the
     decal UVs (nearest original vertex when it was deleted); mirrored nodes get their triangles turned back as
-    cmd_gltf turned them."""
-    return import_meshes(data, gltf_meshes(gltf, base_dir), log, ref, only, changed, unmirror=True)
+    cmd_gltf turned them. Materials the model does not have get made from the file's (add_new_materials)."""
+    objects = gltf_meshes(gltf, base_dir)
+    data = add_new_materials(data, objects, gltf_materials(gltf, base_dir), log, ref)
+    return import_meshes(data, objects, log, ref, only, changed, unmirror=True)
 
 
 IDENTITY = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
@@ -1376,6 +1550,17 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             k = safe(m.material)
             if k not in templates or m.nverts > templates[k].mesh.nverts:
                 templates[k] = node
+    mat_name = {k: n.mesh.material for k, n in templates.items()}
+    # materials no mesh uses yet (made by add_material): a template of the material they were made from
+    kind = lambda m: (frozenset(m.samplers), m.samplers.get('BaseColour') == m.samplers.get('Opacity'))  # noqa: E731
+    first = [d for d in (material_donor(sg, False), material_donor(sg, True)) if d]
+    by_kind = {}
+    for m in first + list(sg.materials):
+        if safe(m.name) in templates:
+            by_kind.setdefault(kind(m), templates[safe(m.name)])
+    for m in sg.materials:
+        if safe(m.name) not in templates and kind(m) in by_kind:
+            templates[safe(m.name)], mat_name[safe(m.name)] = by_kind[kind(m)], m.name
     known = lambda mt: safe(mt) if mt and safe(mt) in templates else None  # noqa: E731
 
     plan = []
@@ -1429,18 +1614,20 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
         bounds = [(mn[i] + mx[i]) / 2 for i in range(3)] + [(mx[i] - mn[i]) / 2 for i in range(3)]
         return image, bounds, len(tris), unchanged, f'{len(pos)} vertices, {len(tris)} triangles'
 
-    def head(tmpl, bounds, ntris):
-        """Mesh header (index count set), material string and bounds of a mesh made like the node tmpl."""
+    def head(tmpl, bounds, ntris, material=None):
+        """Mesh header (index count set), material string and bounds of a mesh made like the node tmpl (with
+        another material: one made from tmpl's)."""
         hdr_at, bounds_at, _, _ = tmpl.mesh_at
         header = bytearray(data[hdr_at:hdr_at + 42])
         struct.pack_into('>I', header, 36, 3 * ntris)
-        return bytes(header) + data[hdr_at + 42:bounds_at] + struct.pack('>6f', *bounds)
+        mat = pack_string(material) if material else data[hdr_at + 42:bounds_at]
+        return bytes(header) + mat + struct.pack('>6f', *bounds)
 
-    def node_bytes(name, tmpl, image, bounds, ntris, kids=()):
+    def node_bytes(name, tmpl, image, bounds, ntris, kids=(), material=None):
         """A new Mesh node like tmpl (flags, header, material) with this geometry and these child nodes."""
         lead = data[tmpl.offset + 12:tmpl.offset + 16]     # u16 1, u16 3 after the type string
         return (pack_string('Mesh') + lead + pack_string(name) + struct.pack('>12f', *IDENTITY) +
-                struct.pack('>HHI', 1, tmpl.flags, len(kids)) + b''.join(kids) + head(tmpl, bounds, ntris) +
+                struct.pack('>HHI', 1, tmpl.flags, len(kids)) + b''.join(kids) + head(tmpl, bounds, ntris, material) +
                 struct.pack('>III', 0, 0, len(image)) + image + struct.pack('>I', 0))
 
     def subs(name, obj, owner, groups, main, world, flip, near):
@@ -1452,8 +1639,8 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             t = templates[k]
             image, bounds, ntris, _, what = geometry(t.mesh, world, _subset(obj, ids), flip, near, new_fill(sg, t))
             sub = child_name(owner, owner.name, sub=True)
-            out.append(node_bytes(sub, t, image, bounds, ntris))
-            log(f'{name}: new part {sub} ({t.mesh.material}), {what}')
+            out.append(node_bytes(sub, t, image, bounds, ntris, material=mat_name[k]))
+            log(f'{name}: new part {sub} ({mat_name[k]}), {what}')
         return out
 
     edits = []
@@ -1492,12 +1679,13 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
                 image, bounds, ntris, _, what = geometry(tmpl.mesh, world, _subset(obj, groups[main]), flip, m,
                                                          new_fill(sg, tmpl))
             hdr_at, bounds_at, size_at, end = node.mesh_at
-            edits += [(hdr_at, bounds_at + 24, head(tmpl, bounds, ntris)),
+            drawn = m.material if main == own else mat_name[main]
+            edits += [(hdr_at, bounds_at + 24, head(tmpl, bounds, ntris, drawn)),
                       (size_at, end, struct.pack('>I', len(image)) + image)]
-            log(f'{name}: {m.nverts} -> {what}' + (f', material {m.material} -> {tmpl.mesh.material}'
+            log(f'{name}: {m.nverts} -> {what}' + (f', material {m.material} -> {drawn}'
                                                    if tmpl is not node else ''))
             slot(node)[1].extend(subs(name, obj, node, groups, main, world, flip, m))
-            target, drawn = path, tmpl.mesh.material
+            target = path
         else:
             parts = key.split('.')
             parent_path = next(('.'.join(parts[:n]) for n in range(len(parts) - 1, 0, -1)
@@ -1533,14 +1721,13 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             image, bounds, ntris, _, what = geometry(t.mesh, world, _subset(obj, groups[main]), flip, None,
                                                      new_fill(sg, t))
             new = child_name(parent, safe(parts[-1]))
-            log(f'{name}: new part {parent_path + "." if parent_path else ""}{new} ({t.mesh.material}), {what}')
+            log(f'{name}: new part {parent_path + "." if parent_path else ""}{new} ({mat_name[main]}), {what}')
             # its other-material groups go below it (a stand-in node for the sub names: it has no children yet)
             kids = subs(name, obj, Node('Mesh', new, IDENTITY, t.flags, None), groups, main, world, flip, None)
-            slot(parent)[1].append(node_bytes(new, t, image, bounds, ntris, kids))
-            drawn = t.mesh.material
+            slot(parent)[1].append(node_bytes(new, t, image, bounds, ntris, kids, mat_name[main]))
+            drawn = mat_name[main]
         if unknown:
-            log(f'{name}: material(s) {", ".join(unknown)} not in this model: drawn with {drawn} '
-                f'(new materials are not made)')
+            log(f'{name}: material(s) {", ".join(unknown)} not in this model and not made: drawn with {drawn}')
         if changed is not None:
             changed.append(target)
     for parent, blobs, _ in adds.values():
