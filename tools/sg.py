@@ -17,9 +17,12 @@
                                                        UVs (second UV map) are imported too
   python -I tools/sg.py objimport <file.sg> <edited.obj> <out.sg> [--ref <exported.sg>]
                                                        replace the geometry of the meshes named in the OBJ (as obj
-                                                       writes them; any vertex/triangle count, new UVs); materials
-                                                       stay, decal UVs (uv1) and occlusion come from the nearest
-                                                       original vertex, tangents are computed. Skinned parts: no.
+                                                       writes them; any vertex/triangle count, new UVs); decal UVs
+                                                       (uv1) and occlusion come from the nearest original vertex,
+                                                       tangents are computed. Skinned parts with many bones: no.
+                                                       Faces given another of the model's materials become a new
+                                                       <node>_subNN child mesh; objects with new names become new
+                                                       mesh nodes (see import_meshes)
                                                        --ref: the OBJ was exported from another model with the same
                                                        parts (CarParts.sg for the garage <Team>06_fe.sg): its node
                                                        transforms place the geometry
@@ -29,7 +32,7 @@
                                                        e.g. ferrari06_cb); DDS (DXT1/3/5 or BGRA) or PNG of any size
 
 Format (big endian, no alignment):
-  string   u32 length, chars, u32 hash
+  string   u32 length, chars, u32 hash (name_hash: CRC-32 without the final xor, case kept)
   matrix   12 floats: 3x3 rotation/scale rows, then translation (row vectors: p' = p * M + T)
   file     u16 1, u16 0x14, root (a Transform without its type string), then the resources (materials, textures)
   node     string type, then by type:
@@ -54,6 +57,7 @@ import os
 import re
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -93,8 +97,18 @@ class Reader:
         if n > 4096:
             raise ValueError(f'bad string length {n} at {self.p - 4:#x}')
         s = self.bytes(n).decode('latin1')
-        self.u32()      # hash
+        self.u32()      # hash (name_hash)
         return s
+
+
+def name_hash(s):
+    """The u32 after a string: CRC-32 without the final xor, case kept ('Mesh' -> 0xbea26a97)."""
+    return zlib.crc32(s.encode('latin1')) ^ 0xFFFFFFFF
+
+
+def pack_string(s):
+    b = s.encode('latin1')
+    return struct.pack('>I', len(b)) + b + struct.pack('>I', name_hash(s))
 
 
 class Node:
@@ -183,10 +197,12 @@ class SceneGraph:
         name = r.string()
         m = r.f32s(12)
         _, flags = r.u16(), r.u16()
+        count_at = r.p
         n = r.u32()
         node = Node(kind, name, m, flags, offset)
         for _ in range(n):
             node.children.append(self._node(r))
+        node.count_at, node.children_end = count_at, r.p     # where a new child goes (a Mesh's geometry follows)
         return node
 
     def _node(self, r):
@@ -618,9 +634,10 @@ BATCH_BYTES, BATCH_VERTS = 0x12000, 1700
 
 
 def parse_obj(text):
-    """{object name: [face = [(v, vt, vn) zero-based or None]]}, positions, uvs, normals."""
-    v, vt, vn, objects = [], [], [], {}
-    cur = None
+    """{object name: [face = [(v, vt, vn) zero-based or None]]}, positions, uvs, normals, {object name: [material
+    of each face (usemtl, None before the first)]}."""
+    v, vt, vn, objects, mats = [], [], [], {}, {}
+    cur = mtl = None
     have_o = any(line.startswith('o ') for line in text.splitlines())
     for line in text.splitlines():
         if line.startswith('v '):
@@ -632,6 +649,8 @@ def parse_obj(text):
             vn.append(tuple(float(x) for x in line.split()[1:4]))
         elif line.startswith('o ') or (line.startswith('g ') and not have_o):
             cur = line[2:].strip()
+        elif line.startswith('usemtl '):
+            mtl = line[7:].strip()
         elif line.startswith('f '):
             face = []
             for tok in line.split()[1:]:
@@ -639,7 +658,8 @@ def parse_obj(text):
                 fix = lambda s, n: None if not s else (int(s) - 1 if int(s) > 0 else n + int(s))  # noqa: E731
                 face.append((fix(a[0], len(v)), fix(a[1], len(vt)), fix(a[2], len(vn))))
             objects.setdefault(cur, []).append(face)
-    return objects, v, vt, vn
+            mats.setdefault(cur, []).append(mtl)
+    return objects, v, vt, vn, mats
 
 
 def mat_inverse(m):
@@ -719,13 +739,13 @@ class _Nearest:
 
 
 def obj_meshes(text):
-    """{object name: (positions, uv0, uv1, normals, triangles)} of an OBJ: world space, game UVs (v down), no uv1;
-    normals None when some corner has none."""
-    objects, v, vt, vn = parse_obj(text)
+    """{object name: (positions, uv0, uv1, normals, triangles, triangle materials)} of an OBJ: world space, game UVs
+    (v down), no uv1; normals None when some corner has none; the material of each triangle (usemtl) or None."""
+    objects, v, vt, vn, mats = parse_obj(text)
     out = {}
     for name, faces in objects.items():
-        verts, index, tris = [], {}, []
-        for face in faces:
+        verts, index, tris, tri_mats = [], {}, [], []
+        for face, mtl in zip(faces, mats[name]):
             ids = []
             for corner in face:
                 if corner not in index:
@@ -733,9 +753,10 @@ def obj_meshes(text):
                     verts.append(corner)
                 ids.append(index[corner])
             tris += [(ids[0], ids[k], ids[k + 1]) for k in range(1, len(ids) - 1)]
+            tri_mats += [mtl] * (len(ids) - 2)
         uv = [(vt[c[1]][0], 1.0 - vt[c[1]][1]) if c[1] is not None else (0.0, 0.0) for c in verts]
         nrm = [vn[c[2]] for c in verts] if all(c[2] is not None for c in verts) else None
-        out[name] = ([v[c[0]] for c in verts], uv, None, nrm, tris)
+        out[name] = ([v[c[0]] for c in verts], uv, None, nrm, tris, tri_mats)
     return out
 
 
@@ -750,10 +771,11 @@ def _quat_matrix(t, q, s):
 
 
 def gltf_meshes(data: bytes, base_dir=None):
-    """{node path: (positions, uv0, uv1, normals, triangles)} of a glTF 2.0 (.glb, or .gltf with its buffers as
-    files in base_dir or data: URIs): node path = the names from the scene's top node down, joined by dots (as
-    mesh_paths; Blender's .001 suffixes dropped), node transforms applied (world space), game UVs (v down, from
-    glTF 1 - v), uv1 = TEXCOORD_1 when there is one, the primitives of a mesh joined."""
+    """{node path: (positions, uv0, uv1, normals, triangles, triangle materials)} of a glTF 2.0 (.glb, or .gltf with
+    its buffers as files in base_dir or data: URIs): node path = the names from the scene's top node down, joined by
+    dots (as mesh_paths; Blender's .001 suffixes dropped), node transforms applied (world space), game UVs (v down,
+    from glTF 1 - v), uv1 = TEXCOORD_1 when there is one, the primitives of a mesh joined (each triangle keeps its
+    primitive's material name, .001 suffix dropped, or None)."""
     import base64
     bins = []
     if data[:4] == b'glTF':
@@ -811,11 +833,13 @@ def gltf_meshes(data: bytes, base_dir=None):
         world = mat_mul(local, parent) if parent else local
         if 'mesh' in nd:
             name = '.'.join(path)
-            pos, uv0, uv1, nrm, tris = [], [], [], [], []
+            pos, uv0, uv1, nrm, tris, tri_mats = [], [], [], [], [], []
             flip = det3(world) < 0
             for prim in doc['meshes'][nd['mesh']]['primitives']:
                 if prim.get('mode', 4) != 4:
                     continue
+                mtl = doc['materials'][prim['material']].get('name') if 'material' in prim else None
+                mtl = re.sub(r'\.\d{3}$', '', mtl) if mtl else None
                 at = prim['attributes']
                 p = read(at['POSITION'])
                 base = len(pos)
@@ -826,9 +850,10 @@ def gltf_meshes(data: bytes, base_dir=None):
                 idx = [k[0] for k in read(prim['indices'])] if 'indices' in prim else list(range(len(p)))
                 tris += [(base + idx[k], base + idx[k + 2], base + idx[k + 1]) if flip else
                          (base + idx[k], base + idx[k + 1], base + idx[k + 2]) for k in range(0, len(idx) - 2, 3)]
+                tri_mats += [mtl] * (len(tris) - len(tri_mats))
             if pos:
                 out[name] = (pos, [u or (0.0, 0.0) for u in uv0], uv1 if all(uv1) else None,
-                             nrm if all(nrm) else None, tris)
+                             nrm if all(nrm) else None, tris, tri_mats)
         for c in nd.get('children', []):
             visit(c, world, path)
 
@@ -842,9 +867,39 @@ def gltf_meshes(data: bytes, base_dir=None):
     return out
 
 
-def geometry_from_verts(mesh: Mesh, world, pos_w, uv, uv1, nrm_w, tris):
+def _decal_corners(mesh: Mesh, nearest, tris):
+    """nearest (original vertex per vertex) corrected for files without decal UVs (OBJ): original vertices with the
+    same position, uv0 and normal but another uv1 (decal seams, the decal layer lying on the paint layer) look the
+    same, so a triangle on an original triangle takes that triangle's vertices corner by corner (the n-th such
+    triangle the n-th original one, as the export wrote them); a vertex takes the original its corners name most."""
+    first = {}
+    canon = [first.setdefault((tuple(mesh.attrs['position'][i]), tuple(mesh.attrs['uv0'][i]) if mesh.attrs.get('uv0')
+                               else (), tuple(mesh.attrs['normal'][i]) if mesh.attrs.get('normal') else ()), i)
+             for i in range(mesh.nverts)]
+    originals = {}
+    for t in mesh.tris:
+        originals.setdefault(tuple(sorted(canon[i] for i in t)), []).append(t)
+    used, votes = {}, {}
+    for t in tris:
+        cs = [canon[nearest[k]] for k in t]
+        key = tuple(sorted(cs))
+        if len(set(cs)) < 3 or key not in originals:
+            continue
+        n = used.get(key, 0)
+        used[key] = n + 1
+        o = originals[key][n % len(originals[key])]
+        by_canon = {canon[i]: i for i in o}
+        for k, c in zip(t, cs):
+            v = votes.setdefault(k, {})
+            v[by_canon[c]] = v.get(by_canon[c], 0) + 1
+    return [max(votes[k], key=votes[k].get) if k in votes else i for k, i in enumerate(nearest)]
+
+
+def geometry_from_verts(mesh: Mesh, world, pos_w, uv, uv1, nrm_w, tris, near_mesh=None, fill=None):
     """Vertices (attribute name -> value per vertex) and triangles of one object (world-space positions and normals,
-    game UVs; uv1 and normals may be None), in the node's own space."""
+    game UVs; uv1 and normals may be None), in the node's own space.
+    fill: for a new mesh (mesh is then only the template of the vertex format): a constant per attribute the file
+    does not give, used where near_mesh (an original mesh in the same node space, or None) lacks it."""
     inv = mat_inverse(world)
     rot = [world[0:3], world[3:6], world[6:9]]
     pos = [xform(p, inv) for p in pos_w]
@@ -892,14 +947,30 @@ def geometry_from_verts(mesh: Mesh, world, pos_w, uv, uv1, nrm_w, tris):
     out = {'position': pos, 'uv0': uv, 'normal': nrm, 'tangent': tangent}
     if uv1 and 'uv1' in mesh.attrs:
         out['uv1'] = uv1
-    near = _Nearest(mesh.attrs['position'], mesh.attrs.get('uv0'), mesh.attrs.get('normal'), mesh.attrs.get('uv1'))
-    nearest = [near.find(pos[k], uv[k], nrm[k], uv1[k] if uv1 else None) for k in range(len(verts))]
+    src_mesh = mesh if fill is None else near_mesh
+    if src_mesh is not None:
+        near = _Nearest(src_mesh.attrs['position'], src_mesh.attrs.get('uv0'), src_mesh.attrs.get('normal'),
+                        src_mesh.attrs.get('uv1'))
+        nearest = [near.find(pos[k], uv[k], nrm[k], uv1[k] if uv1 else None) for k in range(len(verts))]
+        if not uv1 and src_mesh.attrs.get('uv1'):
+            nearest = _decal_corners(src_mesh, nearest, tris)
+        # untouched vertices get the original's exact position back: the file's decimals and the transforms move
+        # them by ~1e-6, and the coplanar layers drawn over the body (decals) z-fight on that
+        orig = src_mesh.attrs['position']
+        out['position'] = [orig[i] if sum((orig[i][j] - pos[k][j]) ** 2 for j in range(3)) < 1e-10 else pos[k]
+                           for k, i in enumerate(nearest)]
     for name, *_ in mesh.layout:
         if name not in out:
-            src = mesh.attrs.get(name)
-            if src is None:
+            src = src_mesh.attrs.get(name) if src_mesh is not None else None
+            if src is not None:
+                out[name] = [src[i] for i in nearest]
+            elif fill is not None and name in fill:
+                out[name] = [fill[name]] * len(verts)
+            else:
                 raise ValueError(f'attribute {name} of type not handled')
-            out[name] = [src[i] for i in nearest]
+    if fill is not None:
+        out['_unchanged'] = False
+        return out, tris
 
     def same(name, k, i, n, eps):
         src = mesh.attrs.get(name)
@@ -1099,16 +1170,92 @@ def import_gltf(data: bytes, gltf: bytes, log=print, ref: bytes = None, only=Non
     return import_meshes(data, gltf_meshes(gltf, base_dir), log, ref, only, changed, unmirror=True)
 
 
+IDENTITY = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+
+def node_paths(sg):
+    """{node path (as mesh_paths writes them, for every node; '' = the root): (node, world matrix)}."""
+    out = {}
+
+    def visit(node, world, path):
+        out[path] = (node, world)
+        for c in node.children:
+            visit(c, mat_mul(c.matrix, world), f'{path}.{safe(c.name)}' if path else safe(c.name))
+    visit(sg.root, sg.root.matrix, '')
+    return out
+
+
+def clear_uv(sg, material):
+    """A uv1 in a fully transparent 4x4 block of the material's decal sheet (BaseColour2), for new geometry with the
+    livery material that should show no decals; None when the material has no readable sheet."""
+    mat = next((m for m in sg.materials if m.name == material), None)
+    tex = next((t for t in sg.textures if mat and t.name == mat.samplers.get('BaseColour2')), None)
+    if tex is None or tex.gtf is None:
+        return None
+    try:
+        w, h, px = gtf.decode_level(tex.gtf)
+    except (KeyError, ValueError, IndexError):
+        return None
+    for y in range(0, h - 3, 4):
+        for x in range(0, w - 3, 4):
+            if all(px[4 * ((y + j) * w + x + i) + 3] == 0 for j in range(4) for i in range(4)):
+                return ((x + 2) / w, (y + 2) / h)      # game v runs down the stored rows
+    return None
+
+
+def new_fill(sg, tmpl):
+    """Constants for a new mesh made like the mesh node tmpl: the median of each attribute (occlusion), the decal
+    UVs on a transparent spot."""
+    m = tmpl.mesh
+    fill = {name: tuple(sorted(v[i] for v in vals)[len(vals) // 2] for i in range(len(vals[0])))
+            for name, vals in m.attrs.items() if vals}
+    if 'uv1' in fill:
+        fill['uv1'] = clear_uv(sg, m.material) or fill['uv1']
+    return fill
+
+
+def _subset(obj, tri_ids):
+    """(positions, uv0, uv1, normals, triangles) of some triangles of an object, vertices renumbered."""
+    pos, uv0, uv1, nrm, tris = obj[:5]
+    remap, out = {}, []
+    for i in tri_ids:
+        out.append(tuple(remap.setdefault(k, len(remap)) for k in tris[i]))
+    pick = lambda a: [a[k] for k in remap] if a else a  # noqa: E731
+    return pick(pos), pick(uv0), pick(uv1), pick(nrm), out
+
+
 def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None, changed=None, unmirror=False):
-    """import_obj on {object name: (positions, uv0, uv1, normals, triangles)} (obj_meshes, gltf_meshes)."""
+    """import_obj on {object name: (positions, uv0, uv1, normals, triangles, triangle materials)} (obj_meshes,
+    gltf_meshes).
+    Materials: an object's triangles are grouped by material name (the model's own materials, named as the exported
+    files name them; other names, such as materials made in Blender, count as the part's own one). The group with
+    the part's material replaces its geometry (when there is none, the largest group's material becomes the part's);
+    every other group becomes a new mesh node <node>_subNN under it, the way the game stores its own multi-material
+    parts (lowwishbonefrshape_sub01).
+    New objects (no mesh of that name): a new mesh node named after the object's last name, under the deepest node
+    its name path starts with (a Blender object parented to an exported one), else under the deepest node shared by
+    the objects that matched (lod0 for a car's lod0 file), identity transform. Material: its largest group's, else
+    the one of the nearest original part. Vertex format, header and flags come from a mesh of the model with that
+    material; occlusion is that mesh's median, the decal UVs a transparent spot of the decal sheet when the file has
+    none. only / changed: node paths (a new object's: parent path + its name)."""
     sg = SceneGraph(data)
     by_path, by_name = mesh_paths(sg)
-    ref_path = mesh_paths(SceneGraph(ref))[0] if ref is not None else {}
-    edits = []
-    for name, (pos_w, uv0, uv1, nrm_w, faces) in objects.items():
+    nodes = node_paths(sg)
+    tree = SceneGraph(ref) if ref is not None else sg      # the model the file was exported from
+    tree_nodes = node_paths(tree) if ref is not None else nodes
+    path_of = {id(n): p for p, (n, _) in nodes.items()}
+    templates = {}      # safe material name -> the biggest unskinned mesh node of this model with that material
+    for node, _ in nodes.values():
+        m = node.mesh
+        if m and not m.skinned and 'position' in m.attrs:
+            k = safe(m.material)
+            if k not in templates or m.nverts > templates[k].mesh.nverts:
+                templates[k] = node
+    known = lambda mt: safe(mt) if mt and safe(mt) in templates else None  # noqa: E731
+
+    plan = []
+    for name, obj in objects.items():
         key = re.sub(r'\.\d{3}$', '', name or '')
-        if only is not None and key not in only:
-            continue
         hit = by_path.get(key) or (by_name[key.split('.')[-1]][0]
                                    if len(by_name.get(key.split('.')[-1], [])) == 1 else None)
         if hit is None and len(key) >= 50:
@@ -1117,45 +1264,169 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             if len(longer) == 1:
                 key = longer[0]
                 hit = by_path[key]
-        if hit is None:
-            log(f'{name}: no mesh of that name, skipped')
-            continue
-        node, world = hit
-        if ref is not None:
-            if key not in ref_path:
-                log(f'{name}: not in the model the OBJ came from, skipped')
-                continue
-            world = ref_path[key][1]
-        m = node.mesh
-        if m.skinned:
-            try:
-                old_skin(m.image, lambda o: struct.unpack_from('>I', m.image, o)[0])
-            except ValueError as e:
-                log(f'{name}: {e}')
-                continue
-        if unmirror and det3(world) < 0:
+        plan.append((name, key, hit, obj))
+    # new objects without a parent in their name go where the matched ones are
+    common = []
+    for parts in zip(*[path_of[id(h[0])].split('.') for _, _, h, _ in plan if h]):
+        if len(set(parts)) != 1:
+            break
+        common.append(parts[0])
+    default = '.'.join(common)
+    while default and (default not in tree_nodes or tree_nodes[default][0].kind == 'Mesh'):
+        default = default.rsplit('.', 1)[0] if '.' in default else ''
+
+    adds = {}           # id(parent node) -> (parent, [new child node bytes], names taken)
+
+    def slot(parent):
+        return adds.setdefault(id(parent), (parent, [], {c.name for c in parent.children}))
+
+    def child_name(parent, base, sub=False):
+        taken = slot(parent)[2]
+        n, cand = 1, f'{base}_sub01' if sub else base
+        while cand in taken:
+            n += 1
+            cand = f'{base}_sub{n:02d}' if sub else f'{base}_{n}'
+        taken.add(cand)
+        return cand
+
+    def geometry(m, world, sub, flip, near=None, fill=None):
+        pos_w, uv0, uv1, nrm_w, faces = sub
+        if flip:
             faces = [(a, c, b) for a, b, c in faces]
-        attrs, tris = geometry_from_verts(m, world, pos_w, uv0, uv1, nrm_w, faces)
-        if attrs.pop('_unchanged'):
-            continue        # unchanged (an OBJ written back by Blender is re-indexed, nothing else)
-        groups = split_batches(m, tris)
-        batches = [(encode_streams(m, attrs, vids), local) for vids, local in groups]
+        attrs, tris = geometry_from_verts(m, world, pos_w, uv0, uv1, nrm_w, faces, near, fill)
+        unchanged = attrs.pop('_unchanged')
+        batches = [(encode_streams(m, attrs, vids), local) for vids, local in split_batches(m, tris)]
         image = build_image(m.image, batches)
         Mesh(m.material, m.header, m.bounds, image)       # must decode
         pos = attrs['position']
         mn = [min(p[i] for p in pos) for i in range(3)]
         mx = [max(p[i] for p in pos) for i in range(3)]
         bounds = [(mn[i] + mx[i]) / 2 for i in range(3)] + [(mx[i] - mn[i]) / 2 for i in range(3)]
-        hdr_at, bounds_at, size_at, end = node.mesh_at
-        edits += [(hdr_at + 36, hdr_at + 40, struct.pack('>I', 3 * len(tris))),
-                  (bounds_at, bounds_at + 24, struct.pack('>6f', *bounds)),
-                  (size_at, end, struct.pack('>I', len(image)) + image)]
-        log(f'{name}: {m.nverts} -> {len(pos)} vertices, {m.ntris} -> {len(tris)} triangles, {len(batches)} batch(es)')
+        return image, bounds, len(tris), unchanged, f'{len(pos)} vertices, {len(tris)} triangles'
+
+    def head(tmpl, bounds, ntris):
+        """Mesh header (index count set), material string and bounds of a mesh made like the node tmpl."""
+        hdr_at, bounds_at, _, _ = tmpl.mesh_at
+        header = bytearray(data[hdr_at:hdr_at + 42])
+        struct.pack_into('>I', header, 36, 3 * ntris)
+        return bytes(header) + data[hdr_at + 42:bounds_at] + struct.pack('>6f', *bounds)
+
+    def node_bytes(name, tmpl, image, bounds, ntris, kids=()):
+        """A new Mesh node like tmpl (flags, header, material) with this geometry and these child nodes."""
+        lead = data[tmpl.offset + 12:tmpl.offset + 16]     # u16 1, u16 3 after the type string
+        return (pack_string('Mesh') + lead + pack_string(name) + struct.pack('>12f', *IDENTITY) +
+                struct.pack('>HHI', 1, tmpl.flags, len(kids)) + b''.join(kids) + head(tmpl, bounds, ntris) +
+                struct.pack('>III', 0, 0, len(image)) + image + struct.pack('>I', 0))
+
+    def subs(name, obj, owner, groups, main, world, flip, near):
+        """New <owner>_subNN mesh nodes (bytes) for the groups other than main."""
+        out = []
+        for k, ids in groups.items():
+            if k == main:
+                continue
+            t = templates[k]
+            image, bounds, ntris, _, what = geometry(t.mesh, world, _subset(obj, ids), flip, near, new_fill(sg, t))
+            sub = child_name(owner, owner.name, sub=True)
+            out.append(node_bytes(sub, t, image, bounds, ntris))
+            log(f'{name}: new part {sub} ({t.mesh.material}), {what}')
+        return out
+
+    edits = []
+    for name, key, hit, obj in plan:
+        unknown = sorted({mt for mt in obj[5] if mt and not known(mt)})
+        if hit is not None:
+            node, world = hit
+            path = path_of[id(node)]
+            if only is not None and key not in only and path not in only:
+                continue
+            if ref is not None:
+                if path not in tree_nodes or tree_nodes[path][0].mesh is None:
+                    log(f'{name}: not in the model the OBJ came from, skipped')
+                    continue
+                world = tree_nodes[path][1]
+            m = node.mesh
+            if m.skinned:
+                try:
+                    old_skin(m.image, lambda o: struct.unpack_from('>I', m.image, o)[0])
+                except ValueError as e:
+                    log(f'{name}: {e}')
+                    continue
+            own = safe(m.material)
+            groups = {}
+            for i, mt in enumerate(obj[5]):
+                groups.setdefault(known(mt) or own, []).append(i)
+            main = own if own in groups else max(groups, key=lambda k: len(groups[k]))
+            flip = unmirror and det3(world) < 0
+            if main == own:
+                tmpl = node
+                image, bounds, ntris, unchanged, what = geometry(m, world, _subset(obj, groups[own]), flip)
+                if unchanged and len(groups) == 1:
+                    continue        # unchanged (an OBJ written back by Blender is re-indexed, nothing else)
+            else:
+                tmpl = templates[main]
+                image, bounds, ntris, _, what = geometry(tmpl.mesh, world, _subset(obj, groups[main]), flip, m,
+                                                         new_fill(sg, tmpl))
+            hdr_at, bounds_at, size_at, end = node.mesh_at
+            edits += [(hdr_at, bounds_at + 24, head(tmpl, bounds, ntris)),
+                      (size_at, end, struct.pack('>I', len(image)) + image)]
+            log(f'{name}: {m.nverts} -> {what}' + (f', material {m.material} -> {tmpl.mesh.material}'
+                                                   if tmpl is not node else ''))
+            slot(node)[1].extend(subs(name, obj, node, groups, main, world, flip, m))
+            target, drawn = path, tmpl.mesh.material
+        else:
+            parts = key.split('.')
+            parent_path = next(('.'.join(parts[:n]) for n in range(len(parts) - 1, 0, -1)
+                                if '.'.join(parts[:n]) in tree_nodes), default)
+            target = f'{parent_path}.{parts[-1]}' if parent_path else parts[-1]
+            if only is not None and key not in only and target not in only:
+                continue
+            if parent_path not in nodes:
+                log(f'{name}: no node {parent_path} in this model for the new part, skipped')
+                continue
+            parent, world = nodes[parent_path][0], tree_nodes[parent_path][1]
+            groups = {}
+            for i, mt in enumerate(obj[5]):
+                groups.setdefault(known(mt), []).append(i)
+            named = [k for k in groups if k]
+            if named:
+                main = max(named, key=lambda k: len(groups[k]))
+            else:
+                # the material of the nearest original part (bounds centres) in the same branch (lod0, not the
+                # damage or low-detail parts), else anywhere
+                c = [sum(p[i] for p in obj[0]) / len(obj[0]) for i in range(3)]
+                inside = [(p, nw) for p, nw in tree_nodes.items() if p.startswith(f'{parent_path}.')]
+                cands = [(sum((a - b) ** 2 for a, b in zip(xform(n.mesh.bounds[:3], w), c)), safe(n.mesh.material))
+                         for _, (n, w) in (inside or tree_nodes.items()) if n.mesh and known(n.mesh.material)]
+                if not cands:
+                    log(f'{name}: no material to give the new part, skipped')
+                    continue
+                main = min(cands)[1]
+            if None in groups:
+                groups[main] = sorted(groups.get(main, []) + groups.pop(None))
+            t = templates[main]
+            flip = det3(world) < 0
+            image, bounds, ntris, _, what = geometry(t.mesh, world, _subset(obj, groups[main]), flip, None,
+                                                     new_fill(sg, t))
+            new = child_name(parent, safe(parts[-1]))
+            log(f'{name}: new part {parent_path + "." if parent_path else ""}{new} ({t.mesh.material}), {what}')
+            # its other-material groups go below it (a stand-in node for the sub names: it has no children yet)
+            kids = subs(name, obj, Node('Mesh', new, IDENTITY, t.flags, None), groups, main, world, flip, None)
+            slot(parent)[1].append(node_bytes(new, t, image, bounds, ntris, kids))
+            drawn = t.mesh.material
+        if unknown:
+            log(f'{name}: material(s) {", ".join(unknown)} not in this model: drawn with {drawn} '
+                f'(new materials are not made)')
         if changed is not None:
-            changed.append(key)
+            changed.append(target)
+    for parent, blobs, _ in adds.values():
+        if blobs:
+            edits += [(parent.count_at, parent.count_at + 4, struct.pack('>I', len(parent.children) + len(blobs))),
+                      (parent.children_end, parent.children_end, b''.join(blobs))]
     out = bytearray()
     p = 0
-    for start, end, repl in sorted(edits):
+    for start, end, repl in sorted(edits, key=lambda e: e[:2]):
+        if start < p:
+            raise ValueError(f'overlapping edits at {start:#x}')
         out += data[p:start] + repl
         p = end
     out += data[p:]
