@@ -613,6 +613,131 @@ def replace_textures(data: bytes, changes) -> bytes:
     return bytes(out)
 
 
+REFLECTION_SLOTS = {'BaseColour', 'BaseColour2', 'Reflectivity'}
+
+
+def resource_layout(sg):
+    """Where the resource lists of a scene graph are: {'materials': [(Material, start, end)], 'ntex_at',
+    'textures': [(name, start, end)], 'nshader_at', 'shaders': [(name, start, end)]}. Each list is a u32 count and
+    its nodes, back to back; the file ends with zero padding after the last shader object.
+      Texture       string type, u16 1, u16 1, string name, u32 length + path, u32 kind (0x25 / 0x21: u32 size,
+                    GTF; 6: nothing)
+      ShaderObject  string type, u16 1, u16 0, string name, twice {u32 length + program name, 16 bytes, u32 size,
+                    compiled program of that size} (vertex program, fragment program)"""
+    d = sg.data
+    mats = sorted(sg.materials, key=lambda m: m.offset)
+    r = Reader(d, sg.resources_at)
+    if r.u32() != len(mats):
+        raise ValueError('material list not understood')
+    ntex_at = d.index(b'\x00\x00\x00\x07Texture', mats[-1].offset) - 4 if mats else r.p
+    out = {'materials': [(m, m.offset, (mats[i + 1].offset if i + 1 < len(mats) else ntex_at))
+                         for i, m in enumerate(mats)], 'ntex_at': ntex_at, 'textures': [], 'shaders': []}
+    r = Reader(d, ntex_at)
+    for _ in range(r.u32()):
+        at = r.p
+        if r.string() != 'Texture':
+            raise ValueError(f'texture list not understood at {at:#x}')
+        r.u16(); r.u16()
+        name = r.string()
+        r.bytes(r.u32())
+        kind = r.u32()
+        if kind in (0x21, 0x25):        # 0x21 (some garage textures): also u32 size + GTF
+            r.bytes(r.u32())
+        elif kind != 6:
+            raise ValueError(f'texture {name}: kind {kind:#x} not handled')
+        out['textures'].append((name, at, r.p))
+    out['nshader_at'] = r.p
+    for _ in range(r.u32()):
+        at = r.p
+        if r.string() != 'ShaderObject':
+            raise ValueError(f'shader list not understood at {at:#x}')
+        r.u16(); r.u16()
+        name = r.string()
+        for _ in range(2):
+            r.bytes(r.u32() + 16)
+            r.bytes(r.u32())
+        out['shaders'].append((name, at, r.p))
+    return out
+
+
+def reflection_donor(sg):
+    """The material of a model with a base paint, a decal sheet and a reflection mask (the LOD livery of the 2006
+    cars), whose shaders a livery without a mask can borrow; None if it has none."""
+    return next((m for m in sg.materials if set(m.samplers) == REFLECTION_SLOTS), None)
+
+
+def add_reflection_map(data: bytes, material, tex_name, tex_path, new_gtf: bytes, donor: bytes = None) -> bytes:
+    """New .sg bytes where `material` (a paint + decal sheet livery with one constant reflectivity, e.g. the
+    Ferrari's carshader) reads a reflection mask texture: a new Texture node (tex_name, tex_path, new_gtf) and the
+    material rebuilt from the model's own paint + decals + mask material (reflection_donor), which uses other
+    compiled shaders (one more sampler, no reflectivity constant). Its own textures and constants are kept. A model
+    without such a material (the garage models) takes it and its shader objects from `donor` (the race model)."""
+    sg = SceneGraph(data)
+    lay = resource_layout(sg)
+    target = next((m for m in lay['materials'] if m[0].name == material), None)
+    if target is None or set(target[0].samplers) != {'BaseColour', 'BaseColour2'}:
+        raise ValueError(f'{material}: not a paint + decal sheet material without a reflection mask')
+    if any(name == tex_name for name, _, _ in lay['textures']):
+        raise ValueError(f'{tex_name}: this model already has a texture of that name')
+    src = sg if reflection_donor(sg) else SceneGraph(donor) if donor else None
+    dm = src and reflection_donor(src)
+    if dm is None:
+        raise ValueError(f'{material}: no paint + decals + mask material to take the shaders from')
+    src_lay = resource_layout(src) if src is not sg else lay
+    _, ds, de = next(m for m in src_lay['materials'] if m[0] is dm)
+    block, mine = bytearray(src.data[ds:de]), data[target[1]:target[2]]
+    # the material's name, then its textures (names as u32 length + chars, and their hashes, which follow the
+    # sampler name and the names in the texture table near the end)
+    nm = pack_string(dm.name)
+    block[block.index(nm):block.index(nm) + len(nm)] = pack_string(material)
+    names = {dm.samplers['BaseColour']: target[0].samplers['BaseColour'],
+             dm.samplers['BaseColour2']: target[0].samplers['BaseColour2'], dm.samplers['Reflectivity']: tex_name}
+    subs = {}
+    for old, new in names.items():
+        o, n = old.encode('latin1'), new.encode('latin1')
+        subs[struct.pack('>I', len(o)) + o] = struct.pack('>I', len(n)) + n
+        subs[struct.pack('>I', name_hash(old))] = struct.pack('>I', name_hash(new))
+    pat = re.compile(b'|'.join(re.escape(k) for k in sorted(subs, key=len, reverse=True)))
+    block = bytearray(pat.sub(lambda mm: subs[mm.group(0)], bytes(block)))
+    # its constants (16 bytes after each name) except the reflectivity, which the mask replaces; the constant
+    # table at the end (fixed size, 0xa4 bytes) likewise, but with the donor's reflectivity and mask flag
+    for mm in re.finditer(rb'\x00\x00\x00([\x10-\x30])Constant', mine):
+        name = mine[mm.start():mm.start() + 4 + mm.group(1)[0]]
+        if name[4:] == b'ConstantReflectivity':
+            continue
+        at = block.find(name)
+        if at >= 0:
+            block[at + len(name):at + len(name) + 16] = mine[mm.start() + len(name):mm.start() + len(name) + 16]
+    tail, dtail = bytearray(mine[-0xA4:]), block[-0xA4:]
+    tail[0:4], tail[0x80:0x84] = dtail[0:4], dtail[0x80:0x84]
+    block[-0xA4:] = tail
+    # the mask's Texture node, after the model's other textures
+    ty = lay['textures'][0][1]
+    head = data[ty:ty + 4 + 7 + 4 + 4]      # string 'Texture' + u16 1, u16 1
+    p = tex_path.encode('latin1')
+    gtf.Gtf(new_gtf)        # validates
+    tex = head + pack_string(tex_name) + struct.pack('>I', len(p)) + p + struct.pack('>II', 0x25, len(new_gtf)) + \
+        new_gtf
+    # shader objects the material names that this model lacks
+    have = {name for name, _, _ in lay['shaders']}
+    missing = [(s, e) for name, s, e in src_lay['shaders'] if name not in have and pack_string(name) in block]
+    shaders = b''.join(src.data[s:e] for s, e in missing)
+    nshader = len(lay['shaders']) + len(missing)
+    shaders_end = lay['shaders'][-1][2] if lay['shaders'] else lay['nshader_at'] + 4
+    textures_end = lay['textures'][-1][2]
+    edits = [(target[1], target[2], bytes(block)),
+             (lay['ntex_at'], lay['ntex_at'] + 4, struct.pack('>I', len(lay['textures']) + 1)),
+             (textures_end, textures_end, tex),
+             (lay['nshader_at'], lay['nshader_at'] + 4, struct.pack('>I', nshader)),
+             (shaders_end, shaders_end, shaders)]
+    out, pos = bytearray(), 0
+    for start, end, repl in sorted(edits, key=lambda e: (e[0], e[1])):
+        out += data[pos:start] + repl
+        pos = end
+    out += data[pos:]
+    return bytes(out)
+
+
 def texture_from_file(path, like: gtf.Gtf, flip=False):
     """GTF bytes from a .gtf, a .dds (any DXT1/3/5 or BGRA size/mips) or a .png (any size, encoded in the
     original's format with a new mip chain; flip: the PNG is upright, the game's textures are stored upside down);

@@ -61,7 +61,8 @@ THUMB = 150
 USED_LEGEND = ('Where the game uses each picture: "in game" = the car in races and time trials; "garage" = the car '
                'in the menus (driver select garage). The garage car shows the race car\'s base paint and has its own '
                'copy of the sponsor decals (Build updates both); LOD = low-detail versions for distant cars. Specular '
-               '/ reflection map: where the paint shines (most 2006 cars have one on the LOD car only).')
+               '/ reflection map: where the paint shines (white = reflective, black = matte); the cars that had one '
+               'reflectivity all over get a white mask, which Build adds to the car once it is edited.')
 
 
 def fmt(v):
@@ -1411,6 +1412,14 @@ class App(tk.Tk):
                 self.status_var.set('Ready')
             self.log(f'{self.pack.name}: made by an older version (no WHEELS folder, no "used in" data): create a '
                      f'new pack to get every feature')
+        elif self.roles and not self.manifest.get('new_reflection_masks') and self.usrdir():
+            # packs made before 2026-11-30: reflection masks for the liveries without a reflection map
+            self.status_var.set('Adding reflection masks to this pack...')
+            self.update_idletasks()
+            n = season_pack.write_new_reflection_masks(season_pack.Game(self.usrdir()), self.pack, self.manifest)
+            (self.pack / 'template.json').write_text(json.dumps(self.manifest, indent=1), newline='\n')
+            self.status_var.set('Ready')
+            self.log(f'{self.pack.name}: {n} reflection masks added (cars that had one reflectivity all over)')
 
     def pack_rel(self, path):
         try:
@@ -1658,7 +1667,10 @@ class App(tk.Tk):
         pane.imgs[5].show(role('decals_lod'))
         for slot, key in ((pane.imgs[2], 'specular'), (pane.imgs[6], 'specular_lod')):
             mask = role(key + '_mask')
-            if mask and mask.exists():
+            if mask and mask.exists() and not roles.get(key):
+                slot.show(mask, 'white = reflective (as the original car), black = matte; once edited, Build gives '
+                                'the livery this reflection map')
+            elif mask and mask.exists():
                 slot.show(mask, f'white = reflective; Build puts it into the alpha of {Path(roles[key]).name}')
             elif roles.get(key):
                 slot.show(role(key), 'reflection mask in the alpha channel' if roles.get(key + '_mask') else

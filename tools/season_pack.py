@@ -32,6 +32,10 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     reads (material slot Reflectivity; white = most reflective): edit this one,
                                     build puts it back into the alpha of the map (any size: the map's colour is
                                     scaled to it). SpecularIntensity maps are greyscale already (no copy)
+                                    The liveries without a reflection map (most 2006 cars: one reflectivity for
+                                    the whole car) get a white <paint>_reflection.png (uv0, like the paint): once it
+                                    is edited, build gives the livery material a mask texture (the shaders of the
+                                    car's own LOD livery, sg.add_reflection_map) in the race and garage models
   CARS/<team>/driver/*.png          the drivers' overalls and arms seen in the car
   CARS/<team>/ui/*.png              team logo, driver select picture
   CARS/<team>/model/<team>.obj      with --models: the car (lod0) for Blender, with its textures as DDS; edit it
@@ -109,7 +113,8 @@ same name used as it is, i.e. upside down; any size, encoded in the original's f
 Files built earlier that no longer differ are removed, so reverting an edit restores the original.
 Model files at their template places that template.json does not list (a pack made without --models, the models
 copied in from another pack) are always imported: an unedited export changes nothing.
-Season packs made before the specular maps were named get the roles and the _reflection.png files on their next build.
+Season packs made before the specular maps were named get the roles and the _reflection.png files on their next build
+(and those made before 2026-11-30 the new masks of the liveries without a reflection map).
 """
 import concurrent.futures
 import functools
@@ -347,6 +352,71 @@ def write_reflection_masks(pack, manifest, rels):
                                    'used_in': info.get('used_in', [])}
         n += 1
     return n
+
+
+NEW_MASK_SIZE = 512
+
+
+def new_reflection_mask(game, team, model, roles):
+    """The reflection mask a livery without one can be given: (pack path of the mask PNG, {'material', 'texture',
+    'path', 'models': [[archive, wad path], ...]}) or None. The race model's lod0 paint + decals material has one
+    constant reflectivity, and the model has a paint + decals + mask material (its LOD livery) whose shaders it can
+    take; the garage model's material of the same name gets the mask too."""
+    paint = roles.get('paint')
+    if not paint or roles.get('specular') or roles.get('specular_mask'):
+        return None
+    path = f'Models/{model}/CarParts.sg'
+    race = game.scene('offline.wad', path)
+    if race is None or sg.reflection_donor(race) is None:
+        return None
+    tex = {t.name: t for t in race.textures}
+    two = {'BaseColour', 'BaseColour2'}
+    mat = next((m for m in race.materials if set(m.samplers) == two and tex.get(m.samplers['BaseColour']) and
+                f'CARS/{team}/livery/{tex_stem(tex[m.samplers["BaseColour"]].path)}.png' == paint), None)
+    if mat is None:
+        return None
+    models = [['offline.wad', path]]
+    for archive, fe in garage_models(game, model):
+        s = game.scene(archive, fe)
+        if s and any(m.name == mat.name and set(m.samplers) == two for m in s.materials):
+            models.append([archive, fe])
+    return mask_rel(paint), {'material': mat.name, 'texture': f'{mat.name}_reflection',
+                             'path': f'textures/{Path(paint).stem}_reflection.gtf', 'models': models}
+
+
+def write_new_reflection_masks(game, pack, manifest):
+    """A white reflection mask (all reflective: the car's constant) for each livery without a reflection map, as
+    the team's specular_mask; template.json "new_mask" says what build adds once it is edited."""
+    n = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        white = Path(tmp) / 'white.png'
+        gtf.write_png(white, NEW_MASK_SIZE, NEW_MASK_SIZE, b'\xff' * (NEW_MASK_SIZE * NEW_MASK_SIZE * 4))
+        for team, model in TEAMS.items():
+            roles = manifest.get('teams', {}).get(team)
+            found = roles is not None and new_reflection_mask(game, team, model, roles)
+            if not found or found[0] in manifest['files']:
+                continue
+            rel, info = found
+            if not (pack / rel).exists():
+                (pack / rel).parent.mkdir(parents=True, exist_ok=True)
+                (pack / rel).write_bytes(white.read_bytes())
+            manifest['files'][rel] = {'sha1': sha1(white), 'targets': [], 'new_mask': info,
+                                      'used_in': ['garage', 'race'] if len(info['models']) > 1 else ['race']}
+            roles['specular_mask'] = rel
+            n += 1
+    manifest['new_reflection_masks'] = True
+    return n
+
+
+def encode_new_mask(job):
+    """GTF bytes of an edited new reflection mask (a process pool job): its grey in all four channels, in the
+    format of the model's LOD livery mask (`like`)."""
+    pack, rel, like = job
+    w, h, px = gtf.read_png(pack / rel)
+    grey = bytearray(w * h * 4)
+    for c in range(4):
+        grey[c::4] = px[0::4]
+    return gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, bytes(grey)), like)
 
 
 def merged_pixels(pack, rel, mrel, mask_changed):
@@ -818,6 +888,7 @@ def cmd_template(usrdir, pack, models):
         team = Path(rel).parts[1] if rel.startswith('CARS/') else None
         info['used_in'] = used_in(rel, info['targets'], team_roles.get(team))
     log(f'{write_reflection_masks(pack, manifest, reflections)} reflection masks (greyscale copies of the alpha)')
+    log(f'{write_new_reflection_masks(game, pack, manifest)} new reflection masks (liveries without a reflection map)')
     log('Database files: entities.json, dynamics.json, points.txt, grid.txt')
     db = pack / 'DATABASE'
     db.mkdir(parents=True, exist_ok=True)
@@ -1069,14 +1140,17 @@ def cmd_build(usrdir, pack):
                 reflections |= reflection_maps(game, team, model)
         print(f'{write_reflection_masks(pack, manifest, reflections)} reflection masks added to this older pack')
         manifest['specular_maps'] = True
+    if 'teams' in manifest and not manifest.get('new_reflection_masks'):
+        print(f'{write_new_reflection_masks(game, pack, manifest)} reflection masks added for the liveries without '
+              f'a reflection map (white = as before)')
     masks = {info['alpha_of']: rel for rel, info in manifest['files'].items() if info.get('alpha_of')}
     sg_changes = {}         # (group, archive, wad path) -> [(texture key, GTF bytes)]
     outputs = {}            # pack-relative output path -> bytes
     jobs = {}               # (pack path, format) -> encode_texture job
     placed = []             # (job key, group, archive, wad path, texture key or None for a standalone GTF)
     for rel, info in manifest['files'].items():
-        if info.get('alpha_of'):
-            continue        # merged into the map it was taken from, below
+        if info.get('alpha_of') or info.get('new_mask'):
+            continue        # merged into the map it was taken from / added to its material, below
         src = pack / rel
         dds = src.with_suffix('.dds')
         mrel = masks.get(rel)
@@ -1098,9 +1172,18 @@ def cmd_build(usrdir, pack):
             jobs.setdefault(fmt, (pack, rel, mrel, mask_changed, src, like))
             placed.append((fmt, group, archive, path, key))
         print(f'{rel}: changed' + (f' (alpha from {Path(mrel).name})' if mask_changed else ''))
+    new_masks = {}          # pack path -> (new_mask info, encode_new_mask job) of the edited masks of liveries
+    for rel, info in manifest['files'].items():
+        m = info.get('new_mask')
+        if m and (pack / rel).exists() and sha1(pack / rel) != info['sha1']:
+            race = game.scene(*m['models'][0])
+            like = next(t for t in race.textures if t.name == sg.reflection_donor(race).samplers['Reflectivity']).gtf
+            new_masks[rel] = (m, (pack, rel, like))
+            print(f'{rel}: changed (the livery material {m["material"]} gets this reflection map)')
     # the textures are encoded in other processes while the models are imported here
-    pool = concurrent.futures.ProcessPoolExecutor() if jobs else None
+    pool = concurrent.futures.ProcessPoolExecutor() if jobs or new_masks else None
     encoded = {fmt: pool.submit(encode_texture, job) for fmt, job in jobs.items()}
+    encoded_masks = {rel: pool.submit(encode_new_mask, job) for rel, (_, job) in new_masks.items()}
     if jobs:
         print(f'encoding {len(jobs)} texture(s)...')
     imported = {}           # (group, archive, wad path) -> model with the edited OBJ / glTF geometry
@@ -1145,13 +1228,21 @@ def cmd_build(usrdir, pack):
             outputs[f'{group}/{archive}/{path}'] = data
         else:
             sg_changes.setdefault((group, archive, path), []).append((key, data))
+    mask_adds = {}          # (group, archive, wad path) -> [(material, texture name, texture path, GTF, race model)]
+    for rel, (m, _) in new_masks.items():
+        data, race = encoded_masks[rel].result(), game.get(*m['models'][0])
+        for archive, path in m['models']:
+            mask_adds.setdefault((group_of(rel), archive, path), []).append(
+                (m['material'], m['texture'], m['path'], data, race))
     if pool:
         pool.shutdown()
-    for key in sorted(set(sg_changes) | set(imported)):
+    for key in sorted(set(sg_changes) | set(imported) | set(mask_adds)):
         group, archive, path = key
         data = imported.get(key) or game.get(archive, path)
         if key in sg_changes:
             data = sg.replace_textures(data, sg_changes[key])
+        for material, name, tex_path, tex, race in mask_adds.get(key, []):
+            data = sg.add_reflection_map(data, material, name, tex_path, tex, donor=race)
         outputs[f'{group}/{archive}/{path}'] = data
     generated = build_tyre_makers(game, pack, manifest.get('generated', {}), outputs)
     db = pack / 'DATABASE' / 'entities.json'
