@@ -1,3 +1,5 @@
+> **Unofficial community preview:** based on official 0.6.1. See [the testing guide](docs/COMMUNITY_TESTING.md) for gameplay changes, settings, team reliability targets and validation limits.
+
 # F1 Championship Edition (PS3) – static recompilation
 
 Join the Discord server: https://discord.gg/Ctr4k6HQ9
