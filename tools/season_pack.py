@@ -7,6 +7,7 @@ the runtime overrides (runtime/mods.cpp). The original game files are only read.
   python -I tools/season_pack.py tyremaker <MODS/pack> <name> [--like Bridgestone|Michelin]
   python -I tools/season_pack.py wheelmodels <USRDIR> <MODS/pack>    adds WHEELS/model to a pack made without --models
   python -I tools/season_pack.py carlods <USRDIR> <MODS/pack>        adds the car model files a pack lacks (lod1/lod2)
+  python -I tools/season_pack.py wheeltextures <USRDIR> <MODS/pack>  adds the classic cars' tyre sidewalls to an older pack
   python -I tools/season_pack.py figures <USRDIR> <MODS/pack> [--models]   adds DRIVERS/<id>/figure (and model) to
                                                                             an older pack
   python -I tools/season_pack.py steering <USRDIR> <MODS/pack> [--models]   adds STEERING/ to an older pack (or
@@ -65,7 +66,8 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
   WHEELS/Alloys/*.png               wheel rims (colour _CA, normal _N, _Blurred_ for spinning wheels); a car names its
                                     rims in the database, several cars share some (Alloy_Default: Honda, MF1, Super
                                     Aguri): template.json "teams" lists each team's
-  WHEELS/SideWalls/*.png, Tred/     tyre sidewalls (per tyre maker: _BS Bridgestone, _M Michelin) and treads
+  WHEELS/SideWalls/*.png, Tred/     tyre sidewalls (per tyre maker: _BS Bridgestone, _M Michelin; <classic>_SideWall:
+                                    a classic car's own set, the rim face included) and treads
                                     the tyre maker of a car = its sidewall set, entities.json cars
                                     tyre_sidewall_texture
                                     (Models/TextureSwaps/Wheels/SideWalls/<set>); tyremaker starts a custom maker:
@@ -527,8 +529,13 @@ def tyre_makers(pack):
     """{maker name: sidewall prefix}: the game's two and the custom sets in the pack's WHEELS/SideWalls."""
     out = dict(TYRE_MAKERS)
     builtin = {p.lower() for p in TYRE_MAKERS.values()}
+    # the classic cars' own sets are game files (template.json lists them), drawn on their wheels only
+    m = Path(pack) / 'template.json'
+    originals = {rel.lower() for rel in json.loads(m.read_text()).get('files', {})} if m.exists() else set()
     for f in sorted((Path(pack) / 'WHEELS' / 'SideWalls').glob('*_SideWall_Blur0.*')):
         prefix = f.stem[:-len('_Blur0')]
+        if f'wheels/sidewalls/{f.stem}.png'.lower() in originals:
+            continue
         if prefix.lower() not in builtin and f.suffix.lower() in ('.png', '.dds'):
             out.setdefault(prefix[:-len('_SideWall')], prefix)
     return out
@@ -1026,6 +1033,28 @@ def cmd_steering(usrdir, pack, models):
     (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
 
 
+def cmd_wheeltextures(usrdir, pack):
+    """Adds the WHEELS/ textures a season pack made before their names were known lacks (the classic cars' tyre
+    sidewalls); files already in the pack are kept."""
+    game = Game(usrdir)
+    pack = Path(pack)
+    manifest = json.loads((pack / 'template.json').read_text())
+    if 'teams' not in manifest:
+        raise SystemExit(f'{pack}: not a season pack')
+    ents = read_entities(pack / 'DATABASE' / 'entities.json')
+    sources = {rel: t for rel, t in standalone_sources(game, ents).items()
+               if rel.startswith('WHEELS/') and rel not in manifest['files'] and not (pack / rel).exists()}
+    if sources:
+        write_images(pack, sources, game, manifest)
+        for rel in sources:
+            if rel in manifest['files']:
+                manifest['files'][rel]['used_in'] = used_in(rel, manifest['files'][rel]['targets'], None)
+    for team, roles in manifest['teams'].items():
+        roles.update(wheel_roles(ents, team, manifest['files']))
+    (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
+    log(f'{len(sources)} wheel textures added')
+
+
 def cmd_carlods(usrdir, pack):
     """Adds the car model files a season pack lacks (the lod1 / lod2 ones of packs made before them; all of them in a
     pack made without --models); files already there are kept."""
@@ -1349,6 +1378,8 @@ def main(argv):
         cmd_wheelmodels(argv[1], argv[2])
     elif argv[0] == 'carlods':
         cmd_carlods(argv[1], argv[2])
+    elif argv[0] == 'wheeltextures':
+        cmd_wheeltextures(argv[1], argv[2])
     elif argv[0] == 'figures':
         cmd_figures(argv[1], argv[2], '--models' in argv[3:])
     elif argv[0] == 'steering':
