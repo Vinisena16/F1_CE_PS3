@@ -292,6 +292,7 @@ Check g_checks[] = {
     {L"Show FPS counter (F3 toggles it)", L"F1CE_SHOW_FPS", FRAMERATE},
     {L"Show fastest lap (F4 toggles it)", L"F1CE_SHOW_LAPTIMES", FRAMERATE},
     {L"Skip the language menu and the intro (start at Press Start)", L"F1CE_SKIP_INTRO", GAME},
+    {L"Career race suspend / Save && Quit (experimental)", L"F1CE_CAREER_SUSPEND", GAME},
     {L"Discord Rich Presence", L"F1CE_DISCORD_RPC", GAME},
     {L"No log file (keep it off when reporting a bug)", L"F1CE_NO_LOG", GAME},
     // Developer Tools: labels are the variables, the notes their tooltips (README, "Debugging aids")

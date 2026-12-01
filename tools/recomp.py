@@ -50,6 +50,10 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x12B90C: "penalty_finish_hook",
          0x120658: "penalty_issue_hook", 0x151BDC: "penalty_pitbox_hook",
          0x10CBBC: "mechanical_failures_hook",   # hle_penalties.cpp
+         0x6032A4: "career_save_enabled_hook", 0x1EBF2C: "career_resume_dispatch_hook",
+         0x24777C: "career_resume_loader_hook", 0x3EBB2C: "ingame_save_host_hook",
+         0x1E7EA8: "ingame_delete_host_hook", 0x24D870: "career_resume_loop_hook",
+         0x24DBBC: "career_resume_cleanup_hook",   # hle_career_suspend.cpp
          0x10D3E8: "tyre_mount_hook",   # hle_mfd.cpp
          0x3574C0: "controller_update_hook",   # hle_rumble.cpp
          0x36F0E8: "playercam_update_hook", 0x36F79C: "playercam_setcam_hook",   # hle_camera.cpp

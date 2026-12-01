@@ -267,6 +267,14 @@ std::vector<Option> make_options() {
                        "Up/Down selects the row, Left/Right adjusts live, auto-hides after 5 s. "
                        "Quick D-Pad: 1-tap pit tyres (Up=SOFT, Down=HARD, Left=INTER, Right=WET). "
                        "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));
+    {
+        Option o = toggle(AI, "Career race suspend (experimental)", "F1CE_CAREER_SUSPEND",
+                          "Enables mid-race Save and Quit in Career mode (resuming on the same lap and position with a "
+                          "Continue/Discard prompt on profile load) and preserves host optional states (penalties, "
+                          "reliability draw, MFD tyres/fuel/aids, 2007+ compounds) in a sidecar file.");
+        o.experimental = true;
+        v.push_back(o);
+    }
 
     // ---------------------------------------------------------------- Launcher (the theme button of the top band)
     v.push_back(choice(TOP_BAND, "Theme", "theme", {{"Light", nullptr}, {"Dark", "dark"}}, 0,

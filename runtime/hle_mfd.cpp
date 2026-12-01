@@ -28,6 +28,7 @@
 #include "host.h"
 #include "kernel.h"
 #include "overlay.h"
+#include "hle_career_suspend.h"
 
 // (weak: f1ce_online is translated from ONLINE.BIN without this EBOOT-only function)
 __attribute__((weak)) void sub_0010D3E8(PPUContext& __restrict c);
@@ -275,6 +276,8 @@ struct TyreRuleState {
 };
 
 TyreRuleState g_rule;
+bool g_mfd_pending_restore = false;
+bool g_rule_pending_restore = false;
 
 u32 race_total_laps_mfd() {
     if (!mem::readable(kTrackLogicPtr, 4)) return 0;
@@ -316,6 +319,11 @@ bool is_race_session_mfd(u32 car) {
 }
 
 void reset_tyre_rule(u32 tl) {
+    if (g_rule_pending_restore && tl) {
+        g_rule.track_logic = tl;
+        g_rule_pending_restore = false;
+        return;
+    }
     g_rule = {};
     g_rule.track_logic = tl;
     std::random_device rd;
@@ -616,6 +624,30 @@ void mfd_pad_filter(host::PadState& s) {
     const u32 player_ctrl = tl ? find_player_ctrl() : 0;
     const u32 car = player_ctrl ? ld32(player_ctrl + 544) : 0;
     const u32 phys = (car && !(car & 3) && mem::readable(car + 28, 4)) ? ld32(car + 28) : 0;
+
+    if (g_mfd_pending_restore) {
+        if (!tl || !car || !phys || !g_ctl_driving.load()) {
+            // Keep restored MFD / TC / ABS / Fuel state intact across the loading screen
+            // until the player actually regains live control on track.
+            g_mfd.track_logic = tl;
+            g_mfd.human_car = car;
+            g_mfd.last_tick = tick;
+            g_mfd.last_tick_us = 0;
+            return;
+        }
+        g_mfd.track_logic = tl;
+        g_mfd.human_car = car;
+        g_mfd.last_tick = tick;
+        g_mfd.last_tick_us = now;
+        g_mfd_pending_restore = false;
+        LOG_I("mfd: restored suspended state on track (tyre=%s fuel=%d%% tc_ovr=%d abs_ovr=%d)",
+              tyre_label(g_mfd.next_tyre), g_mfd.next_fuel_percent,
+              g_user_tc_override.load() ? 1 : 0, g_user_abs_override.load() ? 1 : 0);
+        if (g_mfd.next_tyre != NextTyre::Auto) {
+            if (mfd_mode() == MfdMode::menu) push_menu_overlay(car, phys, nullptr, 0);
+            else push_tyre_overlay("", 0);
+        }
+    }
 
     if (!tl || !car || !phys || tl != g_mfd.track_logic || car != g_mfd.human_car) {
         if (g_mfd.track_logic || g_mfd.human_car || g_mfd.next_tyre != NextTyre::Auto)
@@ -987,4 +1019,64 @@ bool tyre_mount_hook(PPUContext& c) {
         else push_tyre_overlay(note, 4500);
     }
     return true;
+}
+
+void hle_mfd_export_suspend(SuspendMfdSnapshot& out) {
+    out = {};
+    out.valid = 1;
+    out.cursor = g_mfd.cursor;
+    out.next_tyre = static_cast<int32_t>(g_mfd.next_tyre);
+    out.next_fuel_percent = g_mfd.next_fuel_percent;
+    out.user_tc_override = g_user_tc_override.load() ? 1 : 0;
+    out.user_tc_val = g_user_tc_val.load();
+    out.user_tc_slot = g_user_tc_slot.load();
+    out.user_abs_override = g_user_abs_override.load() ? 1 : 0;
+    out.user_abs_on = g_user_abs_on.load() ? 1 : 0;
+
+    out.pit_stops_active = g_rule.pit_stops_active ? 1 : 0;
+    out.human_used_hard = g_rule.human_used_hard ? 1 : 0;
+    out.human_used_soft = g_rule.human_used_soft ? 1 : 0;
+    out.wet_waived = g_rule.wet_waived ? 1 : 0;
+    out.satisfied_toast = g_rule.satisfied_toast ? 1 : 0;
+    out.late_warn_shown = g_rule.late_warn_shown ? 1 : 0;
+    out.finish_checked = g_rule.finish_checked ? 1 : 0;
+    for (int i = 0; i < 22; ++i) {
+        out.ai_used_hard[i] = g_rule.ai_used_hard[i] ? 1 : 0;
+        out.ai_used_soft[i] = g_rule.ai_used_soft[i] ? 1 : 0;
+        out.ai_cur_comp[i] = g_rule.ai_cur_comp[i];
+    }
+    out.ai_start_soft_cnt = g_rule.ai_start_soft_cnt;
+    out.ai_start_hard_cnt = g_rule.ai_start_hard_cnt;
+}
+
+void hle_mfd_import_suspend(const SuspendMfdSnapshot& in) {
+    if (!in.valid) return;
+    g_mfd = {};
+    g_mfd.cursor = std::clamp<int>(in.cursor, 0, 4);
+    const int tc = std::clamp<int>(in.next_tyre, 0, static_cast<int>(NextTyre::Count) - 1);
+    g_mfd.next_tyre = static_cast<NextTyre>(tc);
+    g_mfd.next_fuel_percent = std::clamp<int>(in.next_fuel_percent, 0, 100);
+    g_user_tc_override.store(in.user_tc_override != 0);
+    g_user_tc_val.store(in.user_tc_val);
+    g_user_tc_slot.store(in.user_tc_slot);
+    g_user_abs_override.store(in.user_abs_override != 0);
+    g_user_abs_on.store(in.user_abs_on != 0);
+    g_mfd_pending_restore = true;
+
+    g_rule = {};
+    g_rule.pit_stops_active = in.pit_stops_active != 0;
+    g_rule.human_used_hard = in.human_used_hard != 0;
+    g_rule.human_used_soft = in.human_used_soft != 0;
+    g_rule.wet_waived = in.wet_waived != 0;
+    g_rule.satisfied_toast = in.satisfied_toast != 0;
+    g_rule.late_warn_shown = in.late_warn_shown != 0;
+    g_rule.finish_checked = in.finish_checked != 0;
+    for (int i = 0; i < 22; ++i) {
+        g_rule.ai_used_hard[i] = in.ai_used_hard[i] != 0;
+        g_rule.ai_used_soft[i] = in.ai_used_soft[i] != 0;
+        g_rule.ai_cur_comp[i] = in.ai_cur_comp[i];
+    }
+    g_rule.ai_start_soft_cnt = in.ai_start_soft_cnt;
+    g_rule.ai_start_hard_cnt = in.ai_start_hard_cnt;
+    g_rule_pending_restore = true;
 }

@@ -42,6 +42,7 @@
 #include "overlay.h"
 #include "mods.h"
 #include "reliability_2006.h"
+#include "hle_career_suspend.h"
 
 // (weak: f1ce_online is translated from ONLINE.BIN without these EBOOT-only functions or hooks)
 __attribute__((weak)) void sub_0012E6D4(PPUContext& __restrict c);
@@ -68,6 +69,10 @@ struct GridCar {
 };
 std::array<GridCar, 22> grid{};
 u32 grid_track{};
+bool g_pen_pending_restore = false;
+bool g_pen_restore_engine_blown = false;
+bool g_grid_pending_restore = false;
+std::array<bool, 22> g_grid_restored_slots{};
 
 float ldf(u32 ea) { return std::bit_cast<float>(ld32(ea)); }
 void stf(u32 ea, float v) { st32(ea, std::bit_cast<u32>(v)); }
@@ -296,6 +301,23 @@ void strip_rev_limiter(u32 car) {
 void ensure_session_fresh(u32 car, u32 tick) {
     const u32 tl = mem::readable(0x100DB3B8, 4) ? ld32(0x100DB3B8) : 0;
     const u16 pen_cnt = mem::readable(car + 0x12A, 2) ? ld16(car + 0x12A) : 0;
+    if (g_pen_pending_restore && tl && car) {
+        g_ps.track_logic = tl;
+        g_ps.human_car = car;
+        g_ps.last_tick = tick;
+        g_ps.last_pen_cnt = pen_cnt;
+        g_ps.gb_last_tick = tick;
+        if (g_pen_restore_engine_blown) {
+            blown_engine_car.store(car);
+            g_pen_restore_engine_blown = false;
+        }
+        g_pen_pending_restore = false;
+        if (g_ps.dt_active && !g_ps.dq_issued) {
+            const int cur_lap = (int)(s16)ld16(car + 0x5C);
+            update_dt_banner(std::max(0, g_ps.dt_deadline_lap - cur_lap));
+        }
+        return;
+    }
     const bool tick_rewound = (g_ps.last_tick > 60 && tick + 30 < g_ps.last_tick);
     const bool cnt_reset = (pen_cnt < g_ps.last_pen_cnt);
     if (tl != g_ps.track_logic || car != g_ps.human_car || tick_rewound || cnt_reset) {
@@ -676,6 +698,27 @@ bool penalty_pitbox_hook(PPUContext& c) {
 // Called at race strategy setup. Repairs call the native distance randomiser,
 // not this grid setup. Use the actual team record, including in Career.
 void reliability_grid_start(u32 tl) {
+    if (g_grid_pending_restore) {
+        if (!tl || !mem::readable(tl + 0x1AC8, 11 * 12) || !(ld64(tl + 2056) & (1ull << 61))) return;
+        grid_track = tl;
+        unsigned bound = 0, faults = 0;
+        for (unsigned t = 0; t < 11; ++t) {
+            for (unsigned seat = 0; seat < 2; ++seat) {
+                const u32 car = ld32(tl + 0x1AC8 + 12 * t + 4 * seat);
+                if (!car || !mem::readable(car, 0x70)) continue;
+                const u32 slot = ld32(car + 0x6C);
+                if (slot < grid.size() && g_grid_restored_slots[slot]) {
+                    grid[slot].entity = car;
+                    g_grid_restored_slots[slot] = false;
+                    ++bound;
+                    if (grid[slot].plan.fault != reliability2006::Fault::none) ++faults;
+                }
+            }
+        }
+        g_grid_pending_restore = false;
+        LOG_I("reliability: restored suspended Realistic grid (%u cars bound, %u scheduled incidents)", bound, faults);
+        return;
+    }
     blown_engine_car.store(0);
     career_engine_dnf.store(false);
     if (reliability_mode() != ReliabilityMode::realistic) return;
@@ -754,10 +797,19 @@ bool opening_laps_failure_hook(PPUContext& c) {
     const u32 car = ld32(phys + 4444);
     if (reliability_mode() == ReliabilityMode::realistic) {
         const u32 tl = ld32(0x100DB3B8);
+        if (g_grid_pending_restore && tl) {
+            grid_track = tl;
+            g_grid_pending_restore = false;
+        }
         if (!tl || tl != grid_track || !(ld64(tl + 2056) & (1ull << 61)) ||
             !car || !mem::readable(car, 0x70)) return false;
         const u32 slot = ld32(car + 0x6C);
-        if (slot >= grid.size() || grid[slot].entity != car) return false;
+        if (slot >= grid.size()) return false;
+        if (g_grid_restored_slots[slot] && grid[slot].entity == 0) {
+            grid[slot].entity = car;
+            g_grid_restored_slots[slot] = false;
+        }
+        if (grid[slot].entity != car) return false;
         auto& plan = grid[slot].plan;
         const u32 laps = race_total_laps();
         if (plan.fault == reliability2006::Fault::none || laps <= 2 || laps > 150 ||
@@ -941,4 +993,71 @@ bool mechanical_failures_hook(PPUContext& c) {
               "high", race_m, d_eng, d_sud, d_gbx, d_sus);
     }
     return true;
+}
+
+void hle_penalties_export_suspend(SuspendPenaltySnapshot& out) {
+    out = {};
+    out.valid = 1;
+    out.dt_active = g_ps.dt_active ? 1 : 0;
+    out.in_pit_lane = g_ps.in_pit_lane ? 1 : 0;
+    out.dq_issued = g_ps.dq_issued ? 1 : 0;
+    out.gb_active = g_ps.gb_active ? 1 : 0;
+    out.gb_must_yield_pos = g_ps.gb_must_yield_pos ? 1 : 0;
+    out.career_engine_dnf = career_engine_dnf.load() ? 1 : 0;
+    out.player_engine_blown = (blown_engine_car.load() != 0) ? 1 : 0;
+    out.warnings = g_ps.warnings;
+    out.dt_deadline_lap = g_ps.dt_deadline_lap;
+    out.last_banner_laps_left = g_ps.last_banner_laps_left;
+    out.gb_entry_pos = g_ps.gb_entry_pos;
+    out.gb_remaining_s = g_ps.gb_remaining_s;
+    out.gb_initial_s = g_ps.gb_initial_s;
+    out.has_rel_grid = (grid_track != 0) ? 1 : 0;
+    for (unsigned i = 0; i < grid.size(); ++i) {
+        if (!grid[i].entity && !g_grid_restored_slots[i]) continue;
+        out.rel[i].valid = 1;
+        out.rel[i].fault = static_cast<uint8_t>(grid[i].plan.fault);
+        out.rel[i].fraction = grid[i].plan.fraction;
+        out.rel[i].result_logged = grid[i].result_logged ? 1 : 0;
+        if (grid[i].activated) {
+            if (std::strcmp(grid[i].activated, "engine") == 0) out.rel[i].activated_id = 1;
+            else if (std::strcmp(grid[i].activated, "gearbox") == 0) out.rel[i].activated_id = 2;
+            else if (std::strcmp(grid[i].activated, "suspension") == 0) out.rel[i].activated_id = 3;
+        }
+    }
+}
+
+void hle_penalties_import_suspend(const SuspendPenaltySnapshot& in) {
+    if (!in.valid) return;
+    g_ps = {};
+    g_ps.dt_active = in.dt_active != 0;
+    g_ps.in_pit_lane = in.in_pit_lane != 0;
+    g_ps.dq_issued = in.dq_issued != 0;
+    g_ps.gb_active = in.gb_active != 0;
+    g_ps.gb_must_yield_pos = in.gb_must_yield_pos != 0;
+    g_ps.warnings = in.warnings;
+    g_ps.dt_deadline_lap = in.dt_deadline_lap;
+    g_ps.last_banner_laps_left = in.last_banner_laps_left;
+    g_ps.gb_entry_pos = in.gb_entry_pos;
+    g_ps.gb_remaining_s = in.gb_remaining_s;
+    g_ps.gb_initial_s = in.gb_initial_s;
+    career_engine_dnf.store(in.career_engine_dnf != 0);
+    g_pen_restore_engine_blown = (in.player_engine_blown != 0);
+    g_pen_pending_restore = true;
+
+    grid = {};
+    grid_track = 0;
+    g_grid_restored_slots = {};
+    g_grid_pending_restore = (in.has_rel_grid != 0);
+    if (in.has_rel_grid) {
+        for (unsigned i = 0; i < grid.size(); ++i) {
+            if (!in.rel[i].valid) continue;
+            g_grid_restored_slots[i] = true;
+            grid[i].plan.fault = static_cast<reliability2006::Fault>(in.rel[i].fault);
+            grid[i].plan.fraction = in.rel[i].fraction;
+            grid[i].result_logged = in.rel[i].result_logged != 0;
+            if (in.rel[i].activated_id == 1) grid[i].activated = "engine";
+            else if (in.rel[i].activated_id == 2) grid[i].activated = "gearbox";
+            else if (in.rel[i].activated_id == 3) grid[i].activated = "suspension";
+        }
+    }
 }
