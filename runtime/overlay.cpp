@@ -533,36 +533,48 @@ std::string clock_text(float s) {
     return b;
 }
 
-// a strip at the bottom of the central 16:9 rect: play state, speed, timeline, time code, car watched, button hints
+// two rows of cells at the bottom of the central 16:9 rect, in the style of the game's own TV captions (the "Replay" and
+// "TV MODE" boxes, the driver's name box):
+//   [play][speed] [====timeline====] [time code] [car    ]
+//   [button hints                             ] [camera ]
 struct BarLayout {
-    float S, l, r, y0, y1;   // the strip
-    float sx, sy, ss;        // play / pause symbol: centre and half size
+    float S, l, r, y0, y1;   // the whole bar
+    float r1, r2, r3;        // row 1 from y0 to r1, row 2 from r2 to r3 (= y1)
+    float pl, pr;            // play / pause cell from l to pl, speed cell from pl to pr
+    float ul, ur;         // timeline trough
     float tl, tr, ty;        // timeline ends and height
+    float cl, cr;            // time code cell
+    float dl;                // car / camera cells from dl to r
 };
 BarLayout bar_layout(float W, float H) {
     BarLayout L;
     L.S = std::min(W / 1280.0f, H / 720.0f);
     const float S = L.S, cw = 1280 * S, x0 = (W - cw) / 2;
+    auto px = [](float v) { return std::floor(v + 0.5f); };   // (cell edges on whole pixels: crisp bevels)
     // (below the game's own replay captions: the driver's name box ends at y 630 of 720)
-    const float bh = 70 * S;
-    L.y0 = H - (H - 720 * S) / 2 - bh - 8 * S;
-    L.y1 = L.y0 + bh;
-    L.l = x0 + 40 * S;
-    L.r = x0 + cw - 40 * S;
-    L.sx = L.l + 30 * S;
-    L.sy = L.y0 + 24 * S;
-    L.ss = 12 * S;
+    L.y0 = px(H - (H - 720 * S) / 2 - 76 * S);
+    L.r1 = px(L.y0 + 28 * S);
+    L.r2 = px(L.r1 + 4 * S);
+    L.r3 = L.y1 = px(L.r2 + 22 * S);
+    L.l = px(x0 + 40 * S);
+    L.r = px(x0 + cw - 40 * S);
+    L.pl = px(L.l + 38 * S);
+    L.pr = px(L.pl + 92 * S);
+    L.dl = px(L.r - 200 * S);
     // (a fixed width for the time code, so the timeline does not move with its digits)
-    const float tcw = text_w(F.semi, 18 * S, "88:88.8 / 88:88.8");
-    L.tl = L.sx + 130 * S;
-    L.tr = L.r - 300 * S - tcw;
-    L.ty = L.sy;
+    L.cr = px(L.dl - 6 * S);
+    L.cl = px(L.cr - text_w(F.medium, 16 * S, "88:88.8 / 88:88.8") - 28 * S);
+    L.ul = px(L.pr + 6 * S);
+    L.ur = px(L.cl - 6 * S);
+    L.tl = px(L.ul + 16 * S);
+    L.tr = px(L.ur - 16 * S);
+    L.ty = (L.y0 + L.r1) / 2;
     return L;
 }
 bool on_timeline(const BarLayout& L, float x, float y) {
     return x >= L.tl - 10 * L.S && x <= L.tr + 10 * L.S && std::fabs(y - L.ty) <= 14 * L.S;
 }
-bool on_play(const BarLayout& L, float x, float y) { return std::fabs(x - L.sx) <= 22 * L.S && std::fabs(y - L.sy) <= 18 * L.S; }
+bool on_play(const BarLayout& L, float x, float y) { return x >= L.l && x <= L.pl && y >= L.y0 && y <= L.r1; }
 bool on_bar(const BarLayout& L, float x, float y) { return x >= L.l && x <= L.r && y >= L.y0 && y <= L.y1; }
 
 // the mouse of this frame (g_m held): presses and releases on the bar become g_bar_input
@@ -598,50 +610,126 @@ bool bar_visible(float W, float H) {
     return on_bar(bar_layout(W, H), m.x * W, m.y * H);
 }
 
+// the game's caption cells (colours read from its "Replay" / "TV MODE" boxes and the driver's name box): flat, square,
+// a light bevel on top of the dark ones, a grey shadow under the light ones
+void band(ImDrawList* dl, float x0, float x1, float y0, float y1, ImU32 c) { dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), c); }
+void cell_dark(ImDrawList* dl, float x0, float y0, float x1, float y1, float S) {
+    const float e = std::max(1.0f, std::floor(S + 0.5f));
+    band(dl, x0, x1, y0, y1, IM_COL32(38, 38, 38, 240));
+    band(dl, x0, x1, y0, y0 + e, IM_COL32(143, 143, 143, 240));
+    band(dl, x0, x1, y0 + e, y0 + 2 * e, IM_COL32(95, 95, 95, 240));
+    band(dl, x0, x1, y1 - e, y1, IM_COL32(26, 24, 25, 240));
+}
+void cell_light(ImDrawList* dl, float x0, float y0, float x1, float y1, float S) {
+    const float e = std::max(1.0f, std::floor(S + 0.5f));
+    dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1 - 2 * e), IM_COL32(250, 250, 250, 245), IM_COL32(250, 250, 250, 245),
+                                IM_COL32(242, 242, 242, 245), IM_COL32(242, 242, 242, 245));
+    band(dl, x0, x1, y1 - 2 * e, y1 - e, IM_COL32(214, 214, 214, 245));
+    band(dl, x0, x1, y1 - e, y1, IM_COL32(99, 97, 97, 245));
+}
+void cell_slate(ImDrawList* dl, float x0, float y0, float x1, float y1, float S) {
+    const float e = std::max(1.0f, std::floor(S + 0.5f));
+    band(dl, x0, x1, y0, y1, IM_COL32(79, 80, 110, 240));
+    band(dl, x0, x1, y0, y0 + e, IM_COL32(148, 149, 167, 240));
+    band(dl, x0, x1, y1 - e, y1, IM_COL32(49, 46, 56, 240));
+}
+// caption text: the game's lettering is heavier than Exo 2 Medium, so it is drawn twice a fraction of a pixel apart
+void cap_text(ImDrawList* dl, float sz, float x, float cy, ImU32 c, const std::string& s, float S) {
+    const float y = std::floor(cy - sz * 0.62f + 0.5f);
+    text(dl, F.medium, sz, ImVec2(x, y), c, s);
+    text(dl, F.medium, sz, ImVec2(x + 0.6f * S, y), c, s);
+}
+float cap_w(float sz, const std::string& s, float S) { return text_w(F.medium, sz, s.c_str()) + 0.6f * S; }
+
+// the timeline like the 2006 YouTube player's: a thin glossy track, red where played, and a round metal knob
+void yt_track(ImDrawList* dl, float x0, float x1, float y0, float h, bool red) {
+    if (x1 <= x0) return;
+    // rows of the original's 7-pixel track (border, highlight, body, lower body) and the light line under it
+    static const ImU32 kRed[4] = {IM_COL32(179, 64, 64, 255), IM_COL32(255, 201, 201, 255), IM_COL32(255, 51, 51, 255),
+                                  IM_COL32(229, 38, 38, 255)};
+    static const ImU32 kGrey[4] = {IM_COL32(92, 92, 92, 255), IM_COL32(196, 196, 196, 255), IM_COL32(128, 128, 128, 255),
+                                   IM_COL32(110, 110, 110, 255)};
+    const ImU32* k = red ? kRed : kGrey;
+    const float u = h / 7;
+    band(dl, x0, x1, y0, y0 + u, k[0]);
+    dl->AddRectFilledMultiColor(ImVec2(x0, y0 + u), ImVec2(x1, y0 + 3 * u), k[1], k[1], k[2], k[2]);
+    band(dl, x0, x1, y0 + 3 * u, y0 + 6 * u, k[2]);
+    band(dl, x0, x1, y0 + 6 * u, y0 + h, k[3]);
+    band(dl, x0, x1, y0 + h, y0 + h + u, red ? IM_COL32(213, 175, 175, 255) : IM_COL32(236, 236, 236, 200));
+}
+void yt_knob(ImDrawList* dl, ImVec2 c, float R, float S) {
+    dl->AddCircleFilled(c, R, IM_COL32(84, 84, 84, 255), 32);                                       // dark outer edge
+    dl->AddCircleFilled(ImVec2(c.x, c.y - 0.8f * S), R - 1.0f * S, IM_COL32(252, 252, 252, 255), 32);  // lit top rim
+    dl->AddCircleFilled(ImVec2(c.x, c.y + 0.5f * S), R - 1.8f * S, IM_COL32(178, 178, 178, 255), 32);  // lower rim
+    dl->AddCircleFilled(ImVec2(c.x, c.y - 0.3f * S), R - 2.8f * S, IM_COL32(112, 112, 112, 255), 32);  // face
+    dl->AddCircleFilled(ImVec2(c.x, c.y + 0.6f * S), R * 0.42f, IM_COL32(51, 51, 51, 255), 24);        // centre
+}
+
 void draw_bar(ImDrawList* dl, float W, float H) {
     const ReplayBar& b = g_bar;
     const BarLayout L = bar_layout(W, H);
-    const float S = L.S, sx = L.sx, sy = L.sy, ss = L.ss, tl = L.tl, tr = L.tr, ty = L.ty, r = L.r;
-    dl->AddRectFilled(ImVec2(L.l, L.y0), ImVec2(r, L.y1), IM_COL32(16, 16, 16, 200));
-    dl->AddRectFilled(ImVec2(L.l, L.y0), ImVec2(L.l + 6 * S, L.y1), RED);
-    // play / pause symbol (red under the mouse)
-    const ImU32 sym = g_bm.x >= 0 && on_play(L, g_bm.x, g_bm.y) ? RED : WHITE;
+    const float S = L.S, tl = L.tl, tr = L.tr, ty = L.ty, r = L.r;
+    const ImU32 INKC = IM_COL32(26, 26, 26, 255), YT_RED = IM_COL32(255, 51, 51, 255);
+    // play / pause (red under the mouse) and speed: a dark + light pair like the game's TV MODE box
+    cell_dark(dl, L.l, L.y0, L.pl, L.r1, S);
+    const float sx = (L.l + L.pl) / 2, sy = ty, ss = 8 * S;
+    const ImU32 sym = g_bm.x >= 0 && on_play(L, g_bm.x, g_bm.y) ? YT_RED : WHITE;
     if (b.paused) {
         dl->AddRectFilled(ImVec2(sx - ss * 0.8f, sy - ss), ImVec2(sx - ss * 0.25f, sy + ss), sym);
         dl->AddRectFilled(ImVec2(sx + ss * 0.25f, sy - ss), ImVec2(sx + ss * 0.8f, sy + ss), sym);
     } else {
-        dl->AddTriangleFilled(ImVec2(sx - ss * 0.7f, sy - ss), ImVec2(sx + ss, sy), ImVec2(sx - ss * 0.7f, sy + ss), sym);
+        dl->AddTriangleFilled(ImVec2(sx - ss * 0.6f, sy - ss), ImVec2(sx + ss, sy), ImVec2(sx - ss * 0.6f, sy + ss), sym);
     }
-    text(dl, F.black, 22 * S, ImVec2(sx + 26 * S, sy - 14 * S), WHITE, b.speed);
-    // timeline; while dragging, the knob and the time code follow the mouse
+    cell_light(dl, L.pl, L.y0, L.pr, L.r1, S);
+    cap_text(dl, 17 * S, (L.pl + L.pr - cap_w(17 * S, b.speed, S)) / 2, ty, INKC, b.speed, S);
+    // timeline in a grey trough (the old player's control strip); while dragging, the knob and the time code follow the mouse
+    dl->AddRectFilledMultiColor(ImVec2(L.ul, L.y0), ImVec2(L.ur, L.r1), IM_COL32(227, 227, 227, 240), IM_COL32(227, 227, 227, 240),
+                                IM_COL32(173, 173, 173, 240), IM_COL32(173, 173, 173, 240));
+    band(dl, L.ul, L.ur, L.r1 - std::max(1.0f, std::floor(S + 0.5f)), L.r1, IM_COL32(99, 97, 97, 245));
     float f = b.length > 0 ? std::clamp(b.pos / b.length, 0.0f, 1.0f) : 0;
     if (g_bm.drag && g_bm.x >= 0) f = std::clamp((g_bm.x - tl) / (tr - tl), 0.0f, 1.0f);
     const std::string tc = clock_text(g_bm.drag ? f * b.length : b.pos) + " / " + clock_text(b.length);
-    dl->AddRectFilled(ImVec2(tl, ty - 3 * S), ImVec2(tr, ty + 3 * S), IM_COL32(90, 90, 90, 255));
     const float px = std::floor(tl + (tr - tl) * f);   // (whole pixels: the image is rasterised again only when it changes)
-    dl->AddRectFilled(ImVec2(tl, ty - 3 * S), ImVec2(px, ty + 3 * S), RED);
+    const float th = std::max(5.0f, std::floor(7 * S + 0.5f)), t0 = std::floor(ty - th / 2);
+    yt_track(dl, px, tr, t0, th, false);
+    yt_track(dl, tl, px, t0, th, true);
     // the time under the mouse, above the bar
     if (!g_bm.drag && g_bm.x >= 0 && on_timeline(L, g_bm.x, g_bm.y) && b.length > 0) {
         const float hx = std::floor(std::clamp(g_bm.x, tl, tr));
         const std::string ht = clock_text((hx - tl) / (tr - tl) * b.length);
-        const float hw = text_w(F.semi, 15 * S, ht.c_str());
-        dl->AddRectFilled(ImVec2(hx - 1 * S, ty - 9 * S), ImVec2(hx + 1 * S, ty + 9 * S), WHITE);
-        dl->AddRectFilled(ImVec2(hx - hw / 2 - 6 * S, L.y0 - 26 * S), ImVec2(hx + hw / 2 + 6 * S, L.y0 - 4 * S),
-                          IM_COL32(16, 16, 16, 220));
-        text(dl, F.semi, 15 * S, ImVec2(hx - hw / 2, L.y0 - 24 * S), WHITE, ht);
+        const float hw = cap_w(15 * S, ht, S);
+        band(dl, hx, hx + std::max(1.0f, std::floor(S)), t0 - 3 * S, t0 + th + 3 * S, IM_COL32(26, 26, 26, 200));
+        const float bx0 = std::floor(hx - hw / 2 - 8 * S), bx1 = std::floor(hx + hw / 2 + 8 * S);
+        const float by0 = std::floor(L.y0 - 30 * S), by1 = std::floor(L.y0 - 6 * S);
+        cell_dark(dl, bx0, by0, bx1, by1, S);
+        cap_text(dl, 15 * S, bx0 + 8 * S, (by0 + by1) / 2, WHITE, ht, S);
     }
-    dl->AddCircleFilled(ImVec2(px, ty), (g_bm.drag ? 10 : 8) * S, WHITE, 24);
-    text(dl, F.semi, 18 * S, ImVec2(tr + 16 * S, ty - 11 * S), WHITE, tc);
-    // car watched
-    const float dw = text_w(F.semi, 20 * S, b.driver.c_str());
-    text(dl, F.semi, 20 * S, ImVec2(r - 24 * S - dw, ty - 13 * S), WHITE, b.driver);
-    // camera, under the car
-    const float cw = text_w(F.semi, 15 * S, b.camera.c_str());
-    text(dl, F.semi, 15 * S, ImVec2(r - 24 * S - cw, L.y1 - 24 * S), RED, b.camera);
-    // hints
-    const char* h = "SQUARE  play / pause     L2 / R2  speed     L1 / R1  car     CIRCLE  standard cameras     TRIANGLE  replay"
-                    " camera     SELECT  TV mode     MOUSE  timeline";
-    text(dl, F.medium, 14 * S, ImVec2(sx - ss, L.y1 - 24 * S), IM_COL32(180, 180, 180, 255), h);
+    yt_knob(dl, ImVec2(px, ty), (g_bm.drag ? 10.0f : 8.5f) * S, S);
+    // time code
+    cell_dark(dl, L.cl, L.y0, L.cr, L.r1, S);
+    cap_text(dl, 16 * S, (L.cl + L.cr - cap_w(16 * S, tc, S)) / 2, ty, WHITE, tc, S);
+    // car watched over the camera: the game's driver name box (light name over the slate team cell)
+    cell_light(dl, L.dl, L.y0, r, L.r1, S);
+    cell_slate(dl, L.dl, L.r2, r, L.r3, S);
+    dl->PushClipRect(ImVec2(L.dl, L.y0), ImVec2(r - 6 * S, L.y1), true);
+    cap_text(dl, 17 * S, L.dl + 12 * S, ty, INKC, b.driver, S);
+    cap_text(dl, 14 * S, L.dl + 12 * S, (L.r2 + L.r3) / 2, WHITE, b.camera, S);
+    dl->PopClipRect();
+    // button hints: keys white, what they do grey
+    cell_dark(dl, L.l, L.r2, L.cr, L.r3, S);
+    static const std::pair<const char*, const char*> kHints[] = {
+        {"SQUARE", "play / pause"}, {"L2 / R2", "speed"},       {"L1 / R1", "car"},     {"CIRCLE", "cameras"},
+        {"TRIANGLE", "replay camera"}, {"SELECT", "TV mode"}, {"MOUSE", "timeline"}};
+    const float hs = 13 * S, hy = (L.r2 + L.r3) / 2;
+    dl->PushClipRect(ImVec2(L.l, L.r2), ImVec2(L.cr - 6 * S, L.r3), true);
+    float hx = L.l + 12 * S;
+    for (const auto& [key, what] : kHints) {
+        cap_text(dl, hs, hx, hy, WHITE, key, S);
+        hx += cap_w(hs, key, S) + 6 * S;
+        text(dl, F.medium, hs, ImVec2(hx, std::floor(hy - hs * 0.62f + 0.5f)), IM_COL32(176, 176, 176, 255), what);
+        hx += text_w(F.medium, hs, what) + 18 * S;
+    }
+    dl->PopClipRect();
 }
 
 // ------------------------------------------------------------------ FPS counter
