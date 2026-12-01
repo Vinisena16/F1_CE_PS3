@@ -164,9 +164,22 @@ Combo g_combos[] = {
      L"(1.5x is ideal for 50% scaled races; 2.0x-2.5x suits 100% races)."},
     {L"Soft tyre grip", L"F1CE_SOFT_GRIP",
      {{L"Off (original PS3)", nullptr},
-      {L"On (realistic Soft pace)", L"1"}}, 0, GAME,
-     L"Boosts fresh Dry Soft peak grip by +4.2% (~0.9-1.2 s/lap faster than Hard when new) so the Soft vs Hard "
-     L"speed/wear trade-off is genuinely worthwhile in qualifying and races."},
+      {L"On (balanced Soft pace)", L"1"}}, 0, GAME,
+     L"Adds 2.1% to Dry Soft peak grip (about 4.4% above Hard in total) for the Soft vs Hard "
+     L"speed/wear trade-off in qualifying and races."},
+    {L"Tyre compound rule", L"F1CE_TYRE_RULE",
+     {{L"Original (2006)", nullptr},
+      {L"2007+ (Soft + Hard mandatory)", L"2007"},
+      {L"2006 Realistic (AI uses Soft & Hard)", L"2006"}}, 0, GAME,
+     L"2006 Realistic gives AI Soft tyres in dry practice and qualifying and selects race tyres by stop count. "
+     L"2007+ splits AI dry tyres across Soft and Hard and enforces the mandatory "
+     L"two-compound rule for player and AI in dry races (automatically waived in wet races)."},
+    {L"Dynamic weather", L"F1CE_WEATHER_DYN",
+     {{L"Original (PS3)", nullptr},
+      {L"Realistic (more showers)", L"realistic"},
+      {L"Dramatic (frequent changes)", L"dramatic"}}, 0, GAME,
+     L"Increases rain and mid-race dry/wet transition frequency (including 25%-50% races) while preserving track "
+     L"climates and respecting fixed weather selections."},
     {L"Penalty system", L"F1CE_PENALTY_MODE",
      {{L"Original (PS3, rev limiter)", nullptr},
       {L"Drive-Through (2 warnings)", L"drivethrough"},
@@ -176,16 +189,18 @@ Combo g_combos[] = {
      L"Time anti-exploit on blatant shortcuts, pit-lane pass-through within 3 laps, or Black Flag DQ)."},
     {L"Mechanical failures", L"F1CE_RELIABILITY",
      {{L"Original (PS3)", nullptr},
-      {L"Realistic (player enabled)", L"realistic"},
+      {L"Realistic (2006 teams)", L"realistic"},
       {L"High (dramatic)", L"high"}}, 0, GAME,
-     L"Enables full native mechanical failures (engine power loss + smoke blowout, gearbox, hydraulics, suspension) on "
-     L"the player's car in races, scaled from 2006 team reliability."},
+     L"Realistic gives player and AI one team-based failure draw per race, after two protected laps. "
+     L"High increases native component failure rates."},
     {L"On-track MFD", L"F1CE_ONTRACK_MFD",
      {{L"Off (original)", nullptr},
-      {L"On (D-Pad tyres + F5/F6/F7)", L"1"},
+      {L"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", L"1"},
+      {L"Quick D-Pad (Tyres only)", L"quick"},
       {L"Keyboard only (F5/F6/F7)", L"keyboard"}}, 0, GAME,
-     L"On-track Pit Tyre MFD while driving: D-Pad Up=SOFT, Down=HARD, Left=INTER, Right=WET (tap again=AUTO). "
-     L"Keyboard: F5 pit tyres, F6 Traction Control, F7 ABS. Menus and pause stay normal."},
+     L"On-track MFD while driving (menus/pause stay normal). Integrated MFD: 1st D-Pad tap opens the 5-row Car MFD "
+     L"(Pit Tyre, Brake Bias, TC, ABS, Fuel), Up/Down selects, Left/Right adjusts. Quick D-Pad: 1-tap pit tyres. "
+     L"Keyboard: F5 tyres, F6 TC, F7 ABS."},
     // in-game cameras (runtime/hle_camera.cpp): the second TV pod camera of the view cycle as a broadcast T-cam, and
     // the right stick turning the chase cameras
     {L"Onboard TV camera", L"F1CE_TVCAM",

@@ -161,7 +161,9 @@ bool car_tick_hook(PPUContext& c) {
 }
 
 // main loop 0x2494a4 (and its first frame in 0x249950; ONLINE.BIN 0x1a2674): before each tick and after the frame's last one
+void reliability_race_results();
 void shake_tick_probe(PPUContext&) {
+    if (!g_online_image) reliability_race_results();
     if (shake_filter_on()) shake_restore();
 }
 

@@ -39,13 +39,20 @@ struct PenaltyBanner {
 };
 void set_penalty_banner(const PenaltyBanner& b);   // (any thread)
 
-// ---- On-track MFD overlay (hle_mfd.cpp): next pit-stop tyre selector (+ optional keyboard TC/ABS toast)
+// ---- On-track MFD overlay (hle_mfd.cpp): integrated Car MFD (Pit Tyre, Brake Bias, TC, ABS, Fuel) or quick Pit Tyre card
 struct MfdState {
     bool visible = false;
+    bool menu_mode = false;  // true = 5-row Integrated MFD menu; false = 4-way quick Pit Tyres card
+    int cursor = 0;          // 0=PIT TYRE, 1=BRAKE BIAS, 2=TRACTION, 3=ABS, 4=FUEL
     int tyre_code = 0;       // 0=AUTO, 1=HARD, 2=SOFT, 3=INTER, 4=WET
     std::string tyre_label;  // AUTO / HARD / SOFT / INTER / WET
-    std::string note;        // brief action subtitle while expanded
-    u64 popup_until_us = 0;  // expanded tyre card until this timestamp; then collapses to pit tyre badge if != AUTO
+    std::string fuel_label;  // AUTO or total tank target for automatic pit service.
+    std::string bias_label;  // e.g. "BAL 56%" or "BAL (2/3)"
+    std::string tc_label;    // e.g. "LOW (45%)" or "OFF"
+    bool tc_on = false;
+    bool abs_on = false;
+    std::string note;        // brief action subtitle / 2007 tyre rule hint while expanded
+    u64 popup_until_us = 0;  // expanded card until this timestamp; then collapses to pit tyre badge if != AUTO
     // Optional keyboard-only TC/ABS quick toast (F6 / F7)
     std::string aid_tag;     // "TC" or "ABS"
     std::string aid_val;     // e.g. "OFF", "LOW (25%)", "ON"

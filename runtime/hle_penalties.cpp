@@ -28,16 +28,20 @@
 //    When enabled, mechanical_failures_hook (0x10CBBC) unlocks the full failure bitmask (0x7FFE3FFF) for the human car
 //    in Races and scales failure probabilities cleanly while preserving 2006 team reliability hierarchy.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 
 #include "kernel.h"
 #include "overlay.h"
+#include "mods.h"
+#include "reliability_2006.h"
 
 // (weak: f1ce_online is translated from ONLINE.BIN without these EBOOT-only functions or hooks)
 __attribute__((weak)) void sub_0012E6D4(PPUContext& __restrict c);
@@ -46,11 +50,24 @@ __attribute__((weak)) void sub_00120658(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0012BBE0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00151BDC(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0010CBBC(PPUContext& __restrict c);
+__attribute__((weak)) void sub_0010E54C(PPUContext& __restrict c);
 
 // From runtime/hle_ai.cpp: expected racing-line travel time (s) between normalized lap progresses p0 -> p1.
 float hle_ai_expected_segment_time(float p0, float p1);
 
 namespace {
+
+// Only a native scheduled blowout on the current player's live car qualifies.
+std::atomic<u32> blown_engine_car{0};
+std::atomic<bool> career_engine_dnf{false};
+struct GridCar {
+    u32 entity{};
+    reliability2006::Plan plan{};
+    const char* activated{};
+    bool result_logged{};
+};
+std::array<GridCar, 22> grid{};
+u32 grid_track{};
 
 float ldf(u32 ea) { return std::bit_cast<float>(ld32(ea)); }
 void stf(u32 ea, float v) { st32(ea, std::bit_cast<u32>(v)); }
@@ -476,6 +493,33 @@ void on_offence(u32 car, u32 tick, bool retail_severe_cut) {
     record_steward_warning(car, total_laps, false);
 }
 
+void disqualify_unserved_drive_through(PPUContext& c, u32 car, const char* stage) {
+    g_ps.dt_active = false;
+    g_ps.in_pit_lane = false;
+    g_ps.dq_issued = true;
+    LOG_I("penalty: BLACK FLAG — unserved Drive-Through (%s, deadline lap %d, current lap %d)",
+          stage, g_ps.dt_deadline_lap, (int)(s16)ld16(car + 0x5C));
+    show_toast(overlay::PenaltySeverity::BlackFlag, "BLACK FLAG — DISQUALIFIED",
+               "Failed to serve Drive-Through penalty", 6500);
+    if (sub_0012BBE0) {
+        PPUContext dq = c;
+        dq.r[3] = car;
+        dq.r[4] = 0x11; // native pit / rules violation DQ reason
+        sub_0012BBE0(dq);
+        LOG_I("penalty: native DSQ status %08x reason %02x",
+              ld32(car + 0x68) & 0x0C000000u, (unsigned)ld8(car + 0xF6));
+    }
+}
+
+void complete_drive_through(u32 car) {
+    const int cur_lap = (int)(s16)ld16(car + 0x5C);
+    g_ps.dt_active = false;
+    g_ps.in_pit_lane = false;
+    g_ps.last_banner_laps_left = -999;
+    LOG_I("penalty: Drive-Through SERVED on lap %d!", cur_lap);
+    show_toast(overlay::PenaltySeverity::Served, "DRIVE-THROUGH SERVED", "Penalty cleared", 5000);
+}
+
 void update_dt_progress(PPUContext& c, u32 car) {
     if (!g_ps.dt_active || g_ps.dq_issued) return;
 
@@ -502,29 +546,14 @@ void update_dt_progress(PPUContext& c, u32 car) {
     }
 
     if (g_ps.in_pit_lane && (pit_state == 5 || pit_state == 0)) {
-        g_ps.dt_active = false;
-        g_ps.in_pit_lane = false;
-        g_ps.last_banner_laps_left = -999;
-        LOG_I("penalty: Drive-Through SERVED on lap %d!", cur_lap);
-        show_toast(overlay::PenaltySeverity::Served, "DRIVE-THROUGH SERVED", "Penalty cleared", 5000);
+        complete_drive_through(car);
         return;
     }
 
     // Still on track (not in pit entry/lane)
     if (pit_state == 0) {
         if (cur_lap > g_ps.dt_deadline_lap) {
-            g_ps.dt_active = false;
-            g_ps.dq_issued = true;
-            LOG_I("penalty: BLACK FLAG — player failed to serve Drive-Through by lap %d (now lap %d)",
-                  g_ps.dt_deadline_lap, cur_lap);
-            show_toast(overlay::PenaltySeverity::BlackFlag, "BLACK FLAG — DISQUALIFIED",
-                       "Failed to serve Drive-Through penalty", 6500);
-            if (sub_0012BBE0) {
-                PPUContext dq = c;
-                dq.r[3] = car;
-                dq.r[4] = 0x11;   // pit / rules violation DQ reason
-                sub_0012BBE0(dq);
-            }
+            disqualify_unserved_drive_through(c, car, "lap deadline");
             return;
         }
         const int laps_left = std::max(0, g_ps.dt_deadline_lap - cur_lap);
@@ -565,6 +594,29 @@ void wrap_penalty_fn(PPUContext& c, void (*orig)(PPUContext& __restrict), bool u
 }
 
 }  // namespace
+
+// 0x12B90C(car, position): native classified-finish finalization, also used
+// when skipping to results. Intercept before it sets car+0x68 to 0x04000000:
+// 0x12BBE0 refuses to disqualify a car once any terminal state is set.
+// Real retirements already carry 0x08000000 and keep their original cause.
+bool penalty_finish_hook(PPUContext& c) {
+    const PenaltyMode mode = penalty_mode();
+    if (mode != PenaltyMode::drivethrough && mode != PenaltyMode::strict) return false;
+    const u32 car = (u32)c.r[3];
+    if (!g_ps.dt_active || g_ps.dq_issued || car != g_ps.human_car || !is_human_car(car)) return false;
+    ensure_session_fresh(car, cur_session_tick());
+    if (!g_ps.dt_active || (ld32(car + 0x68) & 0x0C000000u) != 0) return false;
+
+    // A pit exit and the finish can occur in the same tick. Credit a completed
+    // lane pass before judging the pending penalty; entering alone is insufficient.
+    const u32 pit_state = (ld32(car + 0x68) >> 28) & 0xFu;
+    if (g_ps.in_pit_lane && (pit_state == 5 || pit_state == 0)) {
+        complete_drive_through(car);
+        return false;
+    }
+    disqualify_unserved_drive_through(c, car, "race finish");
+    return true; // keep native DSQ; do not overwrite it with a classified finish
+}
 
 bool penalty_tick_hook(PPUContext& c) {
     static thread_local bool inside = false;
@@ -621,19 +673,219 @@ bool penalty_pitbox_hook(PPUContext& c) {
     return true;
 }
 
+// Called at race strategy setup. Repairs call the native distance randomiser,
+// not this grid setup. Use the actual team record, including in Career.
+void reliability_grid_start(u32 tl) {
+    blown_engine_car.store(0);
+    career_engine_dnf.store(false);
+    if (reliability_mode() != ReliabilityMode::realistic) return;
+    grid = {};
+    grid_track = 0;
+    if (!tl || !mem::readable(tl + 0x1AC8, 11 * 12) || !(ld64(tl + 2056) & (1ull << 61))) return;
+    grid_track = tl;
+    static std::mt19937 rng(std::random_device{}());
+    unsigned assigned = 0, faults = 0;
+    for (unsigned t = 0; t < 11; ++t) {
+        for (unsigned seat = 0; seat < 2; ++seat) {
+            const u32 car = ld32(tl + 0x1AC8 + 12 * t + 4 * seat);
+            if (!car || !mem::readable(car, 0x70)) continue;
+            const u32 slot = ld32(car + 0x6C), team = ld32(car + 4);
+            if (slot >= grid.size() || grid[slot].entity || !team || !mem::readable(team + 0x24, 4)) continue;
+            const u32 hash = ld32(team + 0x24);
+            for (const auto& profile : reliability2006::teams) {
+                if (mods::name_hash(profile.id) != hash) continue;
+                const auto plan = reliability2006::schedule(profile.completion, std::generate_canonical<double, 32>(rng));
+                grid[slot] = {car, plan};
+                ++assigned;
+                if (plan.fault != reliability2006::Fault::none) ++faults;
+                LOG_I("reliability: grid slot %u team %s target %.0f%% human=%d", slot, profile.id,
+                      100.0 * profile.completion, int(is_human_car(car)));
+                break;
+            }
+        }
+    }
+    LOG_I("reliability: Realistic grid %u calibrated cars, %u scheduled incidents", assigned, faults);
+}
+
+// Sample the native end flags even for a retired car whose physics no longer runs.
+void reliability_race_results() {
+    // High has no calibrated grid entries. Observe its player retirement too,
+    // before a repair or scene unload restores the physics state.
+    const u32 player = blown_engine_car.load();
+    if (!career_engine_dnf.load() && player && mem::readable(player + 104, 4) &&
+        (ld32(player + 104) & 0x0C000000u) == 0x08000000u) {
+        const u32 phys = ld32(player + 28);
+        if (phys && mem::readable(phys + 4444, 4) &&
+            ld32(phys + 4444) == player && ldf(phys + 2384) == 0.0f) {
+            career_engine_dnf.store(true);
+            LOG_I("career: confirmed player engine DNF before post-race repair");
+        }
+    }
+    if (!grid_track || ld32(0x100DB3B8) != grid_track) return;
+    static u32 last_tick = ~0u;
+    const u32 now = cur_session_tick();
+    if (now - last_tick < 60) return;
+    last_tick = now;
+    for (unsigned slot = 0; slot < grid.size(); ++slot) {
+        auto& entry = grid[slot];
+        if (!entry.entity || entry.result_logged || !mem::readable(entry.entity, 0x70) ||
+            ld32(entry.entity + 0x6C) != slot) continue;
+        const u32 status = ld32(entry.entity + 104) & 0x0C000000u;
+        if (!status) continue;
+        if (entry.entity == blown_engine_car.load() && status == 0x08000000u) {
+            const u32 phys = ld32(entry.entity + 28);
+            if (phys && mem::readable(phys + 2384, 4) && ldf(phys + 2384) == 0.0f)
+                career_engine_dnf.store(true);
+        }
+        entry.result_logged = true;
+        LOG_I("reliability: race result slot %u native status %08x lap %d/%u activated=%s",
+              slot, status, (s16)ld16(entry.entity + 0x5C), race_total_laps(),
+              entry.activated ? entry.activated : "none");
+    }
+}
+
+// Skip only the scheduled component-failure tick, which its sole caller invokes for side effects.
+bool opening_laps_failure_hook(PPUContext& c) {
+    static thread_local bool dispatching = false;
+    if (dispatching) return false;
+    if (reliability_mode() == ReliabilityMode::original) return false;
+    const u32 phys = (u32)c.r[3];
+    if (!phys || !mem::readable(phys + 4444, 4)) return false;
+    const u32 car = ld32(phys + 4444);
+    if (reliability_mode() == ReliabilityMode::realistic) {
+        const u32 tl = ld32(0x100DB3B8);
+        if (!tl || tl != grid_track || !(ld64(tl + 2056) & (1ull << 61)) ||
+            !car || !mem::readable(car, 0x70)) return false;
+        const u32 slot = ld32(car + 0x6C);
+        if (slot >= grid.size() || grid[slot].entity != car) return false;
+        auto& plan = grid[slot].plan;
+        const u32 laps = race_total_laps();
+        if (plan.fault == reliability2006::Fault::none || laps <= 2 || laps > 150 ||
+            (ld32(car + 104) & 0x0C000000u)) return true;
+        const double distance = ldf(phys + 4032);
+        const double lap_length = track_length_m();
+        if (!(distance >= lap_length * (2.0 + plan.fraction * (laps - 2))) ||
+            (s16)ld16(car + 0x5C) < 2) return true;
+        // Expose only the selected distance to the native component tick. Its
+        // side effects (power loss, gear lock, suspension damage) stay native.
+        u32 field = 4060, damage_bit = 2;
+        const char* component = "engine";
+        if (plan.fault == reliability2006::Fault::gearbox) {
+            field = 4052; damage_bit = 0x800; component = "gearbox";
+        } else if (plan.fault == reliability2006::Fault::suspension) {
+            field = 4068; damage_bit = 0x20000000; component = "suspension";
+        }
+        if (!sub_0010E54C) return false;
+        for (u32 off : {4052u, 4056u, 4060u, 4068u, 4072u})
+            stf(phys + off, off == field ? float(distance - 1.0) : 1.0e30f);
+        dispatching = true;
+        sub_0010E54C(c);
+        dispatching = false;
+        if (ld32(phys + 2452) & damage_bit) {
+            grid[slot].activated = component;
+            plan.fault = reliability2006::Fault::none;
+            LOG_I("reliability: confirmed incident slot %u %s distance %.0fm", slot, component, distance);
+        }
+        return true;
+    }
+    if (!is_human_car(car) || race_total_laps() < 2) return false;
+    const u32 tl = ld32(0x100DB3B8);
+    if (!(ld64(tl + 2056) & (1ull << 61))) return false;
+    return (s16)ld16(car + 0x5C) <= 2;
+}
+
+void engine_blowout_probe(PPUContext& c) {
+    if (reliability_mode() == ReliabilityMode::original) return;
+    const u32 phys = (u32)c.r[31];
+    const u32 car = ld32(phys + 4444);
+    if (is_human_car(car) && !(ld32(car + 104) & 0x0C000000u) && ldf(phys + 2384) > 0.0f)
+    {
+        blown_engine_car.store(car);
+        LOG_I("career: observed scheduled player engine power cut car=%08x", car);
+    }
+}
+
+// Race-seat review dispatcher 0x2AFAE4 selects the first/second-driver assessment.
+// Keep the GP assessment neutral after a confirmed scheduled engine retirement.
+static bool confirmed_career_engine_dnf() {
+    if (reliability_mode() == ReliabilityMode::original) return false;
+    if (!career_engine_dnf.load()) {
+        const u32 car = blown_engine_car.load();
+        if (!car || !mem::readable(car + 104, 4) ||
+            (ld32(car + 104) & 0x0C000000u) != 0x08000000u) return false;
+        const u32 phys = ld32(car + 28);
+        if (!phys || !mem::readable(phys + 4444, 4) ||
+            ld32(phys + 4444) != car || ldf(phys + 2384) != 0.0f) return false;
+        career_engine_dnf.store(true);
+    }
+    return true;
+}
+
+bool career_engine_review_hook(PPUContext& c) {
+    if (!confirmed_career_engine_dnf()) return false;
+    LOG_I("career: neutral race-seat review after scheduled player engine DNF");
+    return true;
+}
+
+// PlayerStats at 0x10138F78 owns the serialized race-performance history at +0x144.
+// Only the 0x263400 caller appends a player's race here. Other histories/standings
+// use this same generic append routine and must retain their native records.
+bool career_engine_history_hook(PPUContext& c) {
+    if ((u32)c.lr != 0x263474 || (u32)c.r[3] != 0x101390BCu) return false;
+    const u32 result = (u32)c.r[4];
+    if (!result || !mem::readable(result, 8) || ld32(result + 4) == 0 ||
+        !confirmed_career_engine_dnf()) return false;
+    LOG_I("career: excluded scheduled player engine DNF from saved assessment history");
+    return true;
+}
+
+// Native mechanical report +4 is cause 3 for engine failure, +8 is the car.
+// This also confirms the cause after a native post-retirement physics repair.
+bool career_engine_article_hook(PPUContext& c) {
+    if (reliability_mode() == ReliabilityMode::original) return false;
+    const u32 report = (u32)c.r[3];
+    if (!report || !mem::readable(report, 12) || ld32(report + 4) != 3) return false;
+    const u32 car = ld32(report + 8);
+    if (car && is_human_car(car) && mem::readable(car + 104, 4) &&
+        (ld32(car + 104) & 0x0C000000u) == 0x08000000u) {
+        blown_engine_car.store(car);
+        career_engine_dnf.store(true);
+        LOG_I("career: native mechanical reporter confirmed player engine DNF");
+    }
+    return false; // Retain the actual engine failure article.
+}
+
+// Both impact reporters store the candidate car at +8. Leave the separate native
+// engine reporter (0x2B5F60) and the race classification available to the game.
+bool career_crash_article_hook(PPUContext& c) {
+    const u32 candidate = blown_engine_car.load();
+    if (!candidate || reliability_mode() == ReliabilityMode::original) return false;
+    const u32 report = (u32)c.r[3];
+    if (!report || !mem::readable(report + 8, 4) || ld32(report + 8) != candidate ||
+        !mem::readable(candidate + 104, 4) ||
+        (ld32(candidate + 104) & 0x0C000000u) != 0x08000000u) return false;
+    const u32 phys = ld32(candidate + 28);
+    if (!phys || !mem::readable(phys + 4444, 4) || ld32(phys + 4444) != candidate ||
+        ldf(phys + 2384) != 0.0f) return false;
+    career_engine_dnf.store(true);
+    LOG_I("career: skipped impact article for player retired after scheduled engine blowout");
+    return true;
+}
+
 // 0x10CBBC(carPhys, allowedMask, raceFrac, startDist): rolls random mechanical failure distances for a car at race
 // start (or after pit repair). Enables full native mechanical failures (gradual engine 75% -> blowout + EngineSmoke,
 // sudden engine, gearbox, hydraulics, suspension) for the human car and scales failure rates realistically.
 bool mechanical_failures_hook(PPUContext& c) {
     static thread_local bool inside = false;
     const ReliabilityMode mode = reliability_mode();
-    if (inside || mode == ReliabilityMode::original) return false;
+    if (inside || mode != ReliabilityMode::high) return false;
 
     const u32 phys = (u32)c.r[3];
     if (!phys || !mem::readable(phys + 4444, 4) || race_total_laps() < 2) return false;
     const u32 car = ld32(phys + 4444);
     const bool human = is_human_car(car);
-    if (!human && mode == ReliabilityMode::realistic) return false;
+    // Repairs also reroll these distances. Career evidence is reset at grid
+    // setup, so a post-retirement repair cannot erase it before the review.
 
     // Rate offsets in carPhys: +4252 sudden engine, +4256 gearbox, +4260 gradual engine (75% -> smoke),
     // +4268 suspension, +4272 hydraulics
@@ -641,14 +893,14 @@ bool mechanical_failures_hook(PPUContext& c) {
     float saved[5] = {};
     for (int i = 0; i < 5; i++) saved[i] = ldf(phys + kRateOffs[i]);
 
-    const float mult = human ? (mode == ReliabilityMode::high ? 6.0f : 3.0f) : 1.5f;
+    const float mult = human ? 6.0f : 1.5f;
     // Floor only applies to the human car so even top-tier teams have a real (still modest) race-day failure risk
     const float min_floor[5] = {
-        human ? (mode == ReliabilityMode::high ? 0.030f : 0.012f) : 0.0f,   // sudden engine
-        human ? (mode == ReliabilityMode::high ? 0.045f : 0.020f) : 0.0f,   // gearbox
-        human ? (mode == ReliabilityMode::high ? 0.065f : 0.030f) : 0.0f,   // gradual engine (75% -> blowout + smoke)
-        human ? (mode == ReliabilityMode::high ? 0.025f : 0.010f) : 0.0f,   // suspension
-        human ? (mode == ReliabilityMode::high ? 0.030f : 0.012f) : 0.0f,   // hydraulics
+        human ? 0.030f : 0.0f,   // sudden engine
+        human ? 0.045f : 0.0f,   // gearbox
+        human ? 0.065f : 0.0f,   // gradual engine (75% -> blowout + smoke)
+        human ? 0.025f : 0.0f,   // suspension
+        human ? 0.030f : 0.0f,   // hydraulics
     };
 
     for (int i = 0; i < 5; i++) {
@@ -665,6 +917,7 @@ bool mechanical_failures_hook(PPUContext& c) {
         c.r[4] = (u32)c.r[4] | kFullMask;
     }
 
+    const float race_m = (float)c.f[1].d * 300000.0f;
     inside = true;
     sub_0010CBBC(c);
     inside = false;
@@ -672,13 +925,20 @@ bool mechanical_failures_hook(PPUContext& c) {
     for (int i = 0; i < 5; i++) stf(phys + kRateOffs[i], saved[i]);
 
     if (human) {
-        const float race_m = (float)c.f[1].d * 300000.0f;
+        // Native 0x10E56C compares the physics odometer to absolute failure distances.
+        // Leave later rolls alone, including repair rerolls beyond the opening laps.
+        const float grace = 2.0f * track_length_m();
+        for (const u32 offset : {4052u, 4056u, 4060u, 4068u}) {
+            const float rolled = ldf(phys + offset);
+            if (std::isfinite(rolled) && rolled >= 0.0f && rolled < grace)
+                stf(phys + offset, grace + rolled);
+        }
         const float d_gbx = ldf(phys + 4052);
         const float d_eng = ldf(phys + 4056);
         const float d_sud = ldf(phys + 4060);
         const float d_sus = ldf(phys + 4068);
         LOG_I("reliability: human car rolled (mode=%s, race~%.0fm) eng=%.0fm sudden=%.0fm gbx=%.0fm susp=%.0fm",
-              mode == ReliabilityMode::high ? "high" : "realistic", race_m, d_eng, d_sud, d_gbx, d_sus);
+              "high", race_m, d_eng, d_sud, d_gbx, d_sus);
     }
     return true;
 }
