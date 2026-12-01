@@ -20,6 +20,8 @@
 
 #include "kernel.h"
 
+bool quick_start_on();   // hle_quickrace.cpp (F1CE_QR_START: implies F1CE_SKIP_INTRO)
+
 namespace {
 struct Language { const char* name; u32 code; };
 const Language kLanguages[] = {{"english", 0}, {"german", 1}, {"french", 2},     {"italian", 3},
@@ -27,7 +29,7 @@ const Language kLanguages[] = {{"english", 0}, {"german", 1}, {"french", 2},    
 
 const bool g_skip = [] {
     const char* e = getenv("F1CE_SKIP_INTRO");
-    return e && *e && *e != '0';
+    return (e && *e && *e != '0') || quick_start_on();
 }();
 int language() {
     const char* e = getenv("F1CE_LANGUAGE");

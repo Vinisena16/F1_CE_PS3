@@ -57,9 +57,17 @@ std::string& game_path();
 std::string game_path_problem();   // empty: a PS3_GAME folder whose executable decrypts and is the right one
 std::string gpu_summary();         // "Vulkan · AMD Radeon RX 6600"
 
+// how the game starts: its menus; straight into Multiplayer (f1ce_online, as the game's own menu entry starts it;
+// leaving it goes on to the main game); straight into a Quick Race with the QUICK RACE settings (F1CE_QR_START: the
+// game takes its menus by itself, runtime/hle_quickrace.cpp)
+enum class Start { MENUS, MULTIPLAYER, QUICK_RACE };
 // starts the game with the options; returns an error message, or empty when it runs (exited: from another thread)
-// (saves the options in the ini first). online: straight into Multiplayer (f1ce_online, as the game's own menu entry
-// starts it; leaving it goes on to the main game)
-std::string start_game(Ini& ini, std::function<void(unsigned code)> exited, bool online = false);
+// (saves the options in the ini first). profile: Quick Race only, the save directory of the profile to load (empty:
+// none exists, the game's default settings)
+std::string start_game(Ini& ini, std::function<void(unsigned code)> exited, Start how = Start::MENUS,
+                       const std::string& profile = {});
+// the game's profiles (save directories <title id>...P000, P001, ... in the data folder), oldest first
+struct Profile { std::string dir, name; };
+std::vector<Profile> profiles();
 std::string exit_message(unsigned code);   // why the game stopped (empty: normal exit)
 }  // namespace opts

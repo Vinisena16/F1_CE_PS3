@@ -21,7 +21,10 @@
 #include <string>
 
 #include "kernel.h"
+#include "overlay.h"
 #include "rsx.h"
+
+bool quick_start_on();
 
 namespace {
 const char* const kTracks[] = {"bahrain", "malaysia", "melbourne", "sanmarino", "nurburgring", "spain",
@@ -79,7 +82,7 @@ Choice parse() {
             if (same(e, kTracks[i])) c.track = i;
         if (c.track < 0) LOG_W("F1CE_QR_TRACK: unknown track '%s'", e);
     }
-    if (const char* e = getenv("F1CE_QR_DRIVER")) {
+    if (const char* e = getenv("F1CE_QR_DRIVER"); e && !quick_start_on()) {   // (quick start: set by the patch)
         for (const Driver& d : kDrivers)
             if (same(e, d.id) || same(e, d.surname) || same(e, d.code)) c.driver = &d;
         if (!c.driver) LOG_W("F1CE_QR_DRIVER: unknown driver '%s'", e);
@@ -180,4 +183,57 @@ void quick_race_overrides(u32 digital1, u32 lx, u32 ly) {
     }
     if (poke && strchr(poke, ':')) st32(s + (u32)strtoul(poke, nullptr, 16), (u32)strtoul(strchr(poke, ':') + 1, nullptr, 16));
     applied = true;
+}
+
+// Quick Race straight from the launcher (F1CE_QR_START=1, its START QUICK RACE button; implies F1CE_SKIP_INTRO): kPatch
+// (hle_frontend.cpp) skips Press Start and, once the profile is loaded (none: at once, with the game's defaults),
+// starts the Quick Race as START RACE in its menu does, with the Quick Race settings above; the game waits on the
+// race's Grid setup screen. Until then the overlay covers the picture (black), so the race's loading screen is the
+// first thing shown. The launcher picks the profile: F1CE_QR_PROFILE=<save directory> is then the only profile the
+// boot's save list shows, so the boot autoloads it (with several the game would open its Manage Profiles menu).
+// The patch reads through os.getenv: F1CE_QR_START (still to do), F1CE_QR_NOPROFILE (no profile save),
+// F1CE_QR_DRIVER (the launcher's driver id, set by the patch with the team of the live team list: the menu path's
+// override below writes 2006 team names, wrong in season packs), and reports F1CE_QR_STARTED, after which
+// F1CE_QR_START is false: the Quick Race menu after the race is the player's.
+// (read by other files' static initialisers: from the environment, not from g_quick_start_pending)
+bool quick_start_on() {
+    const char* e = getenv("F1CE_QR_START");
+    return e && *e && *e != '0';
+}
+
+namespace {
+bool g_quick_start_pending = quick_start_on();
+}  // namespace
+
+// the save directory the boot may list (F1CE_QR_PROFILE), while the quick start is to do; else null
+const char* quick_start_profile() {
+    const char* e = getenv("F1CE_QR_PROFILE");
+    return g_quick_start_pending && e && *e ? e : nullptr;
+}
+
+bool savedata_has_profile();   // hle_savedata.cpp
+
+// os.getenv names of the patch (hle_frontend.cpp): a boolean in value, or a string in text; false when name is not
+// one of them
+bool quick_start_getenv(const std::string& name, bool& value, std::string& text) {
+    if (name == "F1CE_QR_START") {
+        static bool covered = false;
+        if (g_quick_start_pending && !covered) overlay::set_cover(true);
+        covered = true;
+        value = g_quick_start_pending;
+    } else if (name == "F1CE_QR_NOPROFILE") {
+        value = !savedata_has_profile();
+    } else if (name == "F1CE_QR_DRIVER") {
+        const char* e = getenv("F1CE_QR_DRIVER");
+        if (e && *e) text = e;
+        value = !text.empty();
+    } else if (name == "F1CE_QR_STARTED") {
+        if (g_quick_start_pending) LOG_I("quick start: Quick Race started from the launcher");
+        g_quick_start_pending = false;
+        overlay::set_cover(false);
+        value = true;
+    } else {
+        return false;
+    }
+    return true;
 }

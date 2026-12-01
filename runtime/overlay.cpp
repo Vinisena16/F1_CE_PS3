@@ -691,6 +691,7 @@ void f1_frame(ImDrawList* dl, ImVec2 a, ImVec2 b, float S) {
 // ------------------------------------------------------------------ note (show_note)
 std::string g_note;                   // (g_m)
 std::atomic<u64> g_note_until{0};
+std::atomic<bool> g_cover{false};    // set_cover
 
 void draw_note(ImDrawList* dl, float W, float H) {
     const float S = std::min(W / 1280.0f, H / 720.0f);
@@ -1163,6 +1164,8 @@ void toggle_laptimes() {
     LOG_I("overlay: fastest lap overlay %s", now_on ? "on" : "off");
 }
 
+void set_cover(bool on) { g_cover = on; }
+
 void show_note(const std::string& text, u64 duration_us) {
     std::lock_guard lk(g_m);
     g_note = text;
@@ -1223,7 +1226,14 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         g_mfd_aid_until = 0;
     }
     const bool note_on = now < g_note_until.load();
-    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on) return false;
+    bool cover_on = g_cover.load();
+    if (cover_on) {
+        static u64 cover_since = 0;
+        if (!cover_since) cover_since = now;
+        if (now - cover_since > 40000000) cover_on = g_cover = false;
+    }
+    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on)
+        return false;
     std::lock_guard lk(g_m);
     static bool inited = false;
     bool dialog = g_open.load() && g_st.kind != Kind::None;
@@ -1238,7 +1248,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         bar_mouse((float)win_w, (float)win_h);
         show_bar = bar_visible((float)win_w, (float)win_h);
     }
-    if (!dialog && !show_bar && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on) return false;
+    if (!dialog && !show_bar && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on) return false;
     if (!inited) { imgui_init(); inited = true; }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_w, (float)win_h);
@@ -1246,6 +1256,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     last = now;
     ImGui::NewFrame();
     ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (cover_on) ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)win_w, (float)win_h), IM_COL32_BLACK);
     if (dialog) draw(dl, (float)win_w, (float)win_h);
     else if (show_bar) draw_bar(dl, (float)win_w, (float)win_h);
     if (fps_on) draw_fps(dl, (float)win_w, (float)win_h);

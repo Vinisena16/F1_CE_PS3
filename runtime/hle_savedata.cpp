@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <vector>
 
 namespace stdfs = std::filesystem;
 extern std::string g_title_id;   // loader.cpp
+const char* quick_start_profile();   // hle_quickrace.cpp
 
 namespace {
 enum : s32 {
@@ -104,9 +106,13 @@ std::vector<DirInfo> list_dirs(const std::string& prefixes, u32 sort_type, u32 s
     std::error_code ec;
     if (!stdfs::is_directory(save_root(), ec)) return out;
     auto pre = split_prefixes(prefixes);
+    // the launcher's START QUICK RACE picked a profile: the boot lists only that one, and autoloads it
+    const char* only = quick_start_profile();
+    const std::string only_prefix = only ? std::string(only).substr(0, std::max<size_t>(strlen(only), 3) - 3) : "";
     for (auto& e : stdfs::directory_iterator(save_root(), ec)) {
         if (!e.is_directory()) continue;
         std::string n = PATH_STR(e.path().filename());
+        if (only && n != only && n.rfind(only_prefix, 0) == 0) continue;   // another profile (quick start)
         for (auto& p : pre)
             if (!p.empty() && n.rfind(p, 0) == 0) { out.push_back(dir_info(n)); break; }
     }
@@ -389,6 +395,16 @@ s32 logged(const char* what, s32 r) {
     return r;
 }
 }  // namespace
+
+// true when a profile save exists (<title id>...P000, P001, ...; R... are other saves)
+bool savedata_has_profile() {
+    std::error_code ec;
+    for (const auto& e : stdfs::directory_iterator(save_root(), ec)) {
+        const std::string n = PATH_STR(e.path().filename());
+        if (e.is_directory(ec) && n.rfind(g_title_id, 0) == 0 && n.size() > 4 && n[n.size() - 4] == 'P') return true;
+    }
+    return false;
+}
 
 // cellSaveDataList{Save,Load}(version, setList, setBuf, funcList, funcStat, funcFile, container, userdata)
 HLE_FUNC(cellSaveDataListSave) {

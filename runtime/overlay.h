@@ -24,6 +24,9 @@ void toggle_fps();
 void toggle_laptimes();
 // A short line of text at the top of the window for a while (e.g. the display gamma while F10 changes it). Any thread.
 void show_note(const std::string& text, u64 duration_us = 2000000);
+// Black over the whole game picture while on (the launcher's START QUICK RACE hides the boot screens until the race
+// loads); dialogs stay above it. Turns itself off after 40 s on.
+void set_cover(bool on);
 
 // ---- Steward / Penalty notification banner (hle_penalties.cpp): top-center toast or persistent Drive-Through notice
 enum class PenaltySeverity { Info, Warning, FinalWarning, DriveThrough, Serving, Served, BlackFlag };

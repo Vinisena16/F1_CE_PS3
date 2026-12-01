@@ -27,7 +27,7 @@
 namespace {
 constexpr u32 kToc = 0x70F138;
 constexpr u32 kLuaLoadBuffer = 0x5A3CF8, kLuaPcall = 0x58C1DC, kLuaToString = 0x58AB34, kLuaGetTop = 0x588D08,
-              kLuaSetTop = 0x588D20;
+              kLuaSetTop = 0x588D20, kLuaPushString = 0x5898FC;
 
 const char kPatch[] = R"LUA(
 -- "QUIT GAME" in the bottom bar of the Main Menu only (never in Career/submenus where it could be hit by accident),
@@ -507,6 +507,141 @@ end
 if gClassTextMenu ~= nil then
   H.patchNavigation(getfenv(gClassTextMenu.updateItemHighlight))
 end
+
+-- "START QUICK RACE" in the launcher (F1CE_QR_START, hle_quickrace.cpp): the game goes from its boot straight into a
+-- Quick Race and waits on the race's Grid setup screen, as after START RACE in the Quick Race menu, without showing
+-- the menus. What the menus would do:
+--  - boot (the host covers the picture in black until the race loads): with no profile save the start below comes at
+--    once, with the game's default settings; else the Press Start screen is skipped (graph.outcome "DoStartScreen" of
+--    GameOrProfileMainSelector.lua becomes its first-boot "DoAutoLoadCheckPS3"; the launcher has made the chosen
+--    profile the only one listed, so it is autoloaded), and the autoload's outcome "NoInGameAtBoot", which would show
+--    the Main Menu, is replaced by the start (fallback: the Main Menu's activation);
+--  - the start: Single Player > Quick Race set the game mode (mode_custom_race_1p) and the current player, PreRace.lua
+--    the player count, the driver choice the player's driver and team; START RACE leads to GridGenerator.lua, whose GridSetup:gridSetup() makes
+--    the Quick Race grid (randomGridRealistic, copied below: the screen's table is not reachable from here), clears
+--    career mode and calls graph.finish(), which ends the front end and loads the race with the Quick Race settings
+--    (the launcher's, written by hle_quickrace.cpp).
+-- Once per game run: after F1CE_QR_STARTED the host answers F1CE_QR_START false, and the Quick Race menu shown after
+-- the race is the player's.
+if os.getenv("F1CE_QR_START") and type(graph) == "table" then
+  if F1CEQuickStart == nil then
+    xmove("F1CEQuickStart", {textPatched = ""})
+  end
+  local A = F1CEQuickStart
+
+  local outcome = rawget(graph, "outcome")
+  if outcome ~= nil and outcome ~= A.outcome then
+    A.outcome = function(name)
+      if name == "DoStartScreen" and os.getenv("F1CE_QR_START") then
+        if os.getenv("F1CE_QR_NOPROFILE") then
+          print("F1CE: quick start: no profile, the game's default settings")
+          local ok, err = pcall(A.start)
+          if ok then
+            return
+          end
+          print("F1CE: quick start error: " .. tostring(err))
+        end
+        print("F1CE: quick start: Press Start skipped")
+        return outcome("DoAutoLoadCheckPS3")
+      end
+      -- the profile autoload's end (MemoryCardPortal), which would show the Main Menu
+      if name == "NoInGameAtBoot" and os.getenv("F1CE_QR_START") then
+        local ok, err = pcall(A.start)
+        if ok then
+          return
+        end
+        print("F1CE: quick start error: " .. tostring(err))
+      end
+      return outcome(name)
+    end
+    rawset(graph, "outcome", A.outcome)
+  end
+
+  -- GridGenerator.lua GridSetup.groupindex / randomPositonRealistic / randomGridGenerator / sortGrid
+  A.groupindex = {1, 1, 1, 1, 1, 1, 3, 3, 2, 2, 2, 2, 3, 3, 2, 2, 4, 4, 4, 4, 4, 4}
+  function A.position(team, seat)
+    return 200 * A.groupindex[2 * team - 2 + seat] + math.random(200)
+  end
+  function A.grid()
+    local grid = {}
+    local players = game.playercount()
+    math.randomseed(os.time())
+    for team = 1, game.num_teams() do
+      local info = game.teaminfo(team)
+      local p1 = A.position(team, 1)
+      local p2 = A.position(team, 2)
+      for player = 1, players do
+        game.playercurrent(player)
+        local driver = game.playerdriver()
+        if info.driver1 == driver then
+          p1 = 1000 + player
+        elseif info.driver2 == driver then
+          p2 = 1000 + player
+        end
+      end
+      table.insert(grid, {info.driver1, info.name, p1})
+      table.insert(grid, {info.driver2, info.name, p2})
+    end
+    table.sort(grid, function(a, b) return a[3] < b[3] end)
+    local n = table.getn(grid)
+    for i = 1, n do
+      game.grid(i, grid[i][1], grid[i][2])
+    end
+    game.playercurrent(1)
+    game.entrantcount(n)
+  end
+
+  -- the launcher's driver (else the profile's; no profile: the first team's first driver) with their team in the live
+  -- team list (season packs), as GridGenerator.lua sets a demonstration's player
+  function A.driver()
+    local want = os.getenv("F1CE_QR_DRIVER")
+    local first
+    for team = 1, game.num_teams() do
+      local info = game.teaminfo(team)
+      first = first or info
+      if want and (info.driver1 == want or info.driver2 == want) then
+        game.playerdriver(want)
+        game.playerteam(info.name)
+        return
+      end
+    end
+    if want then
+      print("F1CE: quick start: driver " .. want .. " is in no team, the profile's driver races")
+    end
+    local current = game.playerdriver()
+    if (current == nil or current == "") and first ~= nil then
+      game.playerdriver(first.driver1)
+      game.playerteam(first.name)
+    end
+  end
+
+  function A.start()
+    os.getenv("F1CE_QR_STARTED")
+    game.gamemode(game.mode_custom_race_1p)
+    game.playercurrent(1)
+    game.playercount(1)
+    A.driver()
+    A.grid()
+    game.career_mode(false)
+    print("F1CE: quick start: race loading (track " .. tostring(game.track()) .. ", " .. tostring(game.playerdriver()) .. ")")
+    graph.finish()
+  end
+
+  if gClassTextMenu ~= nil and A.textPatched ~= tostring(gClassTextMenu) then
+    A.textPatched = tostring(gClassTextMenu)
+    local onActivate = gClassTextMenu.onActivate
+    gClassTextMenu.onActivate = function(self)
+      local r = onActivate(self)
+      if os.getenv("F1CE_QR_START") and H.isMainMenu(self) then
+        local ok, err = pcall(A.start)
+        if not ok then
+          print("F1CE: quick start error: " .. tostring(err))
+        end
+      end
+      return r
+    end
+  end
+end
 )LUA";
 
 const bool g_log = getenv("F1CE_LUA_LOG") != nullptr;
@@ -647,7 +782,9 @@ bool lua_os_exit_hook(PPUContext& c) {
 
 // 0x5A8EF0 os.getenv (never called by the game's scripts): os.getenv("F1CE_SCENE3D") is true while the frame shown
 // is a 3D scene (garage, race, pause menus: >= 800 draws), where the patch keeps the button away;
-// os.getenv("F1CE_UNLOCK_ALL") is the launcher option
+// os.getenv("F1CE_UNLOCK_ALL") is the launcher option; F1CE_QR_*: the launcher's START QUICK RACE (hle_quickrace.cpp,
+// some answer a string: lua_pushstring 0x5898FC, as the original os.getenv does)
+bool quick_start_getenv(const std::string& name, bool& value, std::string& text);   // hle_quickrace.cpp
 bool lua_os_getenv_hook(PPUContext& c) {
     static const bool unlock_all = [] {
         const char* e = getenv("F1CE_UNLOCK_ALL");
@@ -658,9 +795,18 @@ bool lua_os_getenv_hook(PPUContext& c) {
     if (!s) return false;
     const std::string name = gstr(s, 64);
     bool value;
+    std::string text;
     if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
     else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
-    else return false;
+    else if (!quick_start_getenv(name, value, text)) return false;
+    if (!text.empty()) {
+        static std::string last;
+        static u32 ea = 0;   // (the HLE heap has no free: one copy per distinct answer)
+        if (text != last) ea = guest_string(last = text);
+        call_code(c, kLuaPushString, {L, ea});
+        c.r[3] = 1;
+        return true;
+    }
     const u32 top = ld32(L + 8);   // a C function always has room for its results
     st32(top, 1);                  // LUA_TBOOLEAN
     st32(top + 4, value ? 1 : 0);

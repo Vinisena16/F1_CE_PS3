@@ -178,7 +178,7 @@ void chevron(ImDrawList* dl, ImVec2 o, float w, float h, ImU32 col) {
 }
 
 // ---------------------------------------------------------------- button prompts
-enum Action { A_SECTION, A_CHANGE, A_SELECT, A_FOLDER, A_QUIT, A_START, A_ONLINE };   // A_ONLINE: Start in Multiplayer
+enum Action { A_SECTION, A_CHANGE, A_SELECT, A_FOLDER, A_QUIT, A_START, A_PAGE_START };   // A_PAGE_START: Start in Multiplayer / Start Quick Race
 // draws the prompt at p (vertically centred on p.y); returns its width
 float prompt(ImDrawList* dl, Action a, ImVec2 p) {
     const float r = 13 * S;
@@ -208,7 +208,7 @@ float prompt(ImDrawList* dl, Action a, ImVec2 p) {
             case A_SELECT: return cap("ENTER", cap_c, WHITE);
             case A_FOLDER: return cap("F2", cap_c, WHITE);
             case A_QUIT: return cap("ESC", cap_c, WHITE);
-            case A_ONLINE: return cap("F6", cap_c, WHITE);
+            case A_PAGE_START: return cap("F6", cap_c, WHITE);
             default: return cap("F5", cap_c, WHITE);
         }
     }
@@ -218,7 +218,7 @@ float prompt(ImDrawList* dl, Action a, ImVec2 p) {
             case A_SELECT: return ball(IM_COL32(16, 124, 16, 255), "A");
             case A_FOLDER: return ball(IM_COL32(196, 160, 0, 255), "Y");
             case A_QUIT: return ball(IM_COL32(200, 40, 40, 255), "B");
-            case A_ONLINE: return ball(IM_COL32(30, 100, 210, 255), "X");
+            case A_PAGE_START: return ball(IM_COL32(30, 100, 210, 255), "X");
             default: {   // the menu button: three lines
                 const float w = 2 * r;
                 dl->AddRect(ImVec2(p.x, p.y - r * 0.8f), ImVec2(p.x + w, p.y + r * 0.8f), cap_c, 4 * S, 0, 2 * S);
@@ -251,7 +251,7 @@ float prompt(ImDrawList* dl, Action a, ImVec2 p) {
             dl->AddCircle(ImVec2(p.x + r, p.y), r * 0.45f, c, 0, 2 * S);
             return 2 * r;
         }
-        case A_ONLINE: {
+        case A_PAGE_START: {
             const ImU32 c = IM_COL32(240, 143, 191, 255);
             ring(c);
             const float k = r * 0.42f;
@@ -565,7 +565,7 @@ void save_all() {
     g_ini.save(opts::ini_path());
 }
 
-void start_game(bool online = false) {
+void start_game(opts::Start how = opts::Start::MENUS, const std::string& profile = {}) {
     save_all();
     wheel::release();   // (the game opens the wheel's force feedback itself; one process at a time)
     const std::string err = opts::start_game(g_ini, [](unsigned code) {
@@ -573,7 +573,7 @@ void start_game(bool online = false) {
         e.type = g_exit_event;
         e.user.code = (Sint32)code;
         SDL_PushEvent(&e);
-    }, online);
+    }, how, profile);
     if (!err.empty()) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "F1 CE", err.c_str(), g_window);
         wheel::resume();
@@ -581,6 +581,100 @@ void start_game(bool online = false) {
     }
     g_game_running = true;
     SDL_HideWindow(g_window);
+}
+
+// ---------------------------------------------------------------- START QUICK RACE: the profile
+// One profile: the race starts with it. Several: a dialog picks one. None: a dialog says the race has the game's
+// default settings. (The game itself would open its Manage Profiles menu, or create a profile.)
+struct ProfileDialog {
+    bool on = false, open_request = false;
+    std::string title, message;
+    std::vector<std::string> items, dirs;   // dirs[i]: the profile of items[i] ("": no profile); the last item cancels
+};
+ProfileDialog g_pd;
+
+void start_quick_race() {
+    const std::vector<opts::Profile> ps = opts::profiles();
+    if (ps.size() == 1) {
+        start_game(opts::Start::QUICK_RACE, ps[0].dir);
+        return;
+    }
+    g_pd = {};
+    if (ps.empty()) {
+        g_pd.title = "NO PROFILE FOUND";
+        g_pd.message = "The Quick Race starts with the game's default settings, without the options or progress of a "
+                       "profile.";
+        g_pd.items = {"START QUICK RACE"};
+        g_pd.dirs = {""};
+    } else {
+        g_pd.title = "CHOOSE A PROFILE";
+        g_pd.message = "The Quick Race starts with this profile's options.";
+        for (const opts::Profile& p : ps) {
+            g_pd.items.push_back(p.name);
+            g_pd.dirs.push_back(p.dir);
+        }
+    }
+    g_pd.items.push_back("CANCEL");
+    g_pd.on = g_pd.open_request = true;
+}
+
+// the dialog, centred over the window; Esc / ○ cancels
+void profile_dialog() {
+    if (!g_pd.on) return;
+    if (g_pd.open_request) {
+        ImGui::OpenPopup("profile");
+        g_pd.open_request = false;
+    }
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const float w = 560 * S, row_h = 40 * S;
+    ImGui::SetNextWindowPos(ImVec2(ds.x / 2, ds.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(w, 0));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(250, 250, 250, 255));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(22, 22, 22, 255));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 120));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2 * S);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18 * S, 16 * S));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 4 * S));
+    if (ImGui::BeginPopupModal("profile", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
+                                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float cw = ImGui::GetContentRegionAvail().x;
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        text(dl, F.black, 22, p, INK, g_pd.title);
+        ImGui::Dummy(ImVec2(cw, 34 * S));
+        p = ImGui::GetCursorScreenPos();
+        const float mh = F.medium->CalcTextSizeA(15 * S, FLT_MAX, cw, g_pd.message.c_str()).y;
+        text(dl, F.medium, 15, p, HELP, g_pd.message, cw);
+        ImGui::Dummy(ImVec2(cw, mh + 12 * S));
+        int picked = -1;
+        const int n = (int)g_pd.items.size();
+        for (int i = 0; i < n; i++) {
+            ImGui::PushID(i);
+            const ImVec2 q = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("i", ImVec2(cw, row_h), ImGuiButtonFlags_EnableNav)) picked = i;
+            if (ImGui::IsWindowAppearing() && i == 0) ImGui::SetItemDefaultFocus();
+            const bool f = ImGui::IsItemFocused(), hv = ImGui::IsItemHovered();
+            if (f) carbon(dl, q, ImVec2(q.x + cw, q.y + row_h), 1);
+            else if (hv) dl->AddRectFilled(q, ImVec2(q.x + cw, q.y + row_h), IM_COL32(226, 226, 226, 255));
+            const std::string& t = g_pd.items[i];
+            ImFont* font = i == n - 1 ? F.semi : F.xbold;
+            text(dl, font, 18, ImVec2(q.x + (cw - text_w(font, 18, t)) / 2, q.y + 8 * S), f ? WHITE : INK, t);
+            ImGui::PopID();
+        }
+        const bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+        if (picked >= 0 || cancel) {
+            ImGui::CloseCurrentPopup();
+            g_pd.on = false;
+            g_focus_request = true;
+        }
+        ImGui::EndPopup();
+        if (picked >= 0 && picked < n - 1) start_game(opts::Start::QUICK_RACE, g_pd.dirs[picked]);
+    } else {
+        g_pd.on = false;
+    }
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(3);
 }
 
 // ---------------------------------------------------------------- the frame
@@ -603,7 +697,7 @@ void frame() {
     const ImGuiIO& io = ImGui::GetIO();
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
     S = std::max(std::min(W / 1280.0f, H / 760.0f), 0.3f);
-    const bool modal = g_list_on || g_edit_on || g_modal_last || g_cap.on || g_pad_quiet;
+    const bool modal = g_list_on || g_edit_on || g_pd.on || g_modal_last || g_cap.on || g_pad_quiet;
 
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(io.DisplaySize);
@@ -678,8 +772,9 @@ void frame() {
     g_help.clear();
     g_help_hover = nullptr;
     const float rx = 420 * S, rw = W - rx - 56 * S, ry = body_y + 22 * S, help_h = 74 * S;
-    const bool online_button = g_page == opts::MULTIPLAYER;
-    const float button_h = online_button ? 64 * S : 0;   // (under the rows, bottom right)
+    // the section's own start button: Start in Multiplayer, Start Quick Race
+    const bool page_button = g_page == opts::MULTIPLAYER || g_page == opts::QUICK_RACE;
+    const float button_h = page_button ? 64 * S : 0;   // (under the rows, bottom right)
     ImGui::SetCursorScreenPos(ImVec2(rx, ry));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 3 * S));
     ImGui::BeginChild(SECTION_NAMES[g_page], ImVec2(rw, body_y1 - ry - help_h - button_h), ImGuiChildFlags_None,
@@ -696,28 +791,36 @@ void frame() {
     ImGui::EndChild();
     ImGui::PopStyleVar();
     if (g_focus_request && rows == 0) g_focus_request = false;
-    if (online_button) {   // Start in Multiplayer: a click, F6 / □ (X on Xbox pads)
-        const char* label = "START IN MULTIPLAYER";
-        const float pw = prompt_width(dl, A_ONLINE), bh = 48 * S, slant = 12 * S;
+    if (page_button) {   // a click, F6 / □ (X on Xbox pads)
+        const bool online = g_page == opts::MULTIPLAYER;
+        const char* label = online ? "START IN MULTIPLAYER" : "START QUICK RACE";
+        const float pw = prompt_width(dl, A_PAGE_START), bh = 48 * S, slant = 12 * S;
         const float bw = pw + 14 * S + text_w(F.xbold, 19, label) + 2 * 26 * S;
         const float x1 = rx + rw - 18 * S, x0 = x1 - bw, y1 = body_y1 - help_h - 8 * S, y0 = y1 - bh;
         ImGui::SetCursorScreenPos(ImVec2(x0, y0));
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-        const bool clicked = ImGui::InvisibleButton("start_online", ImVec2(bw, bh));
+        const bool clicked = ImGui::InvisibleButton("page_start", ImVec2(bw, bh));
         ImGui::PopItemFlag();
         const bool hv = ImGui::IsItemHovered();
-        if (hv) g_help_hover = "Starts the game straight in its Multiplayer menu, with the settings above. Leaving "
-                               "Multiplayer goes on to the main game.";
+        if (hv)
+            g_help_hover = online ? "Starts the game straight in its Multiplayer menu, with the settings above. Leaving "
+                                    "Multiplayer goes on to the main game."
+                                  : "Starts the game straight into a Quick Race, with the settings above (Game menu: "
+                                    "the profile's last choice): your profile is loaded and the race waits on its Grid "
+                                    "setup screen. After the race the game's menus are yours.";
         carbon(dl, ImVec2(x0, y0), ImVec2(x1, y1), 1);
         dl->AddTriangleFilled(ImVec2(x0, y0), ImVec2(x0 + slant, y0), ImVec2(x0, y1), WHITE);
         dl->AddTriangleFilled(ImVec2(x1, y0), ImVec2(x1, y1), ImVec2(x1 - slant, y1), WHITE);
         dl->AddLine(ImVec2(x0 + slant, y1 - 2 * S), ImVec2(x1 - slant - 2 * S, y1 - 2 * S), RED, 3 * S);
         if (hv) dl->AddRectFilled(ImVec2(x0 + slant, y0), ImVec2(x1 - slant, y1 - 4 * S), IM_COL32(255, 255, 255, 28));
         const float cy = (y0 + y1) / 2 - 1 * S, px = x0 + 26 * S;
-        prompt(dl, A_ONLINE, ImVec2(px, cy));
+        prompt(dl, A_PAGE_START, ImVec2(px, cy));
         text(dl, F.xbold, 19, ImVec2(px + pw + 14 * S, cy - 12 * S), WHITE, label);
         const bool key = !modal && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft, false) || ImGui::IsKeyPressed(ImGuiKey_F6, false));
-        if (clicked || key) start_game(true);
+        if (clicked || key) {
+            if (online) start_game(opts::Start::MULTIPLAYER);
+            else start_quick_race();
+        }
     }
     {
         const float hy = body_y1 - help_h + 6 * S;
@@ -805,9 +908,10 @@ void frame() {
     ImGui::PopStyleVar(2);
     choice_list();
     text_edit();
+    profile_dialog();
     // start: the gamepad's Start, F5 (also while nothing is modal)
     if (!modal && (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) || ImGui::IsKeyPressed(ImGuiKey_F5, false))) start_game();
-    g_modal_last = g_list_on || g_edit_on;
+    g_modal_last = g_list_on || g_edit_on || g_pd.on;
 }
 
 void style() {

@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <list>
 #include <thread>
 
@@ -542,6 +544,128 @@ void add_packs(const char* key, const char* folder) {
     for (const std::string& n : names) o.choices.push_back({n, n.c_str()});
 }
 
+// ---------------------------------------------------------------- Quick Race drivers of the season pack
+// A small JSON reader for the pack's DATABASE/entities.json (season_pack.py writes it): objects, arrays, strings
+// (UTF-8, \u escapes), numbers, true/false/null.
+struct Json {
+    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
+    std::string s;
+    std::vector<Json> a;
+    std::vector<std::pair<std::string, Json>> o;
+    const Json* get(const char* k) const {
+        for (const auto& [name, v] : o)
+            if (name == k) return &v;
+        return nullptr;
+    }
+    std::string str(const char* k) const {
+        const Json* v = get(k);
+        return v && v->type == STR ? v->s : std::string();
+    }
+};
+struct JsonReader {
+    const std::string& t;
+    size_t i = 0;
+    bool ok = true;
+    void ws() { while (i < t.size() && strchr(" \t\r\n", t[i])) i++; }
+    bool eat(char c) { ws(); if (i < t.size() && t[i] == c) { i++; return true; } return false; }
+    std::string string() {
+        std::string out;
+        if (!eat('"')) { ok = false; return out; }
+        while (i < t.size() && t[i] != '"') {
+            char c = t[i++];
+            if (c != '\\' || i >= t.size()) { out += c; continue; }
+            c = t[i++];
+            if (c == 'u' && i + 4 <= t.size()) {
+                const unsigned u = (unsigned)strtoul(t.substr(i, 4).c_str(), nullptr, 16);
+                i += 4;
+                if (u < 0x80) out += (char)u;
+                else if (u < 0x800) { out += (char)(0xC0 | u >> 6); out += (char)(0x80 | (u & 0x3F)); }
+                else { out += (char)(0xE0 | u >> 12); out += (char)(0x80 | (u >> 6 & 0x3F)); out += (char)(0x80 | (u & 0x3F)); }
+            } else {
+                out += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c;
+            }
+        }
+        if (i >= t.size()) ok = false;
+        i++;
+        return out;
+    }
+    Json value(int depth = 0) {
+        Json v;
+        ws();
+        if (i >= t.size() || depth > 64) { ok = false; return v; }
+        if (t[i] == '{') {
+            i++;
+            v.type = Json::OBJ;
+            if (eat('}')) return v;
+            do {
+                std::string k = string();
+                if (!ok || !eat(':')) { ok = false; return v; }
+                v.o.emplace_back(std::move(k), value(depth + 1));
+            } while (ok && eat(','));
+            if (!eat('}')) ok = false;
+        } else if (t[i] == '[') {
+            i++;
+            v.type = Json::ARR;
+            if (eat(']')) return v;
+            do v.a.push_back(value(depth + 1));
+            while (ok && eat(','));
+            if (!eat(']')) ok = false;
+        } else if (t[i] == '"') {
+            v.type = Json::STR;
+            v.s = string();
+        } else {   // number, true, false, null: kept as text
+            const size_t b = i;
+            while (i < t.size() && !strchr(",]} \t\r\n", t[i])) i++;
+            v.s = t.substr(b, i - b);
+            v.type = v.s == "null" ? Json::NUL : (v.s == "true" || v.s == "false") ? Json::BOOL : Json::NUM;
+            if (b == i) ok = false;
+        }
+        return v;
+    }
+};
+
+// The Driver row of QUICK RACE: the drivers of the pack's current teams, as its Quick Race menu lists them (the
+// "online" team is the Multiplayer placeholder), "F. Alonso (McLaren)" with the driver id as the value (packs keep the
+// 2006 ids: in 2007 jmontoya is L. Hamilton). No pack, or one without DATABASE/entities.json: the 2006 drivers. The
+// driver chosen stays when the new list has it, else the row goes back to Game menu.
+void load_pack_drivers(const std::string& pack) {
+    Option& o = *find("F1CE_QR_DRIVER");
+    static const std::vector<Choice> base = o.choices;   // (make_options: Game menu and the 2006 drivers)
+    static std::list<std::string> values;                // (the choices' values point into these)
+    const std::string keep = value(o) ? value(o) : "";
+    std::vector<Choice> list = {base[0]};
+    if (!pack.empty()) {
+        std::ifstream f(P(g_data_dir) / "MODS" / P(pack) / "DATABASE" / "entities.json", std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        JsonReader r{text};
+        const Json root = text.empty() ? Json() : r.value();
+        const Json* teams = r.ok ? root.get("teams") : nullptr;
+        const Json* drivers = r.ok ? root.get("drivers") : nullptr;
+        if (teams && drivers && teams->type == Json::ARR && drivers->type == Json::ARR) {
+            auto name_of = [&](const std::string& id) {
+                for (const Json& d : drivers->a)
+                    if (d.str("id") == id) return d.str("short_name").empty() ? id : d.str("short_name");
+                return id;
+            };
+            for (const Json& t : teams->a) {
+                std::string team = t.str("name"), lower = team;
+                for (char& c : lower) c = (char)tolower((unsigned char)c);
+                if (t.str("era") != "current" || lower == "online") continue;
+                for (const char* seat : {"driver1", "driver2"}) {
+                    const std::string id = t.str(seat);
+                    if (id.empty()) continue;
+                    list.push_back({name_of(id) + " (" + team + ")", values.emplace_back(id).c_str()});
+                }
+            }
+        }
+    }
+    if (list.size() == 1) list = base;
+    o.choices = list;
+    o.sel = 0;
+    for (size_t i = 1; i < list.size(); i++)
+        if (keep == list[i].value) o.sel = (int)i;
+}
+
 // one choice per GPU (DXGI adapter, software ones left out); the value is its PCI ids "vvvv:dddd" (hex), which the
 // Vulkan renderer looks for (runtime/rsx_vk.cpp). OpenGL takes the GPU from Windows' graphics preference of f1ce.exe
 // (set_gpu_preference), which names only the power-saving or the high-performance GPU: any other is Vulkan only.
@@ -711,6 +835,10 @@ void load(const Ini& ini) {
     const fs::path def = fs::absolute(P(g_exe_dir).parent_path() / ".." / "F1_CE_PS3_og" / "PS3_GAME", ec).lexically_normal();
     g_game_path = ini.get("game", "path", S(def));
     g_dev_mode = ini.get_int("game", "F1CE_DEV_MODE", 0) != 0 || (getenv("F1CE_DEV_MODE") && atoi(getenv("F1CE_DEV_MODE")));
+    {   // (the Driver choices depend on the season pack: made before the ini's driver is looked up among them)
+        const std::string* pack = ini.get("options", "F1CE_MOD_PACK");
+        load_pack_drivers(pack ? *pack : std::string());
+    }
     for (Option& o : g_options) {
         if (o.kind == CHOICE) {
             o.sel = o.def;
@@ -749,6 +877,7 @@ void save(Ini& ini) {
 }
 
 void changed(Option& o, Ini& ini) {
+    if (!strcmp(o.key, "F1CE_MOD_PACK")) load_pack_drivers(value(o) ? value(o) : "");
     Option& preset = *find("preset");
     if (&o == &preset) {
         apply_preset(preset.sel, ini);
@@ -792,7 +921,31 @@ std::string gpu_summary() {
     return r.choices[r.sel].label + (gpu.empty() ? "" : " · " + gpu);
 }
 
-std::string start_game(Ini& ini, std::function<void(unsigned)> exited, bool online) {
+std::vector<Profile> profiles() {
+    // (runtime/hle_savedata.cpp: <data folder>/ps3_data/dev_hdd0/home/00000001/savedata/<dir>/, the system file
+    // parameters in _params.bin: detail at 0x100, whose first line is the profile's name)
+    std::vector<Profile> v;
+    std::error_code ec;
+    const fs::path root = P(g_data_dir) / "ps3_data" / "dev_hdd0" / "home" / "00000001" / "savedata";
+    for (const auto& e : fs::directory_iterator(root, ec)) {
+        const std::string n = S(e.path().filename());
+        if (!e.is_directory(ec) || n.rfind("BCES00005", 0) != 0 || n.size() < 4 || n[n.size() - 4] != 'P') continue;
+        Profile pr{n, "PROFILE " + n.substr(n.size() - 3)};
+        std::ifstream f(e.path() / "_params.bin", std::ios::binary);
+        char detail[0x400] = {};
+        if (f.seekg(0x100) && f.read(detail, sizeof(detail) - 1)) {
+            std::string d(detail, strnlen(detail, sizeof(detail)));
+            d = d.substr(0, d.find('\n'));
+            if (!d.empty()) pr.name = d;
+        }
+        v.push_back(pr);
+    }
+    std::sort(v.begin(), v.end(), [](const Profile& a, const Profile& b) { return a.dir < b.dir; });
+    return v;
+}
+
+std::string start_game(Ini& ini, std::function<void(unsigned)> exited, Start how, const std::string& profile) {
+    const bool online = how == Start::MULTIPLAYER;
     if (const std::string m = missing_cpu_features(); !m.empty())
         return "This CPU cannot run the game: it lacks " + m +
                ".\nF1 CE needs a processor with AVX2 (Intel Core 4th generation \"Haswell\" / AMD Ryzen or newer).";
@@ -819,6 +972,8 @@ std::string start_game(Ini& ini, std::function<void(unsigned)> exited, bool onli
         }
         if (o.kind == TEXT && strcmp(o.key, "extra")) set_env(o.key, o.text.empty() ? nullptr : o.text.c_str());
     }
+    set_env("F1CE_QR_START", how == Start::QUICK_RACE ? "1" : nullptr);
+    set_env("F1CE_QR_PROFILE", how == Start::QUICK_RACE && !profile.empty() ? profile.c_str() : nullptr);
     set_env("F1CE_MODS_DIR", S(P(g_data_dir) / "MODS").c_str());
     set_env("F1CE_HELMETS_DIR", S(P(g_data_dir) / "PLAYER_HELMETS").c_str());
     set_env("F1CE_ENV_DIR", S(P(g_data_dir) / "ENVIRONMENTS").c_str());
