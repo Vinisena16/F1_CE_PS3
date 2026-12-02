@@ -73,7 +73,7 @@ float ldf(u32 ea) { return std::bit_cast<float>(ld32(ea)); }
 void stf(u32 ea, float v) { st32(ea, std::bit_cast<u32>(v)); }
 
 enum class PenaltyMode { original, drivethrough, strict, warnings };
-enum class ReliabilityMode { original, realistic, high };
+enum class ReliabilityMode { original, realistic, realistic_full, high };
 
 PenaltyMode penalty_mode() {
     static const PenaltyMode mode = [] {
@@ -98,6 +98,8 @@ ReliabilityMode reliability_mode() {
         for (char& ch : s) ch = (char)tolower((unsigned char)ch);
         if (s == "0" || s == "off" || s == "original") return ReliabilityMode::original;
         if (s == "1" || s == "realistic" || s == "player") return ReliabilityMode::realistic;
+        if (s == "realistic_full" || s == "realistic_all" || s == "realistic_noprotect" || s == "unprotected")
+            return ReliabilityMode::realistic_full;
         if (s == "2" || s == "high" || s == "dramatic") return ReliabilityMode::high;
         return ReliabilityMode::original;
     }();
@@ -678,7 +680,8 @@ bool penalty_pitbox_hook(PPUContext& c) {
 void reliability_grid_start(u32 tl) {
     blown_engine_car.store(0);
     career_engine_dnf.store(false);
-    if (reliability_mode() != ReliabilityMode::realistic) return;
+    const ReliabilityMode rmode = reliability_mode();
+    if (rmode != ReliabilityMode::realistic && rmode != ReliabilityMode::realistic_full) return;
     grid = {};
     grid_track = 0;
     if (!tl || !mem::readable(tl + 0x1AC8, 11 * 12) || !(ld64(tl + 2056) & (1ull << 61))) return;
@@ -752,7 +755,8 @@ bool opening_laps_failure_hook(PPUContext& c) {
     const u32 phys = (u32)c.r[3];
     if (!phys || !mem::readable(phys + 4444, 4)) return false;
     const u32 car = ld32(phys + 4444);
-    if (reliability_mode() == ReliabilityMode::realistic) {
+    const ReliabilityMode rmode = reliability_mode();
+    if (rmode == ReliabilityMode::realistic || rmode == ReliabilityMode::realistic_full) {
         const u32 tl = ld32(0x100DB3B8);
         if (!tl || tl != grid_track || !(ld64(tl + 2056) & (1ull << 61)) ||
             !car || !mem::readable(car, 0x70)) return false;
@@ -760,12 +764,17 @@ bool opening_laps_failure_hook(PPUContext& c) {
         if (slot >= grid.size() || grid[slot].entity != car) return false;
         auto& plan = grid[slot].plan;
         const u32 laps = race_total_laps();
-        if (plan.fault == reliability2006::Fault::none || laps <= 2 || laps > 150 ||
+        const bool protect_opening = (rmode == ReliabilityMode::realistic);
+        if (plan.fault == reliability2006::Fault::none ||
+            (protect_opening ? laps <= 2 : laps < 1) || laps > 150 ||
             (ld32(car + 104) & 0x0C000000u)) return true;
         const double distance = ldf(phys + 4032);
         const double lap_length = track_length_m();
-        if (!(distance >= lap_length * (2.0 + plan.fraction * (laps - 2))) ||
-            (s16)ld16(car + 0x5C) < 2) return true;
+        const double trigger_m = protect_opening
+            ? lap_length * (2.0 + plan.fraction * (laps - 2))
+            : lap_length * (plan.fraction * laps);
+        if (!(distance >= trigger_m) ||
+            (protect_opening && (s16)ld16(car + 0x5C) < 2)) return true;
         // Expose only the selected distance to the native component tick. Its
         // side effects (power loss, gear lock, suspension damage) stay native.
         u32 field = 4060, damage_bit = 2;

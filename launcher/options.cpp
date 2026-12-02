@@ -253,10 +253,11 @@ std::vector<Option> make_options() {
                        "an immediate Drive-Through. In Practice/Qualifying, cuts simply invalidate the lap time."));
     v.push_back(choice(AI, "Mechanical failures", "F1CE_RELIABILITY",
                        {{"Original (PS3)", nullptr},
-                        {"Realistic (2006 teams)", "realistic"},
+                        {"Realistic (2006 teams, 2-lap protection)", "realistic"},
+                        {"Realistic (2006 teams, no lap protection)", "realistic_full"},
                         {"High (dramatic)", "high"}}, 0,
-                       "Realistic gives player and AI one team-based failure draw per race, after two protected laps. "
-                       "High increases native component failure rates."));
+                       "Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
+                       "or eligible from lap 1 with no lap protection). High increases native component failure rates."));
     v.push_back(choice(AI, "On-track MFD", "F1CE_ONTRACK_MFD",
                        {{"Off (original)", nullptr},
                         {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", "1"},

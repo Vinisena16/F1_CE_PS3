@@ -189,10 +189,11 @@ Combo g_combos[] = {
      L"Time anti-exploit on blatant shortcuts, pit-lane pass-through within 3 laps, or Black Flag DQ)."},
     {L"Mechanical failures", L"F1CE_RELIABILITY",
      {{L"Original (PS3)", nullptr},
-      {L"Realistic (2006 teams)", L"realistic"},
+      {L"Realistic (2006 teams, 2-lap protection)", L"realistic"},
+      {L"Realistic (2006 teams, no lap protection)", L"realistic_full"},
       {L"High (dramatic)", L"high"}}, 0, GAME,
-     L"Realistic gives player and AI one team-based failure draw per race, after two protected laps. "
-     L"High increases native component failure rates."},
+     L"Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
+     L"or eligible from lap 1 with no lap protection). High increases native component failure rates."},
     {L"On-track MFD", L"F1CE_ONTRACK_MFD",
      {{L"Off (original)", nullptr},
       {L"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", L"1"},
