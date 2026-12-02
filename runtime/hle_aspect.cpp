@@ -103,6 +103,24 @@ void hud_rect(u32 pw, u32 ph, float* x, float* y, float* w, float* h) {
     if ((double)pw / ph > 16.0 / 9.0) { *w = ph * 16.0f / 9.0f; *x = (pw - *w) / 2; }
     else { *h = pw * 9.0f / 16.0f; *y = (ph - *h) / 2; }
 }
+// The interface's area in a ww x wh window (overlay.cpp lines its race graphics up with it): the presented image (the
+// renderers' present_rect: the display buffer's aspect ratio centred, unless F1CE_STRETCH=1), and of a wide frame its
+// 16:9 middle.
+void hud_window_rect(u32 ww, u32 wh, float* x, float* y, float* w, float* h) {
+    static const bool stretch = getenv("F1CE_STRETCH") && atoi(getenv("F1CE_STRETCH")) != 0;
+    *x = *y = 0; *w = (float)ww; *h = (float)wh;
+    if (!ww || !wh) return;
+    if (!stretch) {
+        const double a = present_aspect(1280, 720);
+        if ((double)ww / wh > a) { *w = (float)(wh * a); *x = (ww - *w) / 2; }
+        else { *h = (float)(ww / a); *y = (wh - *h) / 2; }
+    }
+    if (wide_frame()) {
+        float hx, hy;
+        hud_rect((u32)std::lround(*w), (u32)std::lround(*h), &hx, &hy, w, h);
+        *x += hx; *y += hy;
+    }
+}
 }  // namespace rsx
 
 // Every camera builds its projection and culling frustum in 0x3FB310 from a vertical field of view (+0x238) and an aspect

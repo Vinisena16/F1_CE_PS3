@@ -232,6 +232,14 @@ std::vector<Option> make_options() {
     v.push_back(choice(GENERAL, "Player helmets", "F1CE_HELMET_PACK", {{"Original", nullptr}}, 0,
                        "The folders of PLAYER_HELMETS next to the launcher: your own helmet designs for the profile, "
                        "used with every season pack."));
+    v.push_back(choice(GENERAL, "TV logo", "F1CE_TV_LOGO", {{"Off", nullptr}}, 0,
+                       "A broadcaster's logo in the race, beside the game's interface. The PNG files of TV_LOGOS next "
+                       "to the launcher: add your own there (PNG, up to 512x512 pixels and 1 MB; bigger files are not "
+                       "listed). The name shown is the file's name."));
+    v.push_back(greyed(choice(GENERAL, "TV logo position", "F1CE_TV_LOGO_POS",
+                              {{"Top right", nullptr}, {"Bottom right", "bottom"}}, 0,
+                              "Top right: under the lap timer. Bottom right: above the rev counter."),
+                       "F1CE_TV_LOGO", nullptr));
     v.push_back(toggle(GENERAL, "Unlock classic cars and Jerez", "F1CE_UNLOCK_ALL",
                        "All the classic cars and the Jerez circuit in Time Trial, without winning the races, "
                        "championships and medals that unlock them. Your save keeps its real progress: turn it off and "
@@ -561,6 +569,30 @@ void add_packs(const char* key, const char* folder) {
     for (const std::string& n : names) o.choices.push_back({n, n.c_str()});
 }
 
+// one choice per PNG of <data dir>/TV_LOGOS the game accepts (overlay.cpp: at most 512x512 pixels and 1 MB): the file
+// name is the value, shown without its extension and with spaces for underscores
+void add_tv_logos() {
+    static std::list<std::string> values;   // (the choices' values point into these)
+    std::vector<std::pair<std::string, std::string>> logos;   // label, file
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(P(g_data_dir) / "TV_LOGOS", ec)) {
+        std::string ext = S(e.path().extension());
+        for (char& c : ext) c = (char)tolower((unsigned char)c);
+        if (!e.is_regular_file(ec) || ext != ".png" || e.file_size(ec) > 1024 * 1024) continue;
+        unsigned char h[24] = {};
+        std::ifstream f(e.path(), std::ios::binary);
+        if (!f.read((char*)h, sizeof(h)) || memcmp(h, "\x89PNG\r\n\x1a\n", 8) || memcmp(h + 12, "IHDR", 4)) continue;
+        const unsigned w = h[16] << 24 | h[17] << 16 | h[18] << 8 | h[19], hh = h[20] << 24 | h[21] << 16 | h[22] << 8 | h[23];
+        if (!w || !hh || w > 512 || hh > 512) continue;
+        std::string label = S(e.path().stem());
+        std::replace(label.begin(), label.end(), '_', ' ');
+        logos.emplace_back(label, S(e.path().filename()));
+    }
+    std::sort(logos.begin(), logos.end());
+    Option& o = *find("F1CE_TV_LOGO");
+    for (const auto& [label, file] : logos) o.choices.push_back({label, values.emplace_back(file).c_str()});
+}
+
 // ---------------------------------------------------------------- Quick Race drivers of the season pack
 // A small JSON reader for the pack's DATABASE/entities.json (season_pack.py writes it): objects, arrays, strings
 // (UTF-8, \u escapes), numbers, true/false/null.
@@ -839,6 +871,7 @@ void init(const std::string& exe_dir) {
     add_packs("F1CE_HELMET_PACK", "PLAYER_HELMETS");
     add_packs("F1CE_RACE_ENV", "ENVIRONMENTS");
     add_packs("F1CE_TT_ENV", "ENVIRONMENTS");
+    add_tv_logos();
     add_gpus();
 }
 const std::string& exe_dir() { return g_exe_dir; }
@@ -994,6 +1027,7 @@ std::string start_game(Ini& ini, std::function<void(unsigned)> exited, Start how
     set_env("F1CE_MODS_DIR", S(P(g_data_dir) / "MODS").c_str());
     set_env("F1CE_HELMETS_DIR", S(P(g_data_dir) / "PLAYER_HELMETS").c_str());
     set_env("F1CE_ENV_DIR", S(P(g_data_dir) / "ENVIRONMENTS").c_str());
+    set_env("F1CE_TV_LOGOS_DIR", S(P(g_data_dir) / "TV_LOGOS").c_str());
     {   // extra: NAME=value tokens
         const std::string extra = (g_dev_mode ? find("extra")->text : std::string()) + " ";
         size_t s = 0;

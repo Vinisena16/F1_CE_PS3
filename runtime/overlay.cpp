@@ -5,6 +5,7 @@
 
 #include "host.h"
 #include "kernel.h"
+#include "rsx.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -824,6 +825,9 @@ void draw_fps(ImDrawList* dl, float W, float H) {
     f1_shadow_text(dl, F.medium, sz_ms, ImVec2(x0 + tag_w + num_w + (ms_w - mw) * 0.5f, y0 + 5 * S), IM_COL32(228, 232, 240, 255), ms, S);
 }
 
+// the top of the right-hand stack (Fastest Lap pill, MFD) at 1280x720: under the game's lap timer, or under a TV logo there
+float g_right_top = 92;
+
 // ------------------------------------------------------------------ Fastest Lap / timing pill (F4 / F1CE_SHOW_LAPTIMES)
 std::atomic<bool> g_lap_on{[] {
     const char* e = getenv("F1CE_SHOW_LAPTIMES");
@@ -979,7 +983,7 @@ void draw_laptimes(ImDrawList* dl, float W, float H) {
     const float bw = 204 * S, bh = hdr_h + row_h * 2;
     const float x1 = W - 14 * S, x0 = x1 - bw;
     // Positioned below the game's native top-right lap timer so they never overlap
-    const float y0 = 92 * S, y1 = y0 + bh;
+    const float y0 = g_right_top * S, y1 = y0 + bh;
     const float r1_y0 = y0 + hdr_h, r1_y1 = r1_y0 + row_h;
     const float r2_y0 = r1_y1, r2_y1 = y1;
 
@@ -1150,7 +1154,7 @@ void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
     // Position on the right edge below the native lap timer (and below F4 Fastest Lap when active)
     const float bw = (expanded && g_mfd_ov.menu_mode) ? (224 * S) : (204 * S);
     const float x1 = W - 14 * S, x0 = x1 - bw;
-    float cur_y = (lap_on ? 164.0f : 92.0f) * S;
+    float cur_y = (lap_on ? g_right_top + 72.0f : g_right_top) * S;
 
     if (expanded && g_mfd_ov.menu_mode) {
         // Integrated 5-row 2006 F1 broadcast Car MFD (UP/DN select row, LT/RT adjust value)
@@ -1304,6 +1308,113 @@ void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
     }
 }
 
+// ------------------------------------------------------------------ TV broadcast logo (F1CE_TV_LOGO)
+// A PNG of TV_LOGOS (F1CE_TV_LOGOS_DIR) on the right of the interface, right-aligned with the game's lap timer: under it
+// (the Fastest Lap pill and the MFD move down below the logo) or, with F1CE_TV_LOGO_POS=bottom, just above the rev
+// counter. Shown while a session runs: the race clock ticks (not paused, not in the menus). It is fitted in a box of the
+// interface's scale and resampled to its size on screen once, so the rasteriser copies it texel for pixel. Files over
+// MAX_SIDE pixels a side or MAX_BYTES are refused (the launcher lists only the others).
+constexpr int TV_LOGO_MAX_SIDE = 512;
+constexpr u64 TV_LOGO_MAX_BYTES = 1024 * 1024;
+struct TvLogo {
+    bool tried = false;
+    std::vector<u8> src;   // RGBA8, straight alpha
+    int sw = 0, sh = 0;
+    std::vector<u8> fit;   // src resampled to the size drawn
+    SoftTex tex;
+} g_tv;
+const char* tv_logo_name() {
+    static const char* e = getenv("F1CE_TV_LOGO");
+    return e && *e ? e : nullptr;
+}
+bool tv_logo_bottom() {
+    static const bool v = getenv("F1CE_TV_LOGO_POS") && !strcmp(getenv("F1CE_TV_LOGO_POS"), "bottom");
+    return v;
+}
+
+void tv_logo_load() {
+    g_tv.tried = true;
+    std::string path = tv_logo_name();
+    if (path.find_first_of("/\\") == std::string::npos) {   // a file name: in TV_LOGOS
+        const char* dir = getenv("F1CE_TV_LOGOS_DIR");
+        path = std::string(dir && *dir ? dir : "TV_LOGOS") + "/" + path;
+    }
+    if (path.size() < 4 || SDL_strcasecmp(path.c_str() + path.size() - 4, ".png")) path += ".png";
+    size_t size = 0;
+    void* data = SDL_LoadFile(path.c_str(), &size);
+    if (!data) { LOG_W("overlay: TV logo %s: %s", path.c_str(), SDL_GetError()); return; }
+    SDL_Surface* s = nullptr;
+    if (size > TV_LOGO_MAX_BYTES) LOG_W("overlay: TV logo %s is %zu KB (at most %llu KB)", path.c_str(), size / 1024, TV_LOGO_MAX_BYTES / 1024);
+    else if (size < 8 || memcmp(data, "\x89PNG\r\n\x1a\n", 8)) LOG_W("overlay: TV logo %s is not a PNG", path.c_str());
+    else if (!(s = SDL_LoadPNG_IO(SDL_IOFromConstMem(data, size), true))) LOG_W("overlay: TV logo %s: %s", path.c_str(), SDL_GetError());
+    SDL_free(data);
+    if (!s) return;
+    if (s->w > TV_LOGO_MAX_SIDE || s->h > TV_LOGO_MAX_SIDE)
+        LOG_W("overlay: TV logo %s is %dx%d (at most %dx%d)", path.c_str(), s->w, s->h, TV_LOGO_MAX_SIDE, TV_LOGO_MAX_SIDE);
+    else if (SDL_Surface* c = SDL_ConvertSurface(s, SDL_PIXELFORMAT_RGBA32)) {
+        g_tv.sw = c->w;
+        g_tv.sh = c->h;
+        g_tv.src.resize((size_t)c->w * c->h * 4);
+        for (int y = 0; y < c->h; y++) memcpy(&g_tv.src[(size_t)y * c->w * 4], (const u8*)c->pixels + (size_t)y * c->pitch, (size_t)c->w * 4);
+        SDL_DestroySurface(c);
+        LOG_I("overlay: TV logo %s (%dx%d), %s right", path.c_str(), g_tv.sw, g_tv.sh, tv_logo_bottom() ? "bottom" : "top");
+    }
+    SDL_DestroySurface(s);
+}
+
+// src to w x h by area averaging (bilinear alone skips texels when shrinking), colours weighted by alpha so the
+// transparent surroundings do not darken the edges
+void tv_logo_fit(int w, int h) {
+    g_tv.fit.assign((size_t)w * h * 4, 0);
+    const double kx = (double)g_tv.sw / w, ky = (double)g_tv.sh / h;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const double x0 = x * kx, x1 = x0 + kx, y0 = y * ky, y1 = y0 + ky;
+            double acc[4] = {0, 0, 0, 0}, area = 0;
+            for (int sy = (int)y0; sy < std::min((int)std::ceil(y1), g_tv.sh); sy++) {
+                const double wy = std::min(y1, sy + 1.0) - std::max(y0, (double)sy);
+                for (int sx = (int)x0; sx < std::min((int)std::ceil(x1), g_tv.sw); sx++) {
+                    const double wt = wy * (std::min(x1, sx + 1.0) - std::max(x0, (double)sx));
+                    const u8* p = &g_tv.src[((size_t)sy * g_tv.sw + sx) * 4];
+                    const double a = p[3] * wt;
+                    acc[0] += p[0] * a; acc[1] += p[1] * a; acc[2] += p[2] * a; acc[3] += a;
+                    area += wt;
+                }
+            }
+            u8* o = &g_tv.fit[((size_t)y * w + x) * 4];
+            if (acc[3] > 0)
+                for (int c = 0; c < 3; c++) o[c] = (u8)std::clamp(std::lround(acc[c] / acc[3]), 0l, 255l);
+            o[3] = area > 0 ? (u8)std::clamp(std::lround(acc[3] / area), 0l, 255l) : 0;
+        }
+    g_tv.tex = {w, h, g_tv.fit.data()};
+}
+
+// the race clock went on lately (a session is running: not paused, not in the menus)
+bool tv_logo_live(u64 now) {
+    static u32 last_tick = 0;
+    static u64 moved_at = 0;
+    if (!g_lap.in_session || !mem::readable(0x100DB35C, 4)) return false;
+    const u32 tick = ld32(0x100DB35C);
+    if (tick != last_tick) { last_tick = tick; moved_at = now; }
+    return moved_at && now - moved_at < 300000;
+}
+
+// at 1280x720: the box the logo is fitted in, the right edge of the game's lap timer, the logo's top under the timer
+// (and under the TV MODE box of replays, y 73-101) and its bottom over the rev counter
+constexpr float TV_BOX_W = 127.5f, TV_BOX_H = 54.4f, TV_RIGHT = 1216, TV_TOP = 112, TV_BOTTOM = 428;
+float tv_logo_scale() { return std::min(TV_BOX_W / g_tv.sw, TV_BOX_H / g_tv.sh); }   // (at 1280x720)
+
+void draw_tv_logo(ImDrawList* dl, float W, float H) {
+    float hx, hy, hw, hh;
+    rsx::hud_window_rect((u32)W, (u32)H, &hx, &hy, &hw, &hh);
+    const float S = hh / 720.0f, k = tv_logo_scale() * S;
+    const int w = std::max(1, (int)std::lround(g_tv.sw * k)), h = std::max(1, (int)std::lround(g_tv.sh * k));
+    if (g_tv.tex.w != w || g_tv.tex.h != h) tv_logo_fit(w, h);
+    const float x0 = std::round(hx + TV_RIGHT * S - w);
+    const float y0 = std::round(tv_logo_bottom() ? hy + TV_BOTTOM * S - h : hy + TV_TOP * S);
+    dl->AddImage((ImTextureID)(uintptr_t)&g_tv.tex, ImVec2(x0, y0), ImVec2(x0 + w, y0 + h));
+}
+
 // ------------------------------------------------------------------ frame
 Target g_target;
 std::unordered_map<ImTextureData*, SoftTex> g_texes;   // ImGui's textures (the font atlas): their pixels as ImGui keeps them
@@ -1407,7 +1518,10 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         if (!cover_since) cover_since = now;
         if (now - cover_since > 40000000) cover_on = g_cover = false;
     }
-    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on)
+    bool tv_on = tv_logo_name() && tv_logo_live(now) && !cover_on;
+    if (tv_on && !g_tv.tried) tv_logo_load();
+    tv_on = tv_on && !g_tv.src.empty();
+    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on)
         return false;
     std::lock_guard lk(g_m);
     static bool inited = false;
@@ -1423,7 +1537,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         bar_mouse((float)win_w, (float)win_h);
         show_bar = bar_visible((float)win_w, (float)win_h);
     }
-    if (!dialog && !show_bar && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on) return false;
+    if (!dialog && !show_bar && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on) return false;
     if (!inited) { imgui_init(); inited = true; }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_w, (float)win_h);
@@ -1432,6 +1546,8 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     ImGui::NewFrame();
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (cover_on) ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)win_w, (float)win_h), IM_COL32_BLACK);
+    g_right_top = tv_on && !tv_logo_bottom() ? TV_TOP + std::round(g_tv.sh * tv_logo_scale()) + 8 : 92;
+    if (tv_on && !dialog && !(show_bar && tv_logo_bottom())) draw_tv_logo(dl, (float)win_w, (float)win_h);
     if (dialog) draw(dl, (float)win_w, (float)win_h);
     else if (show_bar) draw_bar(dl, (float)win_w, (float)win_h);
     if (fps_on) draw_fps(dl, (float)win_w, (float)win_h);

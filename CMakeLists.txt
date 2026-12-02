@@ -274,7 +274,8 @@ if(F1CE_HOST STREQUAL "SDL")
     target_link_libraries(f1ce_launcher_new PRIVATE dxgi)
     add_custom_command(TARGET f1ce_launcher_new POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/launcher/wheels $<TARGET_FILE_DIR:f1ce_launcher_new>/wheels
-      COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/launcher/environments $<TARGET_FILE_DIR:f1ce_launcher_new>/ENVIRONMENTS)
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/launcher/environments $<TARGET_FILE_DIR:f1ce_launcher_new>/ENVIRONMENTS
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/launcher/tv_logos $<TARGET_FILE_DIR:f1ce_launcher_new>/TV_LOGOS)
   else()
     find_package(Threads REQUIRED)
     target_link_libraries(f1ce_launcher_new PRIVATE Threads::Threads)

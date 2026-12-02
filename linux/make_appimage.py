@@ -268,6 +268,9 @@ def main():
             for name in sorted(files):
                 rel = os.path.relpath(os.path.join(d, name), envs).replace(os.sep, "/")
                 add(root, "usr/share/f1ce-recomp/ENVIRONMENTS/" + rel, open(os.path.join(d, name), "rb").read(), 0o644)
+        logos = os.path.join(top, "launcher", "tv_logos")   # the built-in TV logos, seeded by AppRun
+        for name in sorted(os.listdir(logos)):
+            add(root, "usr/share/f1ce-recomp/TV_LOGOS/" + name, open(os.path.join(logos, name), "rb").read(), 0o644)
         print(f"launcher: {args.launcher}")
     else:
         print(f"no launcher at {args.launcher}: AppRun will start the game directly")
