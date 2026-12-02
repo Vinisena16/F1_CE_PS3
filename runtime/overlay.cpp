@@ -20,6 +20,8 @@
 #include "font_medium.h"
 #include "font_semibold_italic.h"
 
+bool replay_paused();   // hle_replay.cpp: a replay paused by the director
+
 namespace overlay {
 namespace {
 // ------------------------------------------------------------------ software rasteriser for ImGui draw data
@@ -1389,13 +1391,14 @@ void tv_logo_fit(int w, int h) {
     g_tv.tex = {w, h, g_tv.fit.data()};
 }
 
-// the race clock went on lately (a session is running: not paused, not in the menus)
+// the race clock went on lately (a session is running: not paused, not in the menus); a replay paused by the director
+// stops the clock too but keeps the logo, like a paused TV broadcast (the game's pause menu still hides it)
 bool tv_logo_live(u64 now) {
     static u32 last_tick = 0;
     static u64 moved_at = 0;
     if (!g_lap.in_session || !mem::readable(0x100DB35C, 4)) return false;
     const u32 tick = ld32(0x100DB35C);
-    if (tick != last_tick) { last_tick = tick; moved_at = now; }
+    if (tick != last_tick || ::replay_paused()) { last_tick = tick; moved_at = now; }
     return moved_at && now - moved_at < 300000;
 }
 
