@@ -124,7 +124,7 @@ constexpr TrackCalibration kBalancedTracks[] = {
     {"Istanbul",    "istanbul",    5232, 3.00f, 3.45f, 1.12f, 1.015f, 0.976f},   // lowest median G (3.03G)
     {"Shanghai",    "shanghai",    5348, 3.20f, 3.70f, 1.16f, 1.042f, 0.962f},   // 669m of corners < 2.8G (-1.35s extra)
     {"Indy",        "indy",        4110, 3.00f, 3.45f, 1.12f, 1.040f, 0.963f},   // 25% corners < 2.5G (-0.80s extra)
-    {"Hockenheim",  "hockenheim",  4526, 3.10f, 3.60f, 1.14f, 1.040f, 0.962f},   // (-1.25s extra)
+    {"Hockenheim",  "hockenheim",  4526, 2.95f, 3.35f, 1.08f, 1.005f, 0.988f},   // gentle lift: matches on-track -0.7s delta & ~1:13.9 FakeTimes
     {"SanMarino",   "imola",       4856, 3.25f, 3.70f, 1.18f, 1.045f, 0.961f},   // Variante Alta 1.65G, Rivazza 2.29G, Tosa 2.33G
     {"Canada",      "montreal",    4283, 3.00f, 3.50f, 1.12f, 1.028f, 0.973f},   // (-0.65s extra)
     {"Monaco",      "montecarlo",  3283, 2.85f, 3.25f, 1.08f, 1.022f, 0.976f},   // tight barriers: safe +2.2% corner lift (-0.75s extra)
