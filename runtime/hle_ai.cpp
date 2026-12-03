@@ -71,28 +71,42 @@ enum class PaceMode { original, balanced, fast, custom };
 struct PaceConfig {
     PaceMode mode = PaceMode::original;
     float custom_mult = 1.0f;
+    float pace_scale = 1.0f;  // optional fine-tuning multiplier (F1CE_AI_PACE_SCALE: 0.85..1.15 or 85..115)
+    bool active() const { return mode != PaceMode::original || std::fabs(pace_scale - 1.0f) > 0.001f; }
 };
 
 PaceConfig pace_config() {
     static const PaceConfig cfg = [] {
         PaceConfig c;
         const char* e = getenv("F1CE_AI_PACE");
-        if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "original") == 0) return c;
-        if (strcmp(e, "1") == 0 || strcmp(e, "balanced") == 0) {
-            c.mode = PaceMode::balanced;
-        } else if (strcmp(e, "2") == 0 || strcmp(e, "fast") == 0) {
-            c.mode = PaceMode::fast;
-        } else {
+        if (e && *e && strcmp(e, "0") != 0 && strcmp(e, "original") != 0) {
+            if (strcmp(e, "1") == 0 || strcmp(e, "balanced") == 0) {
+                c.mode = PaceMode::balanced;
+            } else if (strcmp(e, "2") == 0 || strcmp(e, "fast") == 0) {
+                c.mode = PaceMode::fast;
+            } else {
+                char* end = nullptr;
+                float v = strtof(e, &end);
+                if (end && end != e && std::isfinite(v) && v >= 0.70f && v <= 1.25f) {
+                    c.mode = PaceMode::custom;
+                    c.custom_mult = v;
+                }
+            }
+        }
+        const char* s = getenv("F1CE_AI_PACE_SCALE");
+        if (s && *s) {
             char* end = nullptr;
-            float v = strtof(e, &end);
-            if (end && end != e && std::isfinite(v) && v >= 0.70f && v <= 1.25f) {
-                c.mode = PaceMode::custom;
-                c.custom_mult = v;
+            float v = strtof(s, &end);
+            if (end && end != s && std::isfinite(v)) {
+                if (v >= 50.0f && v <= 150.0f) v /= 100.0f;  // accept percentage form (e.g. 97 -> 0.97)
+                if (v >= 0.85f && v <= 1.15f) c.pace_scale = v;
             }
         }
         if (c.mode == PaceMode::balanced) LOG_I("ai pace: balanced (equalised to Melbourne/Suzuka benchmark)");
         else if (c.mode == PaceMode::fast) LOG_I("ai pace: fast (raised across all tracks)");
         else if (c.mode == PaceMode::custom) LOG_I("ai pace: custom corner multiplier %.3fx", c.custom_mult);
+        if (std::fabs(c.pace_scale - 1.0f) > 0.001f)
+            LOG_I("ai pace: fine-tune scale %.0f%% (%.3fx)", c.pace_scale * 100.0f, c.pace_scale);
         return c;
     }();
     return cfg;
@@ -186,7 +200,15 @@ void apply_track_pace(u32 track_data, const PaceConfig& cfg) {
     const char* track_name = "custom";
     float g_slow = 3.00f, g_fast = 3.45f, max_boost = 1.12f, corner_mul = 1.00f;
 
-    if (cfg.mode == PaceMode::balanced) {
+    const bool has_scale = std::fabs(cfg.pace_scale - 1.0f) > 0.001f;
+    if (cfg.mode == PaceMode::original) {
+        for (const auto& t : kBalancedTracks)
+            if (t.spline_len == n_pts) { track_name = t.name; break; }
+        g_slow = 0.0f;
+        g_fast = 0.0f;
+        max_boost = 1.0f;
+        corner_mul = 1.0f;
+    } else if (cfg.mode == PaceMode::balanced) {
         bool matched = false;
         for (const auto& t : kBalancedTracks) {
             if (t.spline_len == n_pts) {
@@ -199,7 +221,7 @@ void apply_track_pace(u32 track_data, const PaceConfig& cfg) {
                 break;
             }
         }
-        if (matched && g_slow <= 0.0f && corner_mul == 1.0f) {
+        if (matched && g_slow <= 0.0f && corner_mul == 1.0f && !has_scale) {
             LOG_I("ai pace: %s (%um) kept at benchmark (1.00x)", track_name, n_pts);
             return;
         }
@@ -264,6 +286,7 @@ void apply_track_pace(u32 track_data, const PaceConfig& cfg) {
             boost = 1.0;
             LOG_I("ai pace: Sepang final slow corner retains native targets (point %d, %.1f m/s)", start_point, sc);
         }
+        if (has_scale) boost *= (double)cfg.pace_scale;
         const float new_sc = std::clamp((float)((double)sc * boost), 5.0f, 85.0f);
         const float ratio = new_sc / sc;
         if (std::fabs(ratio - 1.0f) > 0.001f) {
@@ -320,6 +343,10 @@ void scale_faketimes(PPUContext& c, u32 fkt_obj, u32 track_info, const PaceConfi
     } else if (cfg.mode == PaceMode::custom) {
         // Corner speed multiplier m moves lap time roughly by 1 / (1 + 0.55 * (m - 1))
         scale = std::clamp(1.0f / (1.0f + 0.55f * (cfg.custom_mult - 1.0f)), 0.85f, 1.20f);
+    }
+    if (std::fabs(cfg.pace_scale - 1.0f) > 0.001f) {
+        const float fkt_adj = std::clamp(1.0f / (1.0f + 0.55f * (cfg.pace_scale - 1.0f)), 0.85f, 1.20f);
+        scale = std::clamp(scale * fkt_adj, 0.85f, 1.20f);
     }
     if (std::fabs(scale - 1.0f) < 0.001f) {
         g_fkt_scales[fkt_obj] = 1.0f;
@@ -800,7 +827,7 @@ bool track_ai_speeds_hook(PPUContext& c) {
     inside = true;
     sub_001D5F50(c);
     inside = false;
-    if (cfg.mode != PaceMode::original) apply_track_pace(track_data, cfg);
+    if (cfg.active()) apply_track_pace(track_data, cfg);
     cache_track_ref_speeds(track_data);
     return true;
 }
@@ -810,7 +837,7 @@ bool track_ai_speeds_hook(PPUContext& c) {
 bool ai_faketimes_hook(PPUContext& c) {
     static thread_local bool inside = false;
     const PaceConfig cfg = pace_config();
-    if (inside || cfg.mode == PaceMode::original) return false;
+    if (inside || !cfg.active()) return false;
     const u32 fkt_obj = (u32)c.r[3];
     const u32 track_info = (u32)c.r[4];
     inside = true;
@@ -828,7 +855,7 @@ bool ai_faketimes_hook(PPUContext& c) {
 bool career_trial_target_hook(PPUContext& c) {
     static thread_local bool inside = false;
     const PaceConfig cfg = pace_config();
-    if (inside || cfg.mode == PaceMode::original) return false;
+    if (inside || !cfg.active()) return false;
 
     const u32 out_ptr = (u32)c.r[3];
     const u32 trial_session = (u32)c.r[4];

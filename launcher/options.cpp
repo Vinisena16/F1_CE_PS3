@@ -197,6 +197,20 @@ std::vector<Option> make_options() {
                        "Balances weak AI circuits (Magny-Cours, Bahrain, Hungary, Nürburgring, etc.) up to the Melbourne "
                        "and Suzuka Hard-AI benchmark by lifting under-baked corner speeds in each track's speed table. "
                        "Fast: raises AI cornering pace across every track."));
+    v.push_back(choice(AI, "AI pace scale", "F1CE_AI_PACE_SCALE",
+                       {{"95% (-5% slower)", "0.95"},
+                        {"96% (-4%)", "0.96"},
+                        {"97% (-3%)", "0.97"},
+                        {"98% (-2%)", "0.98"},
+                        {"99% (-1%)", "0.99"},
+                        {"100% (Default)", nullptr},
+                        {"101% (+1%)", "1.01"},
+                        {"102% (+2%)", "1.02"},
+                        {"103% (+3%)", "1.03"},
+                        {"104% (+4%)", "1.04"},
+                        {"105% (+5% faster)", "1.05"}}, 5,
+                       "Fine-tunes AI cornering speed and simulated practice/qualifying times by a fixed percentage on "
+                       "top of Original, Balanced, or Fast AI pace. 100% leaves the selected pace mode unchanged."));
     v.push_back(choice(AI, "AI wet pace", "F1CE_AI_WET_DROP",
                        {{"Original (PS3, -17%)", nullptr},
                         {"Realistic (-20%)", "0.20"},
