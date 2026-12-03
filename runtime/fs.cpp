@@ -108,12 +108,14 @@ s32 open(const std::string& path, s32 flags, u32 fd_out) {
             host = repl;
             hp = stdfs::u8path(host);
         }
-        if (std::shared_ptr<mods::VirtualFile> vf = mods::open_wad(host)) {
+        std::shared_ptr<mods::VirtualFile> vf = mods::open_wad(host);
+        if (!vf && repl.empty()) vf = mods::open_patched(host);   // (a file the pack replaces whole: no patches)
+        if (vf) {
             std::lock_guard lk(g_fs_mutex);
             u32 fd = g_next_fd++;
             g_files[fd] = {nullptr, path, std::move(vf)};
             st32(fd_out, fd);
-            LOG_I("fs open: %s flags=%x -> fd %u (mod pack archive)", path.c_str(), flags, fd);
+            LOG_I("fs open: %s flags=%x -> fd %u (mod pack)", path.c_str(), flags, fd);
             return CELL_OK;
         }
     }

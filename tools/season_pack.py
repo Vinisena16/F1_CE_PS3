@@ -12,6 +12,11 @@ the runtime overrides (runtime/mods.cpp). The original game files are only read.
                                                                             an older pack
   python -I tools/season_pack.py steering <USRDIR> <MODS/pack> [--models]   adds STEERING/ to an older pack (or
                                                                             its models)
+  python -I tools/season_pack.py garage <USRDIR> <MODS/pack>         adds the pit garage pictures to an older pack
+  python -I tools/season_pack.py helmetmodels <USRDIR> <MODS/pack>   adds HELMETS/ (the helmet shape models) to a pack
+                                                                     made without --models
+  python -I tools/season_pack.py share <USRDIR> <MODS/pack> <out.zip>  builds, then zips only what the game needs to run
+                                                                     the pack (to give to other players)
 
 template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton, ...)
   pack.ini                          name and description shown by the launcher / Content Manager
@@ -82,6 +87,8 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     of the exported swdisplay.png (shift lights in the top 32 rows)
   STEERING/LCDDisplaySource.png     the live display's digits and symbols (white on transparent)
   CREW/<team>/*.png                 pit crew overalls and textures
+  CREW/<team>/Garage_*.png          the team's parts of the pit garage sheets (garage logo boards, pit canopy),
+  CREW/Shared/Garage_*.png          the parts of no team; template.json "garage": the sheet and the part's box
   COUNTRIES/<country>/*.png         flag, driver select picture (used for custom drivers)
   UI/<path>.png                     the other menu, HUD and TV overlay images whose paths are known
   template.json                     what each editable file replaces, where the game uses it ("used_in": the race
@@ -112,16 +119,24 @@ same name used as it is, i.e. upside down; any size, encoded in the original's f
   DATABASE/offline.wad/dynamics.bin                       (likewise)
   DATABASE/stream.wad/Animations/Frontend/DriverSelect/   a changed abbreviation's garage figure (the original
                                                           driver's model and animations under the new name)
+  PATCHES/patches.txt, PATCHES/*.gtf                      the garage sheets with the edited parts and where each
+                                                          copy is in the track scenes (GARAGE_PARTS below)
 Files built earlier that no longer differ are removed, so reverting an edit restores the original.
 Model files at their template places that template.json does not list (a pack made without --models, the models
 copied in from another pack) are always imported: an unedited export changes nothing.
+Parts deleted from an edited model file stay as they were in the game, unless pack.ini has [build]
+remove_deleted_parts=1 (the Content Manager's "Deleted parts" switch): then each part the file was exported with and
+no longer has gets an empty placeholder (sg.import_meshes remove_missing: drawn as nothing), so bolts and details can
+simply be deleted in Blender.
 Season packs made before the specular maps were named get the roles and the _reflection.png files on their next build
 (and those made before 2026-11-30 the new masks of the liveries without a reflection map).
 """
 import concurrent.futures
+import configparser
 import functools
 import hashlib
 import json
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -214,6 +229,53 @@ STEERING_MODELS.update({team: [('offline.wad', f'Animations/Driver/Classics/{f}/
                                         ('WilliamsFW06', 'WilliamsFW06'), ('Alfa158', 'AlfaRomeo158')]})
 STEERING_MODELS['WilliamsFW18'].append(('offline.wad', f'{_BODY}WilliamsFw18Dash.sg', 'WilliamsFW18_Dash'))
 SW_DISPLAY = 'swdisplay'
+# pit garages: the garage logo boards and the pit canopies are sheets the teams share, embedded in the scenes of every
+# track, which the game reads as loose files (USRDIR/tracks/<track>/<track>_normal.sg, _lod.sg and the Time Trial
+# _timetest.sg, _timetest_lod.sg; the <track>.wad archives hold copies it never opens). The lod copies are smaller,
+# Monaco's canopies too. Each team's part of a sheet is a pack PNG cut from the standard copy (GARAGE_SOURCE):
+# CREW/<team>/Garage_*.png, CREW/Shared/ the parts of no team. Build pastes the edited parts into every copy of their
+# sheet (scaled to it) and writes the sheets with the places of the copies (PATCHES/, runtime/mods.cpp): a scene is
+# ~70 MB, 80 of them would not fit a pack. Boxes: left, top, right, bottom as fractions of the upright sheet.
+GARAGE_SOURCE = 'tracks/silverstone/silverstone_normal.sg'
+GARAGE_PARTS = {
+    'CREW/Renault/Garage_Canopy': ('ol_canopy_combined01_cs', (0, 0, .25, .5), 'Pit canopy'),
+    'CREW/Renault/Garage_Logos': ('garage_int_logos1_cb', (0, 0, .5, .5), 'Garage logo boards'),
+    'CREW/McLaren/Garage_Canopy': ('ol_canopy_combined02_cs', (.305, 0, .5, 1), 'Pit canopy'),
+    'CREW/McLaren/Garage_Logos': ('garage_int_logos1_cb', (.5, 0, 1, .5), 'Garage logo boards'),
+    'CREW/Ferrari/Garage_Canopy': ('ol_canopy_combined01_cs', (.25, 0, .5, .5), 'Pit canopy'),
+    'CREW/Ferrari/Garage_Logos': ('garage_int_logos1_cb', (0, .5, .5, 1), 'Garage logo boards'),
+    'CREW/Toyota/Garage_Canopy': ('ol_canopy_combined02_cs', (.725, 0, 1, 1), 'Pit canopy'),
+    'CREW/Toyota/Garage_Logos': ('garage_int_logos1_cb', (.5, .5, 1, 1), 'Garage logo boards'),
+    'CREW/Williams/Garage_Canopy': ('ol_canopy_combined01_cs', (.5, 0, .75, .5), 'Pit canopy'),
+    'CREW/Williams/Garage_Logos': ('garage_int_logos2_cb', (0, 0, .5, .5), 'Garage logo boards'),
+    'CREW/Honda/Garage_Canopy': ('ol_canopy_combined01_cs', (.75, 0, 1, .5), 'Pit canopy'),
+    'CREW/Honda/Garage_Logos': ('garage_int_logos2_cb', (.5, 0, 1, .5), 'Garage logo boards'),
+    'CREW/RedBull/Garage_Canopy': ('ol_canopy_combined01_cs', (0, .5, .25, 1), 'Pit canopy'),
+    'CREW/RedBull/Garage_Logos': ('garage_int_logos2_cb', (0, .5, .5, .75), 'Garage logo board'),
+    'CREW/BMW/Garage_Canopy': ('ol_canopy_combined01_cs', (.5, .5, .75, 1), 'Pit canopy'),
+    'CREW/BMW/Garage_Logos': ('garage_int_logos2_cb', (.5, .5, 1, .75), 'Garage logo boards'),
+    'CREW/Midland/Garage_Canopy': ('ol_canopy_combined03_co', (.25, 0, .5, 1), 'Pit canopy (logo in the alpha)'),
+    'CREW/Midland/Garage_Logos': ('garage_int_logos2_cb', (0, .75, .5, 1), 'Garage sponsor board'),
+    'CREW/ToroRosso/Garage_Canopy': ('ol_canopy_combined01_cs', (.25, .5, .5, 1), 'Pit canopy'),
+    'CREW/ToroRosso/Garage_Canopy2': ('ol_canopy_combined03_co', (0, 0, .25, 1), 'Pit canopy wall'),
+    'CREW/ToroRosso/Garage_Logos': ('garage_int_logos3_cb', (0, 0, 1, 1), 'Garage logo board'),
+    'CREW/SuperAguri/Garage_Canopy': ('ol_canopy_combined01_cs', (.75, .5, 1, 1), 'Pit canopy'),
+    'CREW/SuperAguri/Garage_Canopy2': ('ol_canopy_combined03_co', (.875, 0, 1, 1), 'Pit canopy wall'),
+    'CREW/SuperAguri/Garage_Logos': ('garage_int_logos2_cb', (.5, .75, 1, 1), 'Garage sponsor board'),
+    'CREW/Shared/Garage_Canopy_Grille': ('ol_canopy_combined02_cs', (0, 0, .305, 1), 'Pit canopy grille'),
+    'CREW/Shared/Garage_Canopy_Dark': ('ol_canopy_combined02_cs', (.5, 0, .725, 1), 'Pit canopy panels'),
+    'CREW/Shared/Garage_Canopy_Boards': ('ol_canopy_combined03_co', (.5, 0, .875, 1), 'Pit canopy boards (Grand Prix, '
+                                                                                       'Bridgestone)'),
+    'CREW/Shared/Garage_Boards': ('garage_int_boards_ca', (0, 0, 1, 1), 'Garage colour panels'),
+    'CREW/Shared/Garage_Monitors': ('ol_canopy_monitors_cs', (0, 0, 1, 1), 'Pit canopy monitors'),
+}
+GARAGE_SHEETS = sorted({s for s, _, _ in GARAGE_PARTS.values()})
+
+
+def garage_colour_only(sheet):
+    """The _cs sheets keep the specular mask in their alpha (not a transparency): their parts are opaque PNGs and
+    build keeps the sheet's own alpha (the shine) under the edited colour."""
+    return sheet.endswith('_cs')
 POINTS_TXT = '''# Points of 1st, 2nd, 3rd ... (up to 22 places; places not listed score nothing). The game reads this file
 # itself when the season pack is selected; the original system is 10 8 6 5 4 3 2 1. Example (2010): 25 18 15 12 10 8 6 4 2 1
 10 8 6 5 4 3 2 1
@@ -657,6 +719,11 @@ class Game:
         """Archives that have an entry of this path."""
         return [a for a in ARCHIVES if wad.name_hash(path) in self.wads[a].by_hash]
 
+    def track_scenes(self):
+        """The loose track scenes (USRDIR-relative, as the game names them), the racing lines left out."""
+        return sorted(f.relative_to(self.usrdir).as_posix() for f in self.usrdir.glob('tracks/*/*.sg')
+                      if not f.stem.lower().endswith('_racingline'))
+
 
 def unpack_entry(job):
     """Game.preload worker: one archive entry, unpacked."""
@@ -818,6 +885,27 @@ def write_upright_png(job):
     gtf.write_png(png, w, h, gtf.flip_rows(w, h, px))
 
 
+def pack_option(pack, section, key, default=''):
+    """A value of the pack's pack.ini."""
+    ini = configparser.ConfigParser(interpolation=None)
+    try:
+        ini.read(Path(pack) / 'pack.ini', encoding='utf-8')
+    except configparser.Error:
+        return default
+    return ini.get(section, key, fallback=default)
+
+
+def model_scope(rel):
+    """The node names a model file was exported with (sg --only), for remove_missing: True = the whole model."""
+    p = Path(rel)
+    if p.parts[0] == 'CARS':
+        return {p.stem.rsplit('_', 1)[1]} if p.stem.rsplit('_', 1)[-1] in CAR_LODS[1:] else {'lod0'}
+    for _, _, stem, only in WHEEL_MODELS:
+        if rel.rsplit('.', 1)[0] == stem:
+            return set(only) if only else True
+    return True
+
+
 def group_of(rel):
     """Folder of the pack the built files of an editable file go to (CARS/Honda, DRIVERS/jbutton, UI, Player05)."""
     p = Path(rel).parts
@@ -881,6 +969,7 @@ def cmd_template(usrdir, pack, models):
     log(f'{len(found)} steering wheel textures')
     manifest = {'files': {}, 'built': [], 'teams': team_roles, 'specular_maps': True}
     write_images(pack, sources, game, manifest)
+    log(f'{write_garage(game, pack, manifest)} pit garage pictures (team parts of the shared garage sheets)')
     if gltf_jobs:
         log('Exporting glTF models (both UV sets, for Blender)')
     # the glTF files use the pack's PNGs themselves: written after them
@@ -1136,6 +1225,249 @@ def cmd_wheelmodels(usrdir, pack):
     (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
 
 
+SHARE_README = '''{name}: an F1 CE season pack.
+
+Install: put the "{name}" folder into the MODS folder next to the launcher (MODS/{name}/), then choose it in the
+launcher: General > Mods > Season pack.
+
+This copy holds only the files the game reads (the built game files, the database, the points system); the Content
+Manager's editable pictures and 3D models are not in it.
+'''
+
+
+def share_files(pack):
+    """The files of a built pack the game and the launcher read (runtime/mods.cpp, launcher/options.cpp): everything
+    under an archive (*.wad) or USRDIR marker folder, DATABASE/points.txt and grid.txt, PATCHES/, the database the
+    launcher's Quick Race driver list reads, and pack.ini: [pack relative paths]."""
+    pack = Path(pack)
+    keep = {'pack.ini', 'DATABASE/points.txt', 'DATABASE/grid.txt', 'DATABASE/entities.json'}
+    out = []
+    for f in sorted(pack.rglob('*')):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(pack).as_posix()
+        parts = rel.split('/')
+        if (rel in keep or parts[0] == 'PATCHES' or
+                any(p.lower().endswith('.wad') or p.lower() == 'usrdir' for p in parts[:-1])):
+            out.append(rel)
+    return out
+
+
+def cmd_share(usrdir, pack, out_zip):
+    """Builds the pack, then writes a zip of what the game needs to run it (share_files) under a folder of the pack's
+    name, with a short README: the pack to give to other players."""
+    import zipfile
+    pack = Path(pack)
+    if build_rc := cmd_build(usrdir, pack):
+        print('the pack could not be built: no zip written')
+        return build_rc
+    files = share_files(pack)
+    if not any('.wad/' in f.lower() or f.startswith('PATCHES/') for f in files):
+        print('NOTE: nothing in this pack changes the game files yet (no edits built): the zip holds only the database')
+    name = pack.name
+    out_zip = Path(out_zip)
+    tmp = out_zip.with_name(out_zip.name + '.part')
+    total = sum((pack / f).stat().st_size for f in files)
+    done = 0
+    with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr(f'{name}/README.txt', SHARE_README.format(name=name))
+        for i, rel in enumerate(files):
+            z.write(pack / rel, f'{name}/{rel}')
+            done += (pack / rel).stat().st_size
+            if i % 10 == 0 or i + 1 == len(files):
+                progress(done // 1024, max(1, total // 1024), f'zipping {rel}')
+    tmp.replace(out_zip)
+    print(f'{out_zip}: {len(files)} files of the pack ({total / 1e6:.1f} MB, '
+          f'{out_zip.stat().st_size / 1e6:.1f} MB zipped): extract it into MODS/')
+    return 0
+
+
+def cmd_helmetmodels(usrdir, pack):
+    """Adds the helmet shape models (HELMETS/<shape>/, as template --models writes them) a season pack lacks; files
+    already there are kept."""
+    game = Game(usrdir)
+    pack = Path(pack)
+    manifest = json.loads((pack / 'template.json').read_text())
+    if 'teams' not in manifest:
+        raise SystemExit(f'{pack}: not a season pack')
+    known = manifest.setdefault('models', {})
+    for archive, path in HELMET_MODELS:
+        stem = helmet_stem(path)
+        rel = f'HELMETS/{stem}/{stem}'
+        if game.scene(archive, path) is None or any((pack / f'{rel}{ext}').exists() for ext in ('.obj', '.glb')):
+            continue
+        (pack / rel).parent.mkdir(parents=True, exist_ok=True)
+        sg.cmd_obj(game.scene(archive, path), pack / f'{rel}.obj')
+        sg.cmd_gltf(game.scene(archive, path), pack / f'{rel}.glb')
+        for ext in ('.obj', '.glb'):
+            known[f'{rel}{ext}'] = {'sha1': sha1(pack / f'{rel}{ext}'), 'target': [archive, path]}
+        print(f'{pack / rel}: written')
+    (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
+
+
+def garage_sheet_copies(data):
+    """The garage sheets embedded in a track scene: {sheet: [(offset, length)]} of each complete GTF copy (a texture
+    node: its source path, then u32 kind, u32 length and the GTF)."""
+    out = {}
+    lo = data.lower()
+    for sheet in GARAGE_SHEETS:
+        name = f'/{sheet}.gtf'.encode()
+        at = lo.find(name)
+        while at >= 0:
+            i = data.find(b'\x00\x09\x07', at + len(name), at + len(name) + 32)
+            if i >= 4:
+                n = struct.unpack_from('>I', data, i - 4)[0]
+                try:
+                    gtf.Gtf(data[i:i + n])
+                    out.setdefault(sheet, []).append((i, n))
+                except ValueError:
+                    pass
+            at = lo.find(name, at + len(name))
+    return out
+
+
+def upright_rgba(raw):
+    """(w, h, upright RGBA) of a GTF's top level."""
+    w, h, px = gtf.decode_level(gtf.Gtf(raw), 0)
+    return w, h, gtf.flip_rows(w, h, px)
+
+
+def box_pixels(box, w, h):
+    """A GARAGE_PARTS box in pixels of a w x h sheet: (x0, y0, x1, y1)."""
+    return round(box[0] * w), round(box[1] * h), round(box[2] * w), round(box[3] * h)
+
+
+def crop_rgba(w, px, x0, y0, x1, y1):
+    return b''.join(px[(y * w + x0) * 4:(y * w + x1) * 4] for y in range(y0, y1))
+
+
+def resize_rgba(w, h, px, nw, nh):
+    """RGBA scaled to nw x nh: halved with a box filter while at least twice too big, then bilinear."""
+    while w >= 2 * nw and h >= 2 * nh and (w, h) != (nw, nh):
+        w, h, px = gtf.mip_chain(w, h, px)[1]
+    if (w, h) == (nw, nh):
+        return px
+    out = bytearray(nw * nh * 4)
+    for y in range(nh):
+        fy = min(h - 1.0, max(0.0, (y + 0.5) * h / nh - 0.5))
+        y0 = int(fy)
+        y1, ty = min(h - 1, y0 + 1), fy - y0
+        for x in range(nw):
+            fx = min(w - 1.0, max(0.0, (x + 0.5) * w / nw - 0.5))
+            x0 = int(fx)
+            x1, tx = min(w - 1, x0 + 1), fx - x0
+            a, b, c, d = (y0 * w + x0) * 4, (y0 * w + x1) * 4, (y1 * w + x0) * 4, (y1 * w + x1) * 4
+            o = (y * nw + x) * 4
+            for k in range(4):
+                top = px[a + k] + (px[b + k] - px[a + k]) * tx
+                bot = px[c + k] + (px[d + k] - px[c + k]) * tx
+                out[o + k] = int(top + (bot - top) * ty + 0.5)
+    return bytes(out)
+
+
+def write_garage(game, pack, manifest):
+    """Writes the garage parts (GARAGE_PARTS) a pack lacks, cut from the standard copy of their sheets; returns how
+    many were written."""
+    todo = {rel: part for rel, part in GARAGE_PARTS.items() if f'{rel}.png' not in manifest['files']}
+    if not todo:
+        return 0
+    data = (game.usrdir / GARAGE_SOURCE).read_bytes()
+    copies = garage_sheet_copies(data)
+    sheets = {}
+    for rel, (sheet, box, title) in sorted(todo.items()):
+        if sheet not in copies:
+            log(f'{rel}: no {sheet} in {GARAGE_SOURCE}, skipped')
+            continue
+        if sheet not in sheets:
+            i, n = copies[sheet][0]
+            sheets[sheet] = upright_rgba(data[i:i + n])
+        w, h, px = sheets[sheet]
+        x0, y0, x1, y1 = box_pixels(box, w, h)
+        png = pack / f'{rel}.png'
+        png.parent.mkdir(parents=True, exist_ok=True)
+        part = crop_rgba(w, px, x0, y0, x1, y1)
+        if garage_colour_only(sheet):
+            part = bytearray(part)
+            part[3::4] = bytes([255]) * (len(part) // 4)
+        gtf.write_png(str(png), x1 - x0, y1 - y0, bytes(part))
+        manifest['files'][f'{rel}.png'] = {'sha1': sha1(png), 'targets': [], 'used_in': ['race'],
+                                           'garage': {'sheet': sheet, 'box': list(box), 'title': title}}
+    return len(todo)
+
+
+def cmd_garage(usrdir, pack):
+    """Adds the pit garage parts (CREW/<team>/Garage_*.png, CREW/Shared/) to a season pack made before them."""
+    game = Game(usrdir)
+    pack = Path(pack)
+    manifest = json.loads((pack / 'template.json').read_text())
+    if 'teams' not in manifest:
+        raise SystemExit(f'{pack}: not a season pack')
+    log(f'{write_garage(game, pack, manifest)} pit garage pictures added')
+    (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
+
+
+def compose_sheet(job):
+    """Process pool worker: (original GTF copy, sheet, [(box, edited part PNG path)]) -> the copy with the parts
+    pasted in (each scaled to its box; the colour only on a _cs sheet), encoded like the copy."""
+    raw, sheet, parts = job
+    w, h, px = upright_rgba(raw)
+    px = bytearray(px)
+    keep_alpha = garage_colour_only(sheet)
+    for box, png in parts:
+        x0, y0, x1, y1 = box_pixels(box, w, h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        pw, ph, ppx = gtf.read_png(png)
+        part = resize_rgba(pw, ph, ppx, x1 - x0, y1 - y0)
+        bw = (x1 - x0) * 4
+        for y in range(y0, y1):
+            row = bytearray(part[(y - y0) * bw:(y - y0 + 1) * bw])
+            if keep_alpha:
+                row[3::4] = px[(y * w + x0) * 4 + 3:(y * w + x1) * 4:4]
+            px[(y * w + x0) * 4:(y * w + x1) * 4] = row
+    out = gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, bytes(px)), gtf.Gtf(raw))
+    return out if len(out) == len(raw) else None
+
+
+def build_garage(game, pack, manifest, outputs):
+    """The edited garage parts pasted into every copy of their sheets in the track scenes: PATCHES/<sheet>_<id>.gtf
+    (one per different copy) and PATCHES/patches.txt (scene, offset of the copy, file) for runtime/mods.cpp."""
+    edited = {}         # sheet -> [(box, png)]
+    for rel, info in manifest['files'].items():
+        g = info.get('garage')
+        if g and (pack / rel).exists() and sha1(pack / rel) != info['sha1']:
+            edited.setdefault(g['sheet'], []).append((g['box'], str(pack / rel)))
+            print(f'{rel}: changed (pit garages of every track)')
+    if not edited:
+        return
+    scenes = game.track_scenes()
+    print(f'reading the garage sheets of {len(scenes)} track scenes...')
+    jobs, places = {}, []     # copy checksum -> compose job; (scene, offset, copy checksum)
+    for scene in scenes:
+        data = (game.usrdir / scene).read_bytes()
+        for sheet, copies in garage_sheet_copies(data).items():
+            if sheet not in edited:
+                continue
+            for i, n in copies:
+                raw = data[i:i + n]
+                key = hashlib.sha1(raw).hexdigest()[:10]
+                jobs.setdefault(key, (sheet, (raw, sheet, edited[sheet])))
+                places.append((scene, i, key))
+    print(f'encoding {len(jobs)} garage sheet copies...')
+    with concurrent.futures.ProcessPoolExecutor() as pool:
+        encoded = dict(zip(jobs, pool.map(compose_sheet, [j for _, j in jobs.values()])))
+    lines = ['# garage sheets pasted into the track scenes (season_pack.py build): scene, offset of the embedded GTF, '
+             'file in PATCHES/']
+    for scene, offset, key in places:
+        if encoded[key] is None:
+            print(f'WARNING: {scene}: {jobs[key][0]} could not be encoded at the size of the original, left as is')
+            continue
+        name = f'{jobs[key][0]}_{key}.gtf'
+        outputs[f'PATCHES/{name}'] = encoded[key]
+        lines.append(f'{scene} {offset:#x} {name}')
+    outputs['PATCHES/patches.txt'] = ('\n'.join(lines) + '\n').encode()
+
+
 def finish_template(pack, manifest):
     if not (pack / 'pack.ini').exists():
         (pack / 'pack.ini').write_text(f'[pack]\nname={pack.name}\ndescription=\n', newline='\n')
@@ -1178,8 +1510,8 @@ def cmd_build(usrdir, pack):
     jobs = {}               # (pack path, format) -> encode_texture job
     placed = []             # (job key, group, archive, wad path, texture key or None for a standalone GTF)
     for rel, info in manifest['files'].items():
-        if info.get('alpha_of') or info.get('new_mask'):
-            continue        # merged into the map it was taken from / added to its material, below
+        if info.get('alpha_of') or info.get('new_mask') or info.get('garage'):
+            continue        # merged into the map it was taken from / added to its material / the garage sheets, below
         src = pack / rel
         dds = src.with_suffix('.dds')
         mrel = masks.get(rel)
@@ -1225,6 +1557,9 @@ def cmd_build(usrdir, pack):
     # glTF first (it carries the decal UVs): an OBJ edited as well for the same file is ignored; the files of one
     # model (the car's detail levels) are applied one after the other
     done = set()
+    remove = pack_option(pack, 'build', 'remove_deleted_parts', '0').strip() == '1'
+    if remove and models:
+        print('deleted parts: removed in game (pack.ini remove_deleted_parts=1)')
     for rel, info in sorted(models.items(), key=lambda kv: not kv[0].endswith('.glb')):
         if not (pack / rel).exists() or sha1(pack / rel) == info['sha1']:
             continue
@@ -1242,13 +1577,15 @@ def cmd_build(usrdir, pack):
             src = (pack / rel).read_text(encoding='utf-8', errors='replace')
             load = lambda data, **kw: sg.import_obj(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
         race, names = imported.get((group, archive, path)) or game.get(archive, path), []
-        imported[(group, archive, path)] = load(race, log=lambda m: print('  ' + m), changed=names)
+        imported[(group, archive, path)] = load(race, log=lambda m: print('  ' + m), changed=names,
+                                                remove_missing=model_scope(rel) if remove else None)
         lod0 = {n for n in names if 'lod0' in n.split('.')}
         if path.endswith('/CarParts.sg') and lod0:
             # the garage model has the same lod0 parts: the same edits, placed by the race model's transforms
             for fe_archive, fe_path in garage_models(game, path.split('/')[1]):
                 fe = load(imported.get((group, fe_archive, fe_path)) or game.get(fe_archive, fe_path),
-                          log=lambda m: print(f'  {fe_path}: ' + m), ref=race, only=lod0)
+                          log=lambda m: print(f'  {fe_path}: ' + m), ref=race, only=lod0,
+                          remove_missing=True if remove else None)
                 if fe != game.get(fe_archive, fe_path):
                     imported[(group, fe_archive, fe_path)] = fe
     for fmt, group, archive, path, key in placed:
@@ -1274,6 +1611,7 @@ def cmd_build(usrdir, pack):
             data = sg.add_reflection_map(data, material, name, tex_path, tex, donor=race)
         outputs[f'{group}/{archive}/{path}'] = data
     generated = build_tyre_makers(game, pack, manifest.get('generated', {}), outputs)
+    build_garage(game, pack, manifest, outputs)
     db = pack / 'DATABASE' / 'entities.json'
     if db.exists() and sha1(db) != manifest.get('database'):
         ents = entities.parse(game.get('offline.wad', 'entities.bin'))
@@ -1384,6 +1722,12 @@ def main(argv):
         cmd_figures(argv[1], argv[2], '--models' in argv[3:])
     elif argv[0] == 'steering':
         cmd_steering(argv[1], argv[2], '--models' in argv[3:])
+    elif argv[0] == 'garage':
+        cmd_garage(argv[1], argv[2])
+    elif argv[0] == 'helmetmodels':
+        cmd_helmetmodels(argv[1], argv[2])
+    elif argv[0] == 'share' and len(argv) > 3:
+        return cmd_share(argv[1], argv[2], argv[3])
     elif argv[0] == 'tyremaker':
         like = argv[argv.index('--like') + 1] if '--like' in argv else 'Bridgestone'
         for f in new_tyre_maker(argv[1], argv[2], like):

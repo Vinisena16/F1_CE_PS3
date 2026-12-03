@@ -36,6 +36,7 @@ struct Option {
 std::vector<Option>& all();
 Option* find(const char* key);
 bool disabled(const Option& o);
+bool dark_theme();   // General > Theme (the launcher's own: "theme" in [options])
 
 // at start: the launcher's folder (the game's executable is there), the season packs and GPUs found
 void init(const std::string& exe_dir);

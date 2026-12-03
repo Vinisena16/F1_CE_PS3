@@ -1,0 +1,817 @@
+// The 3D model viewer: a car, a driver's helmet or a team's tyres as the pack's model files have them (the glTF that
+// season_pack.py exports, or the same file saved again by Blender), with the pack's textures, so an edit shows before
+// Build. When the OBJ next to the glTF is the newer file (Build imports that one), its geometry is shown with the
+// glTF's materials (matched by name; an OBJ has no decal UVs). Drawn on the CPU (a z-buffered rasterizer into a
+// streaming texture: no GPU code of its own, the same on every platform), again only when the view or a file changes;
+// once the view rests it is drawn again at twice the size and scaled down (smoother edges). Files are checked every
+// second and reloaded when they change.
+//   Car:    CARS/<team>/model/<team>.glb (the close car, lod0); the livery material layers the decal sheet
+//           (extras f1ce_decals) over the paint through the second UV set
+//   Helmet: HELMETS/Helmet<n>/Helmet<n>.glb + HELMETS/Vent<n>/Vent<n>.glb of the driver's helmet_model / helmet_vent,
+//           their Colour picture replaced by the driver's DRIVERS/<id>/Helmet/Colour.png
+//   Tyres:  WHEELS/model/Wheels.glb (lod0), the team's rim, sidewall (Blur0) and dry tread in place of the defaults
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <functional>
+
+#include "cm.h"
+#include "fs.h"
+#include "images.h"
+
+namespace cm {
+namespace {
+// ---------------------------------------------------------------- data
+struct Level { int w, h; std::vector<uint32_t> px; };   // RGBA (R in the low byte)
+struct Tex { std::vector<Level> levels; };
+struct Mat {
+    std::string name;
+    std::shared_ptr<Tex> base, decal;
+    uint32_t colour = 0xffb4b4b4;
+    bool blend = false, hidden = false;
+};
+struct Vtx { float p[3], n[3], uv0[2], uv1[2]; };
+struct Prim { int mat; std::vector<uint32_t> idx; };
+struct Model {
+    std::vector<Vtx> v;
+    std::vector<Prim> prims;
+    std::vector<Mat> mats;
+    float mn[3] = {1e9f, 1e9f, 1e9f}, mx[3] = {-1e9f, -1e9f, -1e9f};
+    size_t tris = 0;
+};
+
+std::shared_ptr<Tex> make_tex(const Pixels& p) {
+    auto t = std::make_shared<Tex>();
+    Level l{p.w, p.h, std::vector<uint32_t>((size_t)p.w * p.h)};
+    memcpy(l.px.data(), p.px.data(), l.px.size() * 4);
+    t->levels.push_back(std::move(l));
+    while (t->levels.back().w > 1 || t->levels.back().h > 1) {   // box-filtered mip chain
+        const Level& s = t->levels.back();
+        Level d{std::max(1, s.w / 2), std::max(1, s.h / 2), {}};
+        d.px.resize((size_t)d.w * d.h);
+        for (int y = 0; y < d.h; y++)
+            for (int x = 0; x < d.w; x++) {
+                const int x0 = std::min(s.w - 1, 2 * x), x1 = std::min(s.w - 1, 2 * x + 1);
+                const int y0 = std::min(s.h - 1, 2 * y), y1 = std::min(s.h - 1, 2 * y + 1);
+                const uint32_t a = s.px[(size_t)y0 * s.w + x0], b = s.px[(size_t)y0 * s.w + x1];
+                const uint32_t c = s.px[(size_t)y1 * s.w + x0], e = s.px[(size_t)y1 * s.w + x1];
+                uint32_t o = 0;
+                for (int k = 0; k < 32; k += 8)
+                    o |= (((a >> k & 255) + (b >> k & 255) + (c >> k & 255) + (e >> k & 255) + 2) >> 2) << k;
+                d.px[(size_t)y * d.w + x] = o;
+            }
+        t->levels.push_back(std::move(d));
+    }
+    return t;
+}
+
+std::shared_ptr<Tex> tex_file(const std::string& path) {
+    if (path.empty() || !exists(path)) return nullptr;
+    auto px = images::pixels(path);
+    return px ? make_tex(*px) : nullptr;
+}
+
+std::shared_ptr<Tex> tex_memory(const unsigned char* data, size_t n) {
+    SDL_Surface* s = SDL_LoadPNG_IO(SDL_IOFromConstMem(data, n), true);
+    if (!s) return nullptr;
+    SDL_Surface* c = SDL_ConvertSurface(s, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(s);
+    if (!c) return nullptr;
+    Pixels p;
+    p.w = c->w;
+    p.h = c->h;
+    p.px.resize((size_t)c->w * c->h * 4);
+    for (int y = 0; y < c->h; y++) memcpy(&p.px[(size_t)y * c->w * 4], (const unsigned char*)c->pixels + (size_t)y * c->pitch, (size_t)c->w * 4);
+    SDL_DestroySurface(c);
+    return make_tex(p);
+}
+
+// a material name as the OBJ export writes it (sg.py safe(): other characters become _), lower case
+std::string key_of(const std::string& name) {
+    std::string k;
+    for (char ch : name) k += std::isalnum((unsigned char)ch) ? (char)std::tolower((unsigned char)ch) : '_';
+    return k;
+}
+
+// ---------------------------------------------------------------- matrices (row vectors: p' = p * M, M[r * 4 + c])
+using M4 = std::array<float, 16>;
+M4 identity() { return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; }
+M4 mul(const M4& a, const M4& b) {
+    M4 o{};
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            for (int k = 0; k < 4; k++) o[r * 4 + c] += a[r * 4 + k] * b[k * 4 + c];
+    return o;
+}
+// a glTF node's local matrix (glTF: column vectors, column-major; the transpose is the row-vector matrix)
+M4 local_matrix(const Json& node) {
+    M4 m = identity();
+    if (const Json* mt = node.get("matrix"); mt && mt->a.size() == 16) {
+        for (int i = 0; i < 16; i++) m[i] = (float)mt->a[i].num();   // column-major = row-vector rows
+        return m;
+    }
+    float t[3] = {0, 0, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1};
+    if (const Json* a = node.get("translation")) for (int i = 0; i < 3 && i < (int)a->a.size(); i++) t[i] = (float)a->a[i].num();
+    if (const Json* a = node.get("rotation")) for (int i = 0; i < 4 && i < (int)a->a.size(); i++) q[i] = (float)a->a[i].num();
+    if (const Json* a = node.get("scale")) for (int i = 0; i < 3 && i < (int)a->a.size(); i++) s[i] = (float)a->a[i].num();
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float r[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)},
+                           {2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)},
+                           {2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)}};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) m[i * 4 + j] = r[i][j] * s[i];
+    m[12] = t[0], m[13] = t[1], m[14] = t[2];
+    return m;
+}
+void apply(const M4& m, const float* p, float* o) {
+    for (int c = 0; c < 3; c++) o[c] = p[0] * m[c] + p[1] * m[4 + c] + p[2] * m[8 + c] + m[12 + c];
+}
+// normals: by the inverse transpose of the 3x3 part (its cofactors), normalised
+void apply_normal(const M4& m, const float* n, float* o) {
+    auto at = [&](int r, int c) { return m[r * 4 + c]; };
+    float cof[3][3];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) {
+            const int r1 = (r + 1) % 3, r2 = (r + 2) % 3, c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+            cof[r][c] = at(r1, c1) * at(r2, c2) - at(r1, c2) * at(r2, c1);
+        }
+    for (int c = 0; c < 3; c++) o[c] = n[0] * cof[0][c] + n[1] * cof[1][c] + n[2] * cof[2][c];
+    const float l = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
+    if (l > 0) o[0] /= l, o[1] /= l, o[2] /= l;
+}
+
+// ---------------------------------------------------------------- glTF binary
+struct Glb {
+    Json doc;
+    std::string bin;
+    std::string dir;
+    // an accessor as floats (count x components; integer UVs normalised)
+    bool floats(int index, std::vector<float>& out, int& comps) const {
+        const Json* acc = doc.get("accessors");
+        if (!acc || index < 0 || index >= (int)acc->a.size()) return false;
+        const Json& a = acc->a[index];
+        const std::string type = a.str("type");
+        comps = type == "SCALAR" ? 1 : type == "VEC2" ? 2 : type == "VEC3" ? 3 : type == "VEC4" ? 4 : 0;
+        const int ct = (int)a.get("componentType")->num(), count = (int)a.get("count")->num();
+        const int size = ct == 5126 || ct == 5125 ? 4 : ct == 5123 || ct == 5122 ? 2 : 1;
+        const Json* bv = a.get("bufferView");
+        if (!comps || !bv) return false;
+        const Json& view = doc.get("bufferViews")->a[(int)bv->num()];
+        const size_t off = (size_t)(view.get("byteOffset") ? view.get("byteOffset")->num() : 0) +
+                           (size_t)(a.get("byteOffset") ? a.get("byteOffset")->num() : 0);
+        const size_t stride = view.get("byteStride") ? (size_t)view.get("byteStride")->num() : (size_t)size * comps;
+        const bool norm = a.get("normalized") && a.get("normalized")->b;
+        if (off + stride * (count ? count - 1 : 0) + (size_t)size * comps > bin.size()) return false;
+        out.resize((size_t)count * comps);
+        for (int i = 0; i < count; i++)
+            for (int c = 0; c < comps; c++) {
+                const unsigned char* p = (const unsigned char*)bin.data() + off + stride * i + (size_t)size * c;
+                float v;
+                switch (ct) {
+                    case 5126: memcpy(&v, p, 4); break;
+                    case 5125: { uint32_t u; memcpy(&u, p, 4); v = (float)u; break; }
+                    case 5123: { uint16_t u; memcpy(&u, p, 2); v = norm ? u / 65535.0f : u; break; }
+                    case 5122: { int16_t u; memcpy(&u, p, 2); v = norm ? std::max(u / 32767.0f, -1.0f) : u; break; }
+                    case 5121: v = norm ? p[0] / 255.0f : p[0]; break;
+                    default: v = norm ? std::max((signed char)p[0] / 127.0f, -1.0f) : (signed char)p[0];
+                }
+                out[(size_t)i * comps + c] = v;
+            }
+        return true;
+    }
+};
+
+bool read_glb(const std::string& path, Glb& g, std::string& err) {
+    std::string data;
+    if (!read_file(path, data) || data.size() < 20 || data.compare(0, 4, "glTF") != 0) {
+        err = "not a glTF binary file";
+        return false;
+    }
+    size_t p = 12;
+    while (p + 8 <= data.size()) {
+        uint32_t len, type;
+        memcpy(&len, &data[p], 4);
+        memcpy(&type, &data[p + 4], 4);
+        if (p + 8 + len > data.size()) break;
+        if (type == 0x4E4F534A && !parse(data.substr(p + 8, len), g.doc, &err)) return false;
+        if (type == 0x004E4942) g.bin = data.substr(p + 8, len);
+        p += 8 + ((len + 3) & ~3u);
+    }
+    g.dir = parent(path);
+    return g.doc.type == Json::OBJ;
+}
+
+// how a model's materials and parts are chosen (by kind): texture paths replacing the file's, parts left out
+struct Rules {
+    std::function<std::string(const std::string& material, const std::string& image)> base;   // "" = the file's
+    std::function<bool(const std::string& node_path)> skip;
+};
+
+std::shared_ptr<Tex> glb_image(const Glb& g, int texture_index) {
+    const Json* texs = g.doc.get("textures");
+    if (!texs || texture_index < 0 || texture_index >= (int)texs->a.size()) return nullptr;
+    const Json* src = texs->a[texture_index].get("source");
+    const Json* imgs = g.doc.get("images");
+    if (!src || !imgs || (int)src->num() >= (int)imgs->a.size()) return nullptr;
+    const Json& im = imgs->a[(int)src->num()];
+    if (!im.str("uri").empty()) return tex_file(join(g.dir, im.str("uri")));
+    if (const Json* bv = im.get("bufferView")) {
+        const Json& view = g.doc.get("bufferViews")->a[(int)bv->num()];
+        const size_t off = view.get("byteOffset") ? (size_t)view.get("byteOffset")->num() : 0, n = (size_t)view.get("byteLength")->num();
+        if (off + n <= g.bin.size()) return tex_memory((const unsigned char*)g.bin.data() + off, n);
+    }
+    return nullptr;
+}
+std::string glb_image_name(const Glb& g, int texture_index) {
+    const Json* texs = g.doc.get("textures");
+    const Json* imgs = g.doc.get("images");
+    if (!texs || !imgs || texture_index < 0 || texture_index >= (int)texs->a.size()) return {};
+    const Json* src = texs->a[texture_index].get("source");
+    if (!src || (int)src->num() >= (int)imgs->a.size()) return {};
+    const Json& im = imgs->a[(int)src->num()];
+    return !im.str("uri").empty() ? stem(im.str("uri")) : im.str("name");
+}
+
+// the materials of a glTF (with the rules' textures)
+void glb_materials(const Glb& g, const Rules& rules, Model& m, std::map<std::string, std::shared_ptr<Tex>>& cache) {
+    auto load = [&](const std::string& path) {
+        auto it = cache.find(path);
+        if (it != cache.end()) return it->second;
+        return cache[path] = tex_file(path);
+    };
+    if (const Json* mats = g.doc.get("materials"))
+        for (const Json& j : mats->a) {
+            Mat mt;
+            mt.name = j.str("name");
+            const std::string lo = lower(mt.name);
+            mt.hidden = lo.find("shadow") != std::string::npos;
+            mt.blend = j.str("alphaMode") == "BLEND";
+            int ti = -1;
+            if (const Json* pbr = j.get("pbrMetallicRoughness")) {
+                if (const Json* bt = pbr->get("baseColorTexture"); bt && bt->get("index")) ti = (int)bt->get("index")->num();
+                if (const Json* f = pbr->get("baseColorFactor"); f && f->a.size() >= 3) {
+                    uint32_t c = 0;
+                    for (int k = 0; k < 4; k++) c |= (uint32_t)std::clamp((k < (int)f->a.size() ? f->a[k].num() : 1.0) * 255.0, 0.0, 255.0) << (8 * k);
+                    mt.colour = c;
+                }
+            }
+            const std::string over = rules.base ? rules.base(mt.name, glb_image_name(g, ti)) : std::string();
+            if (!over.empty()) mt.base = load(over);
+            if (!mt.base && ti >= 0) mt.base = glb_image(g, ti);
+            if (const Json* ex = j.get("extras"); ex && !ex->str("f1ce_decals").empty()) mt.decal = load(join(g.dir, ex->str("f1ce_decals")));
+            if (!mt.base && ti < 0 && (lo.find("windscreen") != std::string::npos || lo.find("glass") != std::string::npos)) {
+                mt.colour = 0x8c37302a;   // tinted glass
+                mt.blend = true;
+            }
+            m.mats.push_back(std::move(mt));
+        }
+    if (m.mats.empty()) m.mats.push_back(Mat{});
+}
+
+void add_vertex(Model& m, const Vtx& v) {
+    m.v.push_back(v);
+    for (int k = 0; k < 3; k++) m.mn[k] = std::min(m.mn[k], v.p[k]), m.mx[k] = std::max(m.mx[k], v.p[k]);
+}
+
+// the meshes of a glTF, placed by the node tree
+bool glb_meshes(const Glb& g, const Rules& rules, Model& m, int mat_base) {
+    const Json* nodes = g.doc.get("nodes");
+    const Json* meshes = g.doc.get("meshes");
+    if (!nodes || !meshes) return false;
+    std::vector<int> roots;
+    const Json* scenes = g.doc.get("scenes");
+    const int sc = g.doc.get("scene") ? (int)g.doc.get("scene")->num() : 0;
+    if (scenes && sc < (int)scenes->a.size() && scenes->a[sc].get("nodes"))
+        for (const Json& n : scenes->a[sc].get("nodes")->a) roots.push_back((int)n.num());
+    std::function<void(int, const M4&, const std::string&, int)> visit = [&](int ni, const M4& parent_m, const std::string& path, int depth) {
+        if (ni < 0 || ni >= (int)nodes->a.size() || depth > 64) return;
+        const Json& node = nodes->a[ni];
+        const std::string p = path.empty() ? node.str("name") : path + "." + node.str("name");
+        if (rules.skip && rules.skip(lower(p))) return;
+        const M4 w = mul(local_matrix(node), parent_m);
+        if (const Json* mi = node.get("mesh"); mi && (int)mi->num() < (int)meshes->a.size())
+            for (const Json& pr : meshes->a[(int)mi->num()].get("primitives")->a) {
+                const Json* attrs = pr.get("attributes");
+                if (!attrs || !attrs->get("POSITION") || (pr.get("mode") && pr.get("mode")->num() != 4)) continue;
+                std::vector<float> pos, nrm, uv0, uv1, idx;
+                int cp = 0, cn = 0, cu = 0, cu1 = 0, ci = 0;
+                if (!g.floats((int)attrs->get("POSITION")->num(), pos, cp) || cp != 3) continue;
+                if (attrs->get("NORMAL")) g.floats((int)attrs->get("NORMAL")->num(), nrm, cn);
+                if (attrs->get("TEXCOORD_0")) g.floats((int)attrs->get("TEXCOORD_0")->num(), uv0, cu);
+                if (attrs->get("TEXCOORD_1")) g.floats((int)attrs->get("TEXCOORD_1")->num(), uv1, cu1);
+                const size_t nv = pos.size() / 3, base = m.v.size();
+                for (size_t i = 0; i < nv; i++) {
+                    Vtx v{};
+                    apply(w, &pos[i * 3], v.p);
+                    if (cn == 3 && nrm.size() >= (i + 1) * 3) apply_normal(w, &nrm[i * 3], v.n);
+                    if (cu == 2 && uv0.size() >= (i + 1) * 2) v.uv0[0] = uv0[i * 2], v.uv0[1] = uv0[i * 2 + 1];
+                    if (cu1 == 2 && uv1.size() >= (i + 1) * 2) v.uv1[0] = uv1[i * 2], v.uv1[1] = uv1[i * 2 + 1];
+                    add_vertex(m, v);
+                }
+                Prim prim{mat_base + (pr.get("material") ? (int)pr.get("material")->num() : 0), {}};
+                if (pr.get("indices") && g.floats((int)pr.get("indices")->num(), idx, ci)) {
+                    for (float f : idx) prim.idx.push_back((uint32_t)(base + (size_t)f));
+                } else {
+                    for (size_t i = 0; i < nv; i++) prim.idx.push_back((uint32_t)(base + i));
+                }
+                prim.idx.resize(prim.idx.size() / 3 * 3);
+                m.tris += prim.idx.size() / 3;
+                m.prims.push_back(std::move(prim));
+            }
+        if (const Json* ch = node.get("children"))
+            for (const Json& c : ch->a) visit((int)c.num(), w, p, depth + 1);
+    };
+    for (int r : roots) visit(r, identity(), "", 0);
+    return true;
+}
+
+// the geometry of an OBJ written by sg.py (world space already; object names = node paths) with the glTF's
+// materials matched by name
+bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_base, int mat_count) {
+    std::string text;
+    if (!read_file(path, text)) return false;
+    std::map<std::string, int> by_key;
+    for (int i = 0; i < mat_count; i++) by_key[key_of(m.mats[mat_base + i].name)] = mat_base + i;
+    std::vector<std::array<float, 3>> vp, vn;
+    std::vector<std::array<float, 2>> vt;
+    std::map<int, size_t> prim_of;   // material -> prim index (of this object)
+    int mat = mat_base;
+    bool skip = false;
+    size_t p = 0;
+    auto new_object = [&] { prim_of.clear(); };
+    while (p < text.size()) {
+        size_t e = text.find('\n', p);
+        if (e == std::string::npos) e = text.size();
+        const char* l = text.c_str() + p;
+        const size_t n = e - p;
+        p = e + 1;
+        if (n < 2) continue;
+        if (l[0] == 'v' && l[1] == ' ') { std::array<float, 3> a{}; sscanf(l + 2, "%f %f %f", &a[0], &a[1], &a[2]); vp.push_back(a); }
+        else if (l[0] == 'v' && l[1] == 'n') { std::array<float, 3> a{}; sscanf(l + 3, "%f %f %f", &a[0], &a[1], &a[2]); vn.push_back(a); }
+        else if (l[0] == 'v' && l[1] == 't') { std::array<float, 2> a{}; sscanf(l + 3, "%f %f", &a[0], &a[1]); vt.push_back(a); }
+        else if (l[0] == 'o' && l[1] == ' ') {
+            std::string name(l + 2, n - 2);
+            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
+            skip = rules.skip && rules.skip(lower(name));
+            new_object();
+        } else if (n > 7 && strncmp(l, "usemtl ", 7) == 0) {
+            std::string name(l + 7, n - 7);
+            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
+            auto it = by_key.find(key_of(name));
+            mat = it != by_key.end() ? it->second : mat_base;
+        } else if (l[0] == 'f' && l[1] == ' ' && !skip) {
+            std::vector<uint32_t> face;
+            const char* q = l + 2;
+            const char* end = l + n;
+            while (q < end) {
+                while (q < end && *q == ' ') q++;
+                if (q >= end || *q == '\r') break;
+                int a = 0, b = 0, c = 0;
+                a = (int)strtol(q, (char**)&q, 10);
+                if (*q == '/') { q++; if (*q != '/') b = (int)strtol(q, (char**)&q, 10); }
+                if (*q == '/') { q++; c = (int)strtol(q, (char**)&q, 10); }
+                while (q < end && *q != ' ') q++;
+                auto fix = [](int i, size_t size) { return i < 0 ? (int)size + i : i - 1; };
+                a = fix(a, vp.size()), b = b ? fix(b, vt.size()) : -1, c = c ? fix(c, vn.size()) : -1;
+                if (a < 0 || a >= (int)vp.size()) break;
+                Vtx v{};
+                memcpy(v.p, vp[a].data(), 12);
+                if (b >= 0 && b < (int)vt.size()) v.uv0[0] = vt[b][0], v.uv0[1] = 1 - vt[b][1];   // OBJ v up: glTF v down
+                if (c >= 0 && c < (int)vn.size()) memcpy(v.n, vn[c].data(), 12);
+                face.push_back((uint32_t)m.v.size());
+                add_vertex(m, v);
+            }
+            if (face.size() < 3) continue;
+            auto it = prim_of.find(mat);
+            if (it == prim_of.end()) {
+                it = prim_of.emplace(mat, m.prims.size()).first;
+                m.prims.push_back({mat, {}});
+            }
+            for (size_t k = 1; k + 1 < face.size(); k++) {
+                m.prims[it->second].idx.insert(m.prims[it->second].idx.end(), {face[0], face[k], face[k + 1]});
+                m.tris++;
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- the viewer's state
+struct Part { std::string glb, obj; };   // one model file (obj: used when newer than the glb)
+struct View {
+    bool on = false;
+    Model3D kind = Model3D::CAR;
+    std::string id, title, sub, error, note;
+    std::vector<Part> parts;
+    Rules rules;
+    std::vector<std::string> watched;   // files whose change reloads the model
+    std::vector<int64_t> stamps;
+    Uint64 checked = 0;
+    Model model;
+    bool loaded = false;
+    // camera
+    float yaw = 0.6f, pitch = 0.25f, dist = 0, tgt[3] = {0, 0, 0};
+    bool dirty = true, fine = false;
+    Uint64 moved = 0;
+    // the picture
+    SDL_Texture* tex = nullptr;
+    int tw = 0, th = 0;
+    std::vector<uint32_t> color, big;
+    std::vector<float> depth;
+};
+View g_mv;
+
+std::string newest(const Part& p) {
+    const bool g = exists(p.glb), o = !p.obj.empty() && exists(p.obj);
+    if (g && o) return mtime(p.obj) > mtime(p.glb) + 1 ? p.obj : p.glb;
+    return g ? p.glb : o ? p.obj : std::string();
+}
+
+void reset_camera() {
+    const Model& m = g_mv.model;
+    float r2 = 0;   // the bounding sphere, fitted to the view's height (and a margin per kind)
+    for (int k = 0; k < 3; k++) {
+        g_mv.tgt[k] = (m.mn[k] + m.mx[k]) / 2;
+        r2 += (m.mx[k] - m.mn[k]) * (m.mx[k] - m.mn[k]) / 4;
+    }
+    const float margin = g_mv.kind == Model3D::CAR ? 0.74f : g_mv.kind == Model3D::HELMET ? 1.0f : 0.8f;
+    g_mv.dist = std::max(0.05f, std::sqrt(r2) / std::tan(0.5f * 32.0f * 3.14159f / 180.0f) * margin);
+    g_mv.yaw = g_mv.kind == Model3D::HELMET ? 2.4f : 0.65f;
+    g_mv.pitch = 0.28f;
+    g_mv.dirty = true;
+}
+
+void load_model() {
+    View& v = g_mv;
+    v.model = Model{};
+    v.error.clear();
+    v.note.clear();
+    v.watched.clear();
+    std::map<std::string, std::shared_ptr<Tex>> cache;
+    for (const Part& part : v.parts) {
+        const std::string file = newest(part);
+        if (file.empty()) {
+            v.error = "No 3D model file " + pack_rel(part.glb) + " in this pack";
+            continue;
+        }
+        Glb g;
+        std::string err;
+        const int base = (int)v.model.mats.size();
+        if (exists(part.glb)) {
+            if (!read_glb(part.glb, g, err)) {
+                v.error = pack_rel(part.glb) + ": " + err;
+                continue;
+            }
+            glb_materials(g, v.rules, v.model, cache);
+            v.watched.push_back(part.glb);
+        } else {
+            v.model.mats.push_back(Mat{});
+        }
+        const int count = (int)v.model.mats.size() - base;
+        if (file == part.obj) {
+            obj_meshes(part.obj, v.rules, v.model, base, count);
+            v.note = "Showing the edited OBJ (newer than the glTF: Build imports it), with the glTF's materials";
+        } else {
+            glb_meshes(g, v.rules, v.model, base);
+        }
+        if (!part.obj.empty()) v.watched.push_back(part.obj);
+    }
+    for (const auto& [path, t] : cache) v.watched.push_back(path);
+    v.stamps.clear();
+    for (const std::string& f : v.watched) v.stamps.push_back(mtime(f));
+    v.loaded = true;
+    v.dirty = true;
+}
+
+// ---------------------------------------------------------------- drawing (CPU)
+struct SV { float x, y, iz, light; };
+// bilinear, wrapping (the parts' UVs go past 0..1)
+inline uint32_t sample(const Tex& t, int lv, float u, float v) {
+    const Level& l = t.levels[std::min(lv, (int)t.levels.size() - 1)];
+    const float fx = (u - std::floor(u)) * l.w - 0.5f, fy = (v - std::floor(v)) * l.h - 0.5f;
+    const int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+    const int wx = (int)((fx - x0) * 256), wy = (int)((fy - y0) * 256);
+    auto at = [&](int x, int y) { return l.px[(size_t)((y % l.h + l.h) % l.h) * l.w + (size_t)((x % l.w + l.w) % l.w)]; };
+    const uint32_t a = at(x0, y0), b = at(x0 + 1, y0), c = at(x0, y0 + 1), d = at(x0 + 1, y0 + 1);
+    uint32_t o = 0;
+    for (int k = 0; k < 32; k += 8) {
+        const int top = (int)(a >> k & 255) * (256 - wx) + (int)(b >> k & 255) * wx;
+        const int bot = (int)(c >> k & 255) * (256 - wx) + (int)(d >> k & 255) * wx;
+        o |= (uint32_t)((top * (256 - wy) + bot * wy) >> 16) << k;
+    }
+    return o;
+}
+inline uint32_t shade(uint32_t c, float k) {
+    const int r = std::min(255, (int)((c & 255) * k)), g = std::min(255, (int)((c >> 8 & 255) * k)), b = std::min(255, (int)((c >> 16 & 255) * k));
+    return (uint32_t)r | (uint32_t)g << 8 | (uint32_t)b << 16 | (c & 0xff000000u);
+}
+inline uint32_t mix(uint32_t dst, uint32_t src, int a) {   // src over dst, a 0..255
+    uint32_t o = 0xff000000u;
+    for (int k = 0; k < 24; k += 8) o |= (uint32_t)(((src >> k & 255) * a + (dst >> k & 255) * (255 - a) + 127) / 255) << k;
+    return o;
+}
+
+void render(int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb) {
+    const View& v = g_mv;
+    const Model& m = v.model;
+    col.assign((size_t)W * H, 0);
+    zb.assign((size_t)W * H, 0.0f);
+    // background: a vertical gradient in the theme's greys
+    const bool dark = dark_theme();
+    for (int y = 0; y < H; y++) {
+        const float t = (float)y / std::max(1, H - 1);
+        const int g = dark ? (int)(58 - 30 * t) : (int)(236 - 44 * t);
+        const uint32_t c = 0xff000000u | (uint32_t)g << 16 | (uint32_t)g << 8 | (uint32_t)g;
+        std::fill(col.begin() + (size_t)y * W, col.begin() + (size_t)(y + 1) * W, c);
+    }
+    // camera
+    const float cp = std::cos(v.pitch), sp = std::sin(v.pitch), cy = std::cos(v.yaw), sy = std::sin(v.yaw);
+    const float eye[3] = {v.tgt[0] + v.dist * cp * sy, v.tgt[1] + v.dist * sp, v.tgt[2] + v.dist * cp * cy};
+    const float f[3] = {-cp * sy, -sp, -cp * cy};
+    float r[3] = {f[1] * 0 - f[2] * 1, f[2] * 0 - f[0] * 0, f[0] * 1 - f[1] * 0};   // f x up
+    const float rl = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    for (float& c : r) c /= rl > 0 ? rl : 1;
+    const float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    const float focal = (H / 2.0f) / std::tan(0.5f * 32.0f * 3.14159f / 180.0f);
+    const float near_z = std::max(0.01f, v.dist * 0.02f);
+    // light from the camera's upper left, both faces lit
+    float L[3];
+    for (int k = 0; k < 3; k++) L[k] = -f[k] * 0.75f + u[k] * 0.5f - r[k] * 0.35f;
+    const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+    for (float& c : L) c /= ll;
+    std::vector<SV> sv(m.v.size());
+    std::vector<float> vz(m.v.size());
+    for (size_t i = 0; i < m.v.size(); i++) {
+        const Vtx& p = m.v[i];
+        const float d[3] = {p.p[0] - eye[0], p.p[1] - eye[1], p.p[2] - eye[2]};
+        const float x = d[0] * r[0] + d[1] * r[1] + d[2] * r[2], y = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+        const float z = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+        vz[i] = z;
+        const float iz = z > near_z ? 1.0f / z : 0.0f;
+        const float nl = std::fabs(p.n[0] * L[0] + p.n[1] * L[1] + p.n[2] * L[2]);
+        const bool has_n = p.n[0] != 0 || p.n[1] != 0 || p.n[2] != 0;
+        sv[i] = {W / 2.0f + x * iz * focal, H / 2.0f - y * iz * focal, iz, has_n ? 0.38f + 0.72f * nl : 0.85f};
+    }
+    struct Tri { uint32_t a, b, c; int mat; float z; };
+    std::vector<Tri> blended;
+    auto draw = [&](uint32_t ia, uint32_t ib, uint32_t ic, const Mat& mt, bool blend) {
+        const SV &A = sv[ia], &B = sv[ib], &C = sv[ic];
+        if (A.iz <= 0 || B.iz <= 0 || C.iz <= 0) return;   // crosses the near plane
+        const float area = (B.x - A.x) * (C.y - A.y) - (B.y - A.y) * (C.x - A.x);
+        if (std::fabs(area) < 1e-6f) return;
+        const int x0 = std::max(0, (int)std::floor(std::min({A.x, B.x, C.x}))), x1 = std::min(W - 1, (int)std::ceil(std::max({A.x, B.x, C.x})));
+        const int y0 = std::max(0, (int)std::floor(std::min({A.y, B.y, C.y}))), y1 = std::min(H - 1, (int)std::ceil(std::max({A.y, B.y, C.y})));
+        if (x0 > x1 || y0 > y1) return;
+        const Vtx &va = m.v[ia], &vb = m.v[ib], &vc = m.v[ic];
+        // mip level: texels per pixel over the triangle
+        auto level = [&](const Tex* t, const float* ua, const float* ub, const float* uc) {
+            if (!t) return 0;
+            const Level& l0 = t->levels[0];
+            const float ta = std::fabs((ub[0] - ua[0]) * (uc[1] - ua[1]) - (ub[1] - ua[1]) * (uc[0] - ua[0])) * l0.w * l0.h;
+            const float k = ta / std::fabs(area);
+            return k > 1 ? std::min((int)t->levels.size() - 1, (int)(0.5f * std::log2(k))) : 0;
+        };
+        const int lb = level(mt.base.get(), va.uv0, vb.uv0, vc.uv0), ld = level(mt.decal.get(), va.uv1, vb.uv1, vc.uv1);
+        const float inv = 1.0f / area;
+        for (int y = y0; y <= y1; y++) {
+            const float py = y + 0.5f;
+            for (int x = x0; x <= x1; x++) {
+                const float px = x + 0.5f;
+                float w0 = ((B.x - px) * (C.y - py) - (B.y - py) * (C.x - px)) * inv;
+                float w1 = ((C.x - px) * (A.y - py) - (C.y - py) * (A.x - px)) * inv;
+                float w2 = 1 - w0 - w1;
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                const float iz = w0 * A.iz + w1 * B.iz + w2 * C.iz;
+                float& zd = zb[(size_t)y * W + x];
+                if (iz <= zd) continue;
+                // perspective-correct weights
+                const float a = w0 * A.iz / iz, b = w1 * B.iz / iz, c = w2 * C.iz / iz;
+                uint32_t texel = mt.colour;
+                if (mt.base) {
+                    texel = sample(*mt.base, lb, a * va.uv0[0] + b * vb.uv0[0] + c * vc.uv0[0], a * va.uv0[1] + b * vb.uv0[1] + c * vc.uv0[1]);
+                    if (!blend) texel |= 0xff000000u;   // the alpha of an opaque material is its shine mask
+                }
+                if (mt.decal) {
+                    const uint32_t d = sample(*mt.decal, ld, a * va.uv1[0] + b * vb.uv1[0] + c * vc.uv1[0], a * va.uv1[1] + b * vb.uv1[1] + c * vc.uv1[1]);
+                    texel = (texel & 0xff000000u) | (mix(texel, d, (int)(d >> 24)) & 0xffffffu);
+                }
+                const uint32_t lit = shade(texel, a * A.light + b * B.light + c * C.light);
+                uint32_t& out = col[(size_t)y * W + x];
+                if (blend) {
+                    const int al = (int)(lit >> 24);
+                    if (al < 8) continue;
+                    out = mix(out, lit, al);
+                } else {
+                    out = lit | 0xff000000u;
+                    zd = iz;
+                }
+            }
+        }
+    };
+    for (const Prim& p : m.prims) {
+        const Mat& mt = m.mats[std::min((size_t)p.mat, m.mats.size() - 1)];
+        if (mt.hidden) continue;
+        for (size_t i = 0; i + 2 < p.idx.size(); i += 3) {
+            if (mt.blend) {
+                blended.push_back({p.idx[i], p.idx[i + 1], p.idx[i + 2], p.mat, std::max({vz[p.idx[i]], vz[p.idx[i + 1]], vz[p.idx[i + 2]]})});
+                continue;
+            }
+            draw(p.idx[i], p.idx[i + 1], p.idx[i + 2], mt, false);
+        }
+    }
+    // see-through parts last, far to near, over the depth of the solid ones
+    std::sort(blended.begin(), blended.end(), [](const Tri& a, const Tri& b) { return a.z > b.z; });
+    for (const Tri& t : blended) draw(t.a, t.b, t.c, m.mats[t.mat], true);
+}
+
+void update_texture(int W, int H) {
+    View& v = g_mv;
+    const int s = v.fine ? 2 : 1;
+    render(W * s, H * s, s == 1 ? v.color : v.big, v.depth);
+    if (s == 2) {   // 2x2 box down to the shown size
+        v.color.resize((size_t)W * H);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                const uint32_t* p = &v.big[(size_t)(2 * y) * 2 * W + 2 * x];
+                const uint32_t a = p[0], b = p[1], c = p[2 * W], d = p[2 * W + 1];
+                uint32_t o = 0xff000000u;
+                for (int k = 0; k < 24; k += 8) o |= (((a >> k & 255) + (b >> k & 255) + (c >> k & 255) + (d >> k & 255) + 2) >> 2) << k;
+                v.color[(size_t)y * W + x] = o;
+            }
+    }
+    if (!v.tex || v.tw != W || v.th != H) {
+        if (v.tex) SDL_DestroyTexture(v.tex);
+        v.tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, W, H);
+        v.tw = W, v.th = H;
+    }
+    if (v.tex) SDL_UpdateTexture(v.tex, nullptr, v.color.data(), W * 4);
+}
+}  // namespace
+
+// ---------------------------------------------------------------- opening
+void open_model(Model3D kind, const std::string& id) {
+    View& v = g_mv;
+    v = View{};
+    v.on = true;
+    v.kind = kind;
+    v.id = id;
+    if (kind == Model3D::CAR) {
+        const Json* t = find_row("teams", id);
+        v.title = (t ? team_name(*t) : id) + "   ·   car";
+        const std::string stem_path = pack_path("CARS/" + id + "/model/" + id);
+        v.parts = {{stem_path + ".glb", stem_path + ".obj"}};
+    } else if (kind == Model3D::HELMET) {
+        const Json* d = find_row("drivers", id);
+        v.title = (d ? d->str("display_name", id) : id) + "   ·   helmet";
+        const int shape = d && d->get("helmet_model") ? (int)d->get("helmet_model")->num() : 0;
+        const int vent = d && d->get("helmet_vent") ? (int)d->get("helmet_vent")->num() : -1;
+        auto part = [](const std::string& n) { const std::string s = pack_path("HELMETS/" + n + "/" + n); return Part{s + ".glb", s + ".obj"}; };
+        v.parts.push_back(part("Helmet" + std::to_string(std::clamp(shape, 0, 2))));
+        if (vent >= 0 && vent <= 5) v.parts.push_back(part("Vent" + std::to_string(vent)));
+        const std::string colour = pack_path("DRIVERS/" + id + "/Helmet/Colour.png");
+        v.sub = "Shape Helmet" + std::to_string(std::clamp(shape, 0, 2)) + (vent >= 0 ? ", vent Vent" + std::to_string(vent) : ", no vent") +
+                "   ·   paint " + pack_rel(colour);
+        v.rules.base = [colour](const std::string&, const std::string& image) {
+            return lower(image) == "colour" && exists(colour) ? colour : std::string();
+        };
+    } else {
+        const Json* t = find_row("teams", id);
+        v.title = (t ? team_name(*t) : id) + "   ·   tyres";
+        const std::string s = pack_path("WHEELS/model/Wheels");
+        v.parts = {{s + ".glb", s + ".obj"}};
+        // the team's rim, sidewall and tread (the rims page's data)
+        std::string rim, side, tread;
+        if (const Json* teams = A.season.rims.get("teams"); teams && teams->get(id)) {
+            const Json& info = *teams->get(id);
+            if (const Json* r = info.get("rim")) rim = r->str("rel");
+            if (const Json* sd = info.get("side"))
+                for (const Json& f : sd->a)
+                    if (side.empty() || lower(f.s).find("blur0") != std::string::npos) side = f.s;
+            tread = info.str("tread_dry");
+        }
+        auto full = [](const std::string& rel) { return rel.empty() ? std::string() : pack_path(rel); };
+        const std::string prim = full(rim), psid = full(side), ptr = full(tread);
+        v.sub = "Rim " + (rim.empty() ? std::string("(default)") : file_name(rim)) + "   ·   sidewall " +
+                (side.empty() ? std::string("(default)") : file_name(side));
+        v.rules.base = [prim, psid, ptr](const std::string& material, const std::string&) {
+            const std::string m = lower(material);
+            if (m.find("alloy") != std::string::npos) return prim;
+            if (m.find("sidewall") != std::string::npos) return psid;
+            if (m.find("tred") != std::string::npos || m.find("tread") != std::string::npos) return ptr;
+            return std::string();
+        };
+        // the close wheels only (lod0)
+        v.rules.skip = [](const std::string& path) {
+            return path.find("lod1") != std::string::npos || path.find("lod2") != std::string::npos || path.find("shadowcaster") != std::string::npos;
+        };
+    }
+    load_model();
+    reset_camera();
+}
+bool model_viewer_open() { return g_mv.on; }
+
+// ---------------------------------------------------------------- the overlay
+void model_viewer() {
+    View& v = g_mv;
+    if (!v.on) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 ds = io.DisplaySize;
+    // files changed on disk: load again (the camera stays)
+    if (SDL_GetTicks() - v.checked > 1000) {
+        v.checked = SDL_GetTicks();
+        bool changed = false;
+        for (size_t i = 0; i < v.watched.size(); i++) changed |= mtime(v.watched[i]) != v.stamps[i];
+        for (const Part& p : v.parts) changed |= !v.error.empty() && !newest(p).empty();   // (exported meanwhile)
+        if (changed) {
+            const float yaw = v.yaw, pitch = v.pitch, dist = v.dist, t[3] = {v.tgt[0], v.tgt[1], v.tgt[2]};
+            for (const std::string& f : v.watched) images::forget(f);
+            load_model();
+            v.yaw = yaw, v.pitch = pitch, v.dist = dist;
+            memcpy(v.tgt, t, sizeof(t));
+            log(v.title + ": reloaded (a file changed)");
+        }
+    }
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ds);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::Begin("model3d", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::SetWindowFocus();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(12, 12, 12, 245));
+    const float top = 64 * S, bottom = 40 * S;
+    const ImVec2 a0(0, top), a1(ds.x, ds.y - bottom);
+    const int W = std::max(16, (int)(a1.x - a0.x)), H = std::max(16, (int)(a1.y - a0.y));
+    ImGui::SetCursorScreenPos(a0);
+    ImGui::InvisibleButton("canvas", ImVec2((float)W, (float)H), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
+                                                                     ImGuiButtonFlags_MouseButtonMiddle);
+    const bool hv = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
+    bool moved = false;
+    if (active && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {   // turn
+            v.yaw -= io.MouseDelta.x * 0.008f;
+            v.pitch = std::clamp(v.pitch + io.MouseDelta.y * 0.008f, -1.5f, 1.5f);
+        } else {   // move the centre in the view plane
+            const float k = v.dist * 0.0012f * (900.0f / H);
+            const float cy = std::cos(v.yaw), sy = std::sin(v.yaw), sp = std::sin(v.pitch), cp = std::cos(v.pitch);
+            const float r[3] = {cy, 0, -sy}, u[3] = {-sp * sy, cp, -sp * cy};
+            for (int i = 0; i < 3; i++) v.tgt[i] += (-io.MouseDelta.x * r[i] + io.MouseDelta.y * u[i]) * k;
+        }
+        moved = true;
+    }
+    if (hv && io.MouseWheel != 0) {
+        v.dist *= io.MouseWheel > 0 ? 1 / 1.12f : 1.12f;
+        moved = true;
+    }
+    if (hv && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) reset_camera(), moved = true;
+    if (ImGui::IsKeyPressed(ImGuiKey_R, false)) { load_model(); }
+    if (moved) v.dirty = true, v.fine = false, v.moved = SDL_GetTicks();
+    if (v.loaded && v.error.empty() && (v.dirty || v.tw != W || v.th != H)) {
+        update_texture(W, H);
+        v.dirty = false;
+    } else if (v.loaded && v.error.empty() && !v.fine && !active && SDL_GetTicks() - v.moved > 250) {
+        v.fine = true;   // the view rests: the smooth version
+        update_texture(W, H);
+    }
+    if (v.tex && v.error.empty()) dl->AddImage(tex(v.tex), a0, ImVec2(a0.x + W, a0.y + H));
+    if (!v.error.empty()) {
+        const std::string t = upper(v.error);
+        text(dl, F.black, 18, ImVec2((ds.x - text_w(F.black, 18, t)) / 2, ds.y / 2 - 40 * S), IM_COL32(220, 220, 220, 255), t);
+        const char* hint = "Export the 3D models first (the button next to 3D view), or Build-ready files from Blender.";
+        text(dl, F.medium, 14, ImVec2((ds.x - text_w(F.medium, 14, hint)) / 2, ds.y / 2 - 8 * S), IM_COL32(170, 170, 170, 255), hint);
+    }
+    // top: title, files, buttons
+    carbon(dl, ImVec2(0, 0), ImVec2(ds.x, top - 8 * S), 1);
+    chrome(dl, 0, ds.x, top - 8 * S, true);
+    text(dl, F.black, 22, ImVec2(24 * S, 8 * S), WHITE, upper(v.title));
+    char info[96] = "";
+    if (v.loaded && v.error.empty()) snprintf(info, sizeof(info), "   ·   %zu triangles", v.model.tris);
+    std::string line = (v.sub.empty() ? (v.parts.empty() ? std::string() : pack_rel(newest(v.parts[0]))) : v.sub) + info;
+    text(dl, F.medium, 13, ImVec2(24 * S, 34 * S), IM_COL32(180, 180, 180, 255), line);
+    float bx = ds.x - 24 * S;
+    auto top_button = [&](const char* id, const char* label, Btn style, const char* key) {
+        const float w = text_w(F.xbold, 14, label) + 40 * S + (key ? text_w(F.semi, 11, key) + 22 * S : 0);
+        bx -= w;
+        ImGui::SetCursorScreenPos(ImVec2(bx, 12 * S));
+        bx -= 10 * S;
+        return button(id, label, style, w, key);
+    };
+    if (top_button("mclose", "Close", Btn::GHOST, "ESC") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) v.on = false;
+    if (top_button("mreload", "Reload", Btn::GHOST, "R")) load_model();
+    if (top_button("mreset", "Reset view", Btn::GHOST, nullptr)) reset_camera();
+    if (!v.parts.empty() && top_button("mfolder", "Open folder", Btn::GHOST, nullptr)) open_in_shell(parent(v.parts[0].glb));
+    std::string hint = "DRAG: TURN   ·   RIGHT DRAG: MOVE   ·   WHEEL: ZOOM   ·   DOUBLE CLICK: RESET";
+    if (!v.note.empty()) hint = upper(v.note) + "   ·   " + hint;
+    text(dl, F.xbold, 12, ImVec2((ds.x - text_w(F.xbold, 12, hint)) / 2, ds.y - bottom + 12 * S), IM_COL32(150, 150, 150, 255), hint);
+    ImGui::End();
+    ImGui::PopStyleVar();
+    if (!v.on) {   // closed: free the picture and the model
+        if (v.tex) SDL_DestroyTexture(v.tex);
+        v = View{};
+    }
+}
+}  // namespace cm

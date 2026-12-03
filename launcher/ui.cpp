@@ -37,8 +37,26 @@ namespace ui {
 Fonts F;
 float S = 1;   // pixels per design unit: the design is 1280x760, scaled to the window (as a game menu)
 
-const ImU32 INK = IM_COL32(27, 27, 27, 255), GREY = IM_COL32(154, 154, 154, 255), RED = IM_COL32(211, 47, 47, 255),
-            HELP = IM_COL32(95, 95, 95, 255), WHITE = IM_COL32(255, 255, 255, 255);
+const ImU32 RED = IM_COL32(211, 47, 47, 255), WHITE = IM_COL32(255, 255, 255, 255);
+ImU32 INK = IM_COL32(27, 27, 27, 255), GREY = IM_COL32(154, 154, 154, 255), HELP = IM_COL32(95, 95, 95, 255),
+      BODY = WHITE;
+namespace {
+bool g_dark = false;
+}
+ImU32 G(int v, int alpha) {
+    if (g_dark) v = 36 + (255 - v) * 9 / 10;   // white -> 36 (the body), 27 (ink) -> 241
+    return IM_COL32(v, v, v, alpha);
+}
+void set_theme(bool dark) {
+    g_dark = dark;
+    INK = G(27);
+    GREY = G(154);
+    HELP = G(95);
+    BODY = G(255);
+    ImGuiStyle& s = ImGui::GetStyle();   // (the text field's)
+    s.Colors[ImGuiCol_WindowBg] = s.Colors[ImGuiCol_FrameBg] = ImGui::ColorConvertU32ToFloat4(BODY);
+    s.Colors[ImGuiCol_Text] = ImGui::ColorConvertU32ToFloat4(G(26));
+}
 
 namespace {
 SDL_Window* g_window;
@@ -309,11 +327,10 @@ RowOut row_widget(const char* id, const std::string& label, const std::string& v
     const ImVec2 q[4] = {ImVec2(p.x + slant, p.y), ImVec2(p.x + w, p.y), ImVec2(p.x + w - slant, p.y + h), ImVec2(p.x, p.y + h)};
     if (focused) {
         carbon(dl, ImVec2(p.x, p.y), ImVec2(p.x + w, p.y + h), 1);
-        dl->AddTriangleFilled(ImVec2(p.x, p.y), ImVec2(p.x + slant, p.y), ImVec2(p.x, p.y + h), WHITE);
-        dl->AddTriangleFilled(ImVec2(p.x + w, p.y), ImVec2(p.x + w, p.y + h), ImVec2(p.x + w - slant, p.y + h), WHITE);
+        dl->AddTriangleFilled(ImVec2(p.x, p.y), ImVec2(p.x + slant, p.y), ImVec2(p.x, p.y + h), BODY);
+        dl->AddTriangleFilled(ImVec2(p.x + w, p.y), ImVec2(p.x + w, p.y + h), ImVec2(p.x + w - slant, p.y + h), BODY);
     } else {
-        dl->AddConvexPolyFilled(q, 4, hovered ? IM_COL32(226, 226, 226, 255)
-                                      : index % 2 ? IM_COL32(247, 247, 247, 255) : IM_COL32(238, 238, 238, 255));
+        dl->AddConvexPolyFilled(q, 4, hovered ? G(226) : index % 2 ? G(247) : G(238));
     }
     const ImU32 fg = disabled ? GREY : focused ? WHITE : INK;
     text(dl, F.xbold, 17, ImVec2(p.x + 22 * S, p.y + 7 * S), fg, upper(label));
@@ -469,7 +486,7 @@ void choice_list() {
     if (pos.y + h > ImGui::GetIO().DisplaySize.y) pos.y = std::max(0.0f, pos.y - 36 * S - h);
     ImGui::SetNextWindowPos(pos);
     ImGui::SetNextWindowSize(ImVec2(g_list.w, h));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(250, 250, 250, 255));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, G(250));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(22, 22, 22, 255));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2 * S);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6 * S, 6 * S));
@@ -488,7 +505,7 @@ void choice_list() {
             }
             const bool f = ImGui::IsItemFocused(), hv = ImGui::IsItemHovered();
             if (f) carbon(dl, p, ImVec2(p.x + w, p.y + row_h), 1);
-            else if (hv) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + row_h), IM_COL32(226, 226, 226, 255));
+            else if (hv) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + row_h), G(226));
             const std::string& t = g_list.items[i];
             ImFont* font = i == g_list.sel ? F.xbold : F.semi;
             const float tw = text_w(font, 17, t);
@@ -518,9 +535,9 @@ void text_edit() {
     if (g_edit_open_request) ImGui::OpenPopup("edit");
     ImGui::SetNextWindowPos(g_edit.pos);
     ImGui::SetNextWindowSize(ImVec2(g_edit.w, 0));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(255, 255, 255, 255));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, G(255));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(22, 22, 22, 255));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(255, 255, 255, 255));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, G(255));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2 * S);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4 * S, 4 * S));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6 * S, 4 * S));
@@ -629,7 +646,7 @@ void profile_dialog() {
     const float w = 560 * S, row_h = 40 * S;
     ImGui::SetNextWindowPos(ImVec2(ds.x / 2, ds.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(w, 0));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(250, 250, 250, 255));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, G(250));
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(22, 22, 22, 255));
     ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 120));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2 * S);
@@ -655,7 +672,7 @@ void profile_dialog() {
             if (ImGui::IsWindowAppearing() && i == 0) ImGui::SetItemDefaultFocus();
             const bool f = ImGui::IsItemFocused(), hv = ImGui::IsItemHovered();
             if (f) carbon(dl, q, ImVec2(q.x + cw, q.y + row_h), 1);
-            else if (hv) dl->AddRectFilled(q, ImVec2(q.x + cw, q.y + row_h), IM_COL32(226, 226, 226, 255));
+            else if (hv) dl->AddRectFilled(q, ImVec2(q.x + cw, q.y + row_h), G(226));
             const std::string& t = g_pd.items[i];
             ImFont* font = i == n - 1 ? F.semi : F.xbold;
             text(dl, font, 18, ImVec2(q.x + (cw - text_w(font, 18, t)) / 2, q.y + 8 * S), f ? WHITE : INK, t);
@@ -697,6 +714,7 @@ void frame() {
     const ImGuiIO& io = ImGui::GetIO();
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
     S = std::max(std::min(W / 1280.0f, H / 760.0f), 0.3f);
+    if (opts::dark_theme() != g_dark) set_theme(opts::dark_theme());   // (General > Theme changed)
     const bool modal = g_list_on || g_edit_on || g_pd.on || g_modal_last || g_cap.on || g_pad_quiet;
 
     ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -707,7 +725,7 @@ void frame() {
                                       ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoBackground |
                                       ImGuiWindowFlags_NoScrollWithMouse);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), WHITE);
+    dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), BODY);
 
     // global buttons (not while a list or a text field has them)
     if (!modal) {
@@ -737,11 +755,57 @@ void frame() {
         status += (status.empty() ? "" : " · ") + opts::gpu_summary();
         text(dl, F.xbold, 13, ImVec2(W - 44 * S - text_w(F.xbold, 13, ver), 24 * S), WHITE, ver);
         text(dl, F.semi, 15, ImVec2(W - 44 * S - text_w(F.semi, 15, status), 46 * S), IM_COL32(158, 158, 158, 255), status);
+        // the Content Manager (season packs, helmet packs), when it is next to the launcher: a click or F3 opens it
+        static const std::string cm = [] {
+            const char* b = SDL_GetBasePath();
+#ifdef _WIN32
+            const std::string p = std::string(b ? b : "") + "f1ce_content_manager.exe";
+#else
+            const std::string p = std::string(b ? b : "") + "f1ce_content_manager";
+#endif
+            SDL_PathInfo info;
+            return SDL_GetPathInfo(p.c_str(), &info) ? p : std::string();
+        }();
+        if (!cm.empty()) {
+            const char* label = "CONTENT MANAGER";
+            const float right = W - 44 * S - std::max(text_w(F.xbold, 13, ver), text_w(F.semi, 15, status)) - 36 * S;
+            const float bw = text_w(F.xbold, 15, label) + 40 * S + text_w(F.semi, 11, "F3") + 20 * S, bh = 38 * S;
+            const float bx = right - bw, by = (top_h - bh) / 2, sl = 10 * S;
+            if (bx > x + 60 * S) {
+                ImGui::SetCursorScreenPos(ImVec2(bx, by));
+                ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+                const bool clicked = ImGui::InvisibleButton("cm", ImVec2(bw, bh));
+                ImGui::PopItemFlag();
+                const bool hv = ImGui::IsItemHovered();
+                if (hv) g_help_hover = "Opens the Content Manager: season packs (teams, drivers, liveries, pictures) and player helmet packs.";
+                const ImVec2 q[4] = {ImVec2(bx + sl, by), ImVec2(bx + bw, by), ImVec2(bx + bw - sl, by + bh), ImVec2(bx, by + bh)};
+                dl->AddConvexPolyFilled(q, 4, IM_COL32(255, 255, 255, hv ? 34 : 12));
+                dl->AddPolyline(q, 4, IM_COL32(255, 255, 255, 100), ImDrawFlags_Closed, 1.5f * S);
+                text(dl, F.xbold, 15, ImVec2(bx + 20 * S, by + 9 * S), WHITE, label);
+                const float kx = bx + 20 * S + text_w(F.xbold, 15, label) + 10 * S, kw = text_w(F.semi, 11, "F3") + 12 * S;
+                dl->AddRect(ImVec2(kx, by + 10 * S), ImVec2(kx + kw, by + 28 * S), IM_COL32(158, 158, 158, 255), 3 * S, 0, 1.2f * S);
+                text(dl, F.semi, 11, ImVec2(kx + 6 * S, by + 11.5f * S), WHITE, "F3");
+                if (clicked || (!modal && ImGui::IsKeyPressed(ImGuiKey_F3, false))) {
+                    save_all();   // (the game folder it reads from f1ce_launcher.ini)
+                    const char* b = SDL_GetBasePath();
+                    std::string dir = b ? b : ".";
+                    while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+                    const char* args[] = {cm.c_str(), dir.c_str(), nullptr};
+                    const SDL_PropertiesID p = SDL_CreateProperties();
+                    SDL_SetPointerProperty(p, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void*)args);
+                    SDL_SetBooleanProperty(p, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+                    SDL_Process* proc = SDL_CreateProcessWithProperties(p);
+                    SDL_DestroyProperties(p);
+                    if (proc) SDL_DestroyProcess(proc);   // (it runs on its own)
+                    else SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "F1 CE", SDL_GetError(), g_window);
+                }
+            }
+        }
     }
 
     // body: chevrons and sections on the left
-    chevron(dl, ImVec2(40 * S, body_y + 30 * S), 300 * S, std::min(470 * S, body_y1 - body_y - 60 * S), IM_COL32(240, 240, 240, 255));
-    chevron(dl, ImVec2(200 * S, body_y + 30 * S), 300 * S, std::min(470 * S, body_y1 - body_y - 60 * S), IM_COL32(245, 245, 245, 255));
+    chevron(dl, ImVec2(40 * S, body_y + 30 * S), 300 * S, std::min(470 * S, body_y1 - body_y - 60 * S), G(240));
+    chevron(dl, ImVec2(200 * S, body_y + 30 * S), 300 * S, std::min(470 * S, body_y1 - body_y - 60 * S), G(245));
     {
         const std::vector<int> list = sections();
         const float item_h = std::min(54 * S, (body_y1 - body_y - 40 * S) / list.size() - 8 * S), gap = 8 * S;
@@ -761,7 +825,7 @@ void frame() {
             if (sel) chevron(dl, ImVec2(70 * S, y + 14 * S), 18 * S, 26 * S, RED);
             const float ty = y + (item_h - size * S) / 2 - 2 * S;
             text(dl, F.black, size, ImVec2(114 * S + 2 * S, ty + 2 * S), IM_COL32(0, 0, 0, 30), SECTION_NAMES[i]);
-            text(dl, F.black, size, ImVec2(114 * S, ty), sel ? IM_COL32(17, 17, 17, 255) : hv ? IM_COL32(110, 110, 110, 255) : GREY,
+            text(dl, F.black, size, ImVec2(114 * S, ty), sel ? G(17) : hv ? G(110) : GREY,
                  SECTION_NAMES[i]);
             y += item_h + gap;
         }
@@ -809,8 +873,8 @@ void frame() {
                                     "the profile's last choice): your profile is loaded and the race waits on its Grid "
                                     "setup screen. After the race the game's menus are yours.";
         carbon(dl, ImVec2(x0, y0), ImVec2(x1, y1), 1);
-        dl->AddTriangleFilled(ImVec2(x0, y0), ImVec2(x0 + slant, y0), ImVec2(x0, y1), WHITE);
-        dl->AddTriangleFilled(ImVec2(x1, y0), ImVec2(x1, y1), ImVec2(x1 - slant, y1), WHITE);
+        dl->AddTriangleFilled(ImVec2(x0, y0), ImVec2(x0 + slant, y0), ImVec2(x0, y1), BODY);
+        dl->AddTriangleFilled(ImVec2(x1, y0), ImVec2(x1, y1), ImVec2(x1 - slant, y1), BODY);
         dl->AddLine(ImVec2(x0 + slant, y1 - 2 * S), ImVec2(x1 - slant - 2 * S, y1 - 2 * S), RED, 3 * S);
         if (hv) dl->AddRectFilled(ImVec2(x0 + slant, y0), ImVec2(x1 - slant, y1 - 4 * S), IM_COL32(255, 255, 255, 28));
         const float cy = (y0 + y1) / 2 - 1 * S, px = x0 + 26 * S;
@@ -918,10 +982,8 @@ void style() {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = s.FrameRounding = s.PopupRounding = s.ChildRounding = 0;
     s.Colors[ImGuiCol_NavCursor] = ImVec4(0, 0, 0, 0);   // (the focused row is drawn in carbon instead)
-    s.Colors[ImGuiCol_WindowBg] = ImVec4(1, 1, 1, 1);
-    s.Colors[ImGuiCol_Text] = ImVec4(0.1f, 0.1f, 0.1f, 1);
     s.Colors[ImGuiCol_TextSelectedBg] = ImVec4(0.83f, 0.18f, 0.18f, 0.35f);
-    s.Colors[ImGuiCol_FrameBg] = ImVec4(1, 1, 1, 1);
+    set_theme(opts::dark_theme());   // (window, text field and text colours)
     s.FramePadding = ImVec2(8, 4);
 }
 ImFont* add_font(const unsigned char* data, unsigned size) {
@@ -1056,7 +1118,8 @@ int run() {
             release_renderer();
             continue;
         }
-        SDL_SetRenderDrawColor(g_renderer, 255, 255, 255, 255);
+        const ImVec4 bg = ImGui::ColorConvertU32ToFloat4(BODY);
+        SDL_SetRenderDrawColorFloat(g_renderer, bg.x, bg.y, bg.z, 1);
         SDL_RenderClear(g_renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), g_renderer);
         SDL_RenderPresent(g_renderer);

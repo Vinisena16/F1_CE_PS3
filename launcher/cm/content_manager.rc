@@ -1,0 +1,39 @@
+// Resources of the Content Manager: its icon (content_manager.ico, from icon_cm.png), version information (Properties > Details; an unsigned exe
+// without metadata that starts other programs looks like a dropper to Windows Defender) and the DPI manifest.
+#include <windows.h>
+
+#include "../version.h"
+
+#define F1CE_CM_ICON 101
+F1CE_CM_ICON ICON "content_manager.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     F1CE_VERSION
+PRODUCTVERSION  F1CE_VERSION
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "F1 CE recompilation project"
+            VALUE "FileDescription",  "Formula One: Championship Edition (PS3 recompilation) Content Manager"
+            VALUE "FileVersion",      F1CE_VERSION_STR
+            VALUE "InternalName",     "f1ce_content_manager"
+            VALUE "LegalCopyright",   "Mod tool of a static recompilation for personal use; game data is the owner's own copy"
+            VALUE "OriginalFilename", "f1ce_content_manager.exe"
+            VALUE "ProductName",      "F1 Championship Edition recompilation"
+            VALUE "ProductVersion",   F1CE_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+1 24 "../f1ce_launcher.manifest"

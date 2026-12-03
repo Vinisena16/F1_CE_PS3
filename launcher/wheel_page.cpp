@@ -293,18 +293,18 @@ void draw_live(float w) {
     const int n = g_st.open ? std::min(g_st.buttons, 40) : 0, per_row = 10, button_rows = std::max((n + per_row - 1) / per_row, 1);
     const float ch = 22 * S, h = 24 * S + 58 * S + button_rows * (ch + 4 * S) + 6 * S;
     ImGui::Dummy(ImVec2(w, h));
-    const ImU32 frame = IM_COL32(190, 190, 190, 255);
+    const ImU32 frame = G(190);
     text(dl, F.medium, 14, ImVec2(o.x + 4 * S, o.y), g_cal.pedal >= 0 ? RED : HELP, g_status, w - 8 * S);
     // steering: the game's lock inside the wheel's rotation, the wheel's position from the centre
     float y = o.y + 24 * S;
     {
         const ImVec2 a(o.x, y), b(o.x + w, y + 50 * S);
-        dl->AddRectFilled(a, b, WHITE);
+        dl->AddRectFilled(a, b, BODY);
         dl->AddRect(a, b, frame);
         const float cx = (a.x + b.x) / 2, half = (b.x - a.x) / 2 - 2 * S;
         const float lock = (float)g_cfg.lock_deg(900), range = (float)g_cfg.range;
         const float lw = half * std::min(lock / range, 1.0f);
-        dl->AddRectFilled(ImVec2(cx - lw, a.y + 2 * S), ImVec2(cx + lw, b.y - 18 * S), IM_COL32(236, 236, 236, 255));
+        dl->AddRectFilled(ImVec2(cx - lw, a.y + 2 * S), ImVec2(cx + lw, b.y - 18 * S), G(236));
         const float raw = (float)(axis(g_cfg.steer_axis) - g_cfg.steer_center) / 32767.0f * (g_cfg.steer_invert ? -1 : 1);
         const float x = cx + std::clamp(raw, -1.0f, 1.0f) * half;
         dl->AddRectFilled(ImVec2(std::min(cx, x), a.y + 7 * S), ImVec2(std::max(cx, x) + 1, b.y - 22 * S), RED);
@@ -321,7 +321,7 @@ void draw_live(float w) {
         const ImVec2 a(o.x + (b % per_row) * cell, y + (b / per_row) * (ch + 4 * S));
         const ImVec2 c(a.x + cell - 4 * S, a.y + ch);
         const bool on = button(b);
-        dl->AddRectFilled(a, c, on ? RED : WHITE);
+        dl->AddRectFilled(a, c, on ? RED : BODY);
         dl->AddRect(a, c, frame);
         const std::string t = std::to_string(b + 1);
         text(dl, F.semi, 13, ImVec2((a.x + c.x - text_w(F.semi, 13, t)) / 2, a.y + 3 * S), on ? WHITE : INK, t);
@@ -336,7 +336,7 @@ void draw_live(float w) {
             const bool vert = yy == 0 ? up : yy == 2 ? down : false, horz = xx == 0 ? left : xx == 2 ? right : false;
             const bool on = (xx == 1 && vert) || (yy == 1 && horz) || (xx != 1 && yy != 1 && vert && horz);
             const ImVec2 a(hx + xx * s, hy + yy * s), c(a.x + s - 3 * S, a.y + s - 3 * S);
-            dl->AddRectFilled(a, c, on ? RED : WHITE);
+            dl->AddRectFilled(a, c, on ? RED : BODY);
             dl->AddRect(a, c, frame);
         }
 }
@@ -352,7 +352,7 @@ void pedal_bar(int p, bool focused) {
     const int raw = pedal_axis(pedal(p).axis);
     const bool live = pedals_open() && pedal(p).axis >= 0;   // (a missing pedal set: no bar)
     const ImU32 col = p == 1 ? IM_COL32(200, 40, 40, 255) : p == 0 ? IM_COL32(40, 160, 60, 255) : IM_COL32(25, 118, 210, 255);
-    const ImU32 track = focused ? IM_COL32(70, 70, 70, 255) : IM_COL32(214, 214, 214, 255), mark = focused ? WHITE : INK;
+    const ImU32 track = focused ? IM_COL32(70, 70, 70, 255) : G(214), mark = focused ? WHITE : INK;
     dl->AddRectFilled(ImVec2(x0, cy - 5 * S), ImVec2(x1, cy + 5 * S), track);
     if (live) dl->AddRectFilled(ImVec2(x0, cy - 5 * S), ImVec2(x0 + (x1 - x0) * pedal(p).travel(raw), cy + 5 * S), col);
     for (int m : {pedal(p).min, pedal(p).max}) {

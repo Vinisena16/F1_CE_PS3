@@ -31,6 +31,7 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 import gtf  # noqa: E402
 import season_pack  # noqa: E402
+from cm_backend import BACKDROP_CACHE, corner_colour, make_backdrop, png_bytes  # noqa: E402,F401
 
 DRIVER_FIELDS = [('first_name', 'First name'), ('last_name', 'Last name'), ('short_name', 'Short name'),
                  ('display_name', 'Display name'), ('abbreviation', 'Abbreviation'), ('car_number', 'Car number'),
@@ -241,15 +242,6 @@ PREVIEW_KINDS = {'PreRace': ('Pre-race photo', (512, 512), [('background', 'Back
                                                                          ('driver', 'Driver')])}
 
 
-def png_bytes(w, h, rgba):
-    rows = b''.join(b'\0' + rgba[y * w * 4:(y + 1) * w * 4] for y in range(h))
-
-    def chunk(t, d):
-        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
-    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) +
-            chunk(b'IDAT', zlib.compress(rows, 1)) + chunk(b'IEND', b''))
-
-
 def layer_rect(src, layer, z, w, h):
     """The part of the w x h picture (shown z times its size) a layer covers: (x0, y0, x1, y1), or None."""
     s = layer['scale'] * z
@@ -328,100 +320,8 @@ def blend_layer(dst, src, layer, w, h):
             dst[d + 3] = oa // 255
 
 
-# The pre-race photos share one backdrop: white fading into the team colour, a dot pattern and a checkered flag,
-# opaque above a straight bottom edge. Per pixel it is S - U * (255 - colour) / 255 (S: brightness, U: how much
-# team colour), found by fitting every original photo with the colour of its top right corner; the median over the
-# photos drops the drivers and cars, and the place every photo covers (behind the driver) is filled smoothly.
 USER_CFG = (Path(os.environ['APPDATA']) / 'F1CE' if os.environ.get('APPDATA') else
             Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'f1ce') / 'content_manager.ini'
-BACKDROP_CACHE = 'content_manager_backdrop'     # .png (S, U, known, alpha) and .json (original colours), launcher folder
-
-
-def corner_colour(w, px):
-    """Average colour of the top right 24 x 24 pixels (only backdrop in every original photo)."""
-    cs = [0, 0, 0]
-    for y in range(24):
-        for x in range(w - 24, w):
-            for k in range(3):
-                cs[k] += px[(y * w + x) * 4 + k]
-    return tuple(round(v / 576) for v in cs)
-
-
-def push_pull(vals, known, w, h):
-    """vals with the unknown pixels (known 0) filled from coarser averages of the known ones."""
-    if w <= 1 and h <= 1:
-        return vals
-    nw, nh = (w + 1) // 2, (h + 1) // 2
-    cv, ck = [0.0] * (nw * nh), [0.0] * (nw * nh)
-    for y in range(h):
-        for x in range(w):
-            k = known[y * w + x]
-            if k:
-                j = (y // 2) * nw + x // 2
-                cv[j] += vals[y * w + x] * k
-                ck[j] += k
-    for j in range(nw * nh):
-        if ck[j]:
-            cv[j] /= ck[j]
-            ck[j] = min(1.0, ck[j])
-    cv = push_pull(cv, ck, nw, nh)
-    out = list(vals)
-    for y in range(h):
-        fy = min(nh - 1.0, max(0.0, (y - 0.5) / 2))
-        y0 = int(fy)
-        y1, ay = min(nh - 1, y0 + 1), fy - y0
-        for x in range(w):
-            k = known[y * w + x]
-            if k < 1:
-                fx = min(nw - 1.0, max(0.0, (x - 0.5) / 2))
-                x0 = int(fx)
-                x1, ax = min(nw - 1, x0 + 1), fx - x0
-                c = ((cv[y0 * nw + x0] * (1 - ax) + cv[y0 * nw + x1] * ax) * (1 - ay) +
-                     (cv[y1 * nw + x0] * (1 - ax) + cv[y1 * nw + x1] * ax) * ay)
-                out[y * w + x] = vals[y * w + x] * k + c * (1 - k)
-    return out
-
-
-def make_backdrop(pictures, w, h):
-    """(S, U, known, alpha) bytes of the shared backdrop from the original photos [(RGBA, corner colour)]."""
-    good = [(px, [255 - x for x in c]) for px, c in pictures if sum((255 - x) ** 2 for x in c) > 900]   # not white
-    if len(good) < 4:
-        raise ValueError('too few pre-race photos with a team colour')
-    sv, uv, known = [0.0] * (w * h), [0.0] * (w * h), [0.0] * (w * h)
-    for p in range(w * h):
-        i = p * 4
-        ss, us = [], []
-        for px, d in good:
-            # P_k = s*255 - s*t*255 * d_k/255 for the 3 channels: least squares for a = s*255, b = s*t
-            sd, dd = d[0] + d[1] + d[2], d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
-            sp, spd = px[i] + px[i + 1] + px[i + 2], px[i] * d[0] + px[i + 1] * d[1] + px[i + 2] * d[2]
-            det = 3 * dd - sd * sd
-            if det < 1:
-                continue
-            b = (sp * sd - 3 * spd) / det
-            ss.append(min(255.0, max(0.0, (sp + b * sd) / 3)))
-            us.append(min(255.0, max(0.0, b * 255)))
-        n = len(ss)
-        if not n:
-            continue
-        ss.sort()
-        us.sort()
-        sv[p], uv[p] = ss[n // 2], us[n // 2]
-        # the same in most photos and light (the tyres are black in every one)
-        known[p] = 1.0 if max(ss[3 * n // 4] - ss[n // 4], us[3 * n // 4] - us[n // 4]) < 20 and sv[p] >= 150 else 0.0
-    for _ in range(2):          # not the drivers' edges
-        grown = list(known)
-        for p in range(w * h):
-            if not known[p]:
-                x, y = p % w, p // w
-                for q in (p - 1 if x else p, p + 1 if x < w - 1 else p, p - w if y else p, p + w if y < h - 1 else p):
-                    grown[q] = 0.0
-        known = grown
-    sv, uv = push_pull(sv, known, w, h), push_pull(uv, known, w, h)
-    # the left edge is never covered: its alpha per row is the backdrop's straight bottom edge
-    rows = [sorted(px[(y * w + 40) * 4 + 3] for px, _ in pictures)[len(pictures) // 2] for y in range(h)]
-    return (bytes(round(v) for v in sv), bytes(round(v) for v in uv), bytes(255 if k else 0 for k in known),
-            b''.join(bytes((a,)) * w for a in rows))
 
 
 def backdrop_rgba(backdrop, colour):

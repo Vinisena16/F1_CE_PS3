@@ -18,6 +18,8 @@ struct VirtualFile {
 std::string loose_override(const std::string& host_path);
 // The archive as the game must see it, or nullptr when the pack changes nothing in it.
 std::unique_ptr<VirtualFile> open_wad(const std::string& host_path);
+// A loose file with the pack's PATCHES laid over it (same size), or nullptr when the pack has none for it.
+std::unique_ptr<VirtualFile> open_patched(const std::string& host_path);
 // Size of that virtual archive (stat), or -1 when the pack changes nothing in it.
 s64 wad_size(const std::string& host_path);
 

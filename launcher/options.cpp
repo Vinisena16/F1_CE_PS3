@@ -247,6 +247,10 @@ std::vector<Option> make_options() {
     v.push_back(header(GENERAL, "Debug"));
     v.push_back(toggle(GENERAL, "No log file", "F1CE_NO_LOG",
                        "No f1ce_recomp.log. Keep it off when reporting a bug: the log is what tells what went wrong."));
+    v.push_back(header(GENERAL, "Launcher"));
+    v.push_back(choice(GENERAL, "Theme", "theme", {{"Light", nullptr}, {"Dark", "dark"}}, 0,
+                       "The launcher's look: a white body, or a dark grey one. The carbon bands stay. The Content "
+                       "Manager starts with the same theme until it is changed there (top right)."));
 
     // ---------------------------------------------------------------- Video
     v.push_back(choice(VIDEO, "Graphics preset", "preset",
@@ -853,6 +857,10 @@ Option* find(const char* key) {
         if (!strcmp(o.key, key)) return &o;
     return nullptr;
 }
+bool dark_theme() {
+    const Option* t = find("theme");
+    return t && value(*t) && !strcmp(value(*t), "dark");
+}
 
 void init(const std::string& exe_dir) {
     g_exe_dir = exe_dir;
@@ -1015,7 +1023,7 @@ std::string start_game(Ini& ini, std::function<void(unsigned)> exited, Start how
             if (o.key[0] != '-' && strcmp(o.key, "extra")) set_env(o.key, nullptr);
             continue;
         }
-        if (o.kind == CHOICE && strcmp(o.key, "preset")) set_env(o.key, value(o));
+        if (o.kind == CHOICE && strcmp(o.key, "preset") && strcmp(o.key, "theme")) set_env(o.key, value(o));
         if (o.kind == TOGGLE) {
             if (o.key[0] == '-') { if (o.sel) args.push_back(o.key); }
             else set_env(o.key, o.sel ? o.on : nullptr);

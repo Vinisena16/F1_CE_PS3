@@ -10,7 +10,10 @@
 //    by its hash (entries whose path is not known yet);
 //  - a folder named USRDIR: the rest is a loose game file, e.g. USRDIR/tracks/monaco/environmentsettings.txt.
 // Files outside any marker (pack.ini, previews) are the manager's and ignored here, except DATABASE/points.txt: the
-// season pack's points system (points_hook below).
+// season pack's points system (points_hook below), and PATCHES/patches.txt: bytes to lay over loose game files too big
+// to copy into a pack (the pit garage sheets embedded in the ~70 MB track scenes USRDIR/tracks/<track>/*.sg, written
+// by season_pack.py build), one "<USRDIR-relative file> <offset> <file in PATCHES/>" per line ('#': a comment). Each
+// patch replaces an embedded GTF texture: it is laid only where the file has one of the same size.
 //
 // Archives (tools/wad.py has the format): the game reads the header, then count x 16-byte entries {hash, offset,
 // size, stored} (Wad ctor 0x4A8E4) and opens an entry by its name hash (0x4A4B8); stored == size means raw. A
@@ -55,10 +58,30 @@ bool seek(FILE* f, u64 off) {
 #endif
 }
 
+struct Patch { u64 off; stdfs::path file; };
 struct PackIndex {
     std::unordered_map<std::string, std::string> loose;                          // usrdir-relative, lower -> host
     std::unordered_map<std::string, std::map<u32, stdfs::path>> wads;            // archive file name, lower
+    std::unordered_map<std::string, std::vector<Patch>> patches;                 // usrdir-relative, lower
 };
+
+// PATCHES/patches.txt of a pack folder
+size_t add_patches(PackIndex& ix, const stdfs::path& root) {
+    FILE* f = open_read(root / "PATCHES" / "patches.txt");
+    if (!f) return 0;
+    size_t n = 0;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        if (char* h = strchr(line, '#')) *h = 0;
+        char rel[512], file[256];
+        unsigned long long off;
+        if (sscanf(line, "%511s %llx %255s", rel, &off, file) != 3) continue;
+        ix.patches[lower(rel)].push_back({off, root / "PATCHES" / stdfs::u8path(file)});
+        n++;
+    }
+    fclose(f);
+    return n;
+}
 
 // adds the files of one pack folder; later packs replace the earlier ones' entries
 void add_pack(PackIndex& ix, const char* env_name, const char* env_dir, const char* def_dir) {
@@ -100,8 +123,9 @@ void add_pack(PackIndex& ix, const char* env_name, const char* env_dir, const ch
             }
         }
     }
-    LOG_I("mods: pack \"%s\": %zu archive entries in %zu archives, %zu loose files", pack, n_wad, archives.size(),
-          n_loose);
+    const size_t n_patch = add_patches(ix, root);
+    LOG_I("mods: pack \"%s\": %zu archive entries in %zu archives, %zu loose files, %zu patches", pack, n_wad,
+          archives.size(), n_loose, n_patch);
 }
 
 stdfs::path season_pack_root() {
@@ -255,6 +279,31 @@ struct VirtualWad final : mods::VirtualFile {
         return done;
     }
 };
+// a loose game file with the pack's patches laid over it (same size)
+struct PatchedFile final : mods::VirtualFile {
+    FILE* f = nullptr;
+    u64 n = 0;
+    std::vector<std::pair<u64, std::vector<u8>>> patches;   // offset, bytes
+    ~PatchedFile() override {
+        if (f) fclose(f);
+    }
+    u64 size() const override { return n; }
+    size_t read(u64 off, void* dst, size_t len) override {
+        if (off >= n || !seek(f, off)) return 0;
+        const size_t got = fread(dst, 1, (size_t)std::min<u64>(len, n - off), f);
+        for (const auto& [at, b] : patches) {
+            const u64 lo = std::max(at, off), hi = std::min(at + b.size(), off + got);
+            if (lo < hi) memcpy((u8*)dst + (lo - off), b.data() + (lo - at), (size_t)(hi - lo));
+        }
+        return got;
+    }
+};
+
+std::string usrdir_rel(const std::string& host_path) {
+    stdfs::path usr = stdfs::u8path(g_game_dir) / "USRDIR";
+    std::string rel = PATH_STR(stdfs::path(stdfs::u8path(host_path).lexically_relative(usr).generic_string()));
+    return rel.empty() || rel.rfind("..", 0) == 0 ? std::string() : rel;
+}
 }  // namespace
 
 namespace mods {
@@ -282,9 +331,8 @@ u32 name_hash(const std::string& path) {
 std::string loose_override(const std::string& host_path) {
     const auto& ix = index();
     if (ix.loose.empty()) return {};
-    stdfs::path usr = stdfs::u8path(g_game_dir) / "USRDIR";
-    std::string rel = PATH_STR(stdfs::path(stdfs::u8path(host_path).lexically_relative(usr).generic_string()));
-    if (rel.empty() || rel.rfind("..", 0) == 0) return {};
+    const std::string rel = usrdir_rel(host_path);
+    if (rel.empty()) return {};
     auto it = ix.loose.find(lower(rel));
     if (it == ix.loose.end()) return {};
     LOG_I("mods: %s <- %s", rel.c_str(), it->second.c_str());
@@ -298,6 +346,37 @@ std::unique_ptr<VirtualFile> open_wad(const std::string& host_path) {
     v->L = std::move(L);
     v->orig = open_read(stdfs::u8path(host_path));
     if (!v->orig) return nullptr;
+    return v;
+}
+
+std::unique_ptr<VirtualFile> open_patched(const std::string& host_path) {
+    const auto& ix = index();
+    if (ix.patches.empty()) return nullptr;
+    const std::string rel = usrdir_rel(host_path);
+    auto it = rel.empty() ? ix.patches.end() : ix.patches.find(lower(rel));
+    if (it == ix.patches.end()) return nullptr;
+    auto v = std::make_unique<PatchedFile>();
+    v->f = open_read(stdfs::u8path(host_path));
+    std::error_code ec;
+    v->n = stdfs::file_size(stdfs::u8path(host_path), ec);
+    if (!v->f || ec) return nullptr;
+    for (const Patch& p : it->second) {
+        std::vector<u8> b;
+        if (FILE* pf = open_read(p.file)) {
+            b.resize((size_t)stdfs::file_size(p.file, ec));
+            if (ec || fread(b.data(), 1, b.size(), pf) != b.size()) b.clear();
+            fclose(pf);
+        }
+        // an embedded GTF of the same size there: u32 length, then the GTF (version 0x000907xx)
+        u8 here[8] = {};
+        const bool fits = !b.empty() && p.off >= 4 && p.off + b.size() <= v->n && seek(v->f, p.off - 4) &&
+                          fread(here, 1, 8, v->f) == 8 && be32(here) == b.size() && here[4] == 0 && here[5] == 9 &&
+                          here[6] == 7;
+        if (fits) v->patches.push_back({p.off, std::move(b)});
+        else LOG_W("mods: %s: patch %s does not fit, skipped", rel.c_str(), PATH_STR(p.file.filename()).c_str());
+    }
+    if (v->patches.empty()) return nullptr;
+    LOG_I("mods: %s: %zu patch(es)", rel.c_str(), v->patches.size());
     return v;
 }
 

@@ -28,6 +28,9 @@
                                                        --ref: the OBJ was exported from another model with the same
                                                        parts (CarParts.sg for the garage <Team>06_fe.sg): its node
                                                        transforms place the geometry
+                                                       --remove-missing [lod0,...]: the parts the file was exported
+                                                       with (under these nodes, else all) that it no longer has
+                                                       become empty placeholders (deleted bolts and details vanish)
   python -I tools/sg.py textures <file.sg> <outdir>    embedded GTF textures, under their original paths
   python -I tools/sg.py settex <file.sg> <texture> <new.png|.dds|.gtf> [<texture> <file> ...] <out.sg>
                                                        replace embedded textures (by node name, path or file name,
@@ -1446,7 +1449,8 @@ def mesh_paths(sg):
     return by_path, by_name
 
 
-def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=None, changed=None, base_dir=None):
+def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=None, changed=None, base_dir=None,
+               remove_missing=None):
     """New .sg bytes with the geometry of the meshes named in the OBJ replaced (object names as cmd_obj writes them:
     the node path; Blender's .001 suffixes are ignored). Each mesh keeps its material and vertex format; uv1
     (decal UVs) and occlusion come from the nearest original vertex; tangents are computed.
@@ -1454,19 +1458,21 @@ def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=No
     (the garage model <Team>06_fe.sg has the race model's lod0 with its own occlusion and the suspension at rest):
     its world matrices take the geometry back to node space. only: the object names to import (others are left
     alone); changed: a list the names of the replaced meshes are appended to. Materials the model does not have get
-    made from the .mtl next to it (base_dir): add_new_materials."""
+    made from the .mtl next to it (base_dir): add_new_materials. remove_missing: the parts the file was exported
+    with but lacks become empty placeholders (import_meshes)."""
     objects = obj_meshes(obj_text)
     data = add_new_materials(data, objects, obj_materials(obj_text, base_dir), log, ref)
-    return import_meshes(data, objects, log, ref, only, changed)
+    return import_meshes(data, objects, log, ref, only, changed, remove_missing=remove_missing)
 
 
-def import_gltf(data: bytes, gltf: bytes, log=print, ref: bytes = None, only=None, changed=None, base_dir=None):
+def import_gltf(data: bytes, gltf: bytes, log=print, ref: bytes = None, only=None, changed=None, base_dir=None,
+                remove_missing=None):
     """import_obj for a glTF written by cmd_gltf and edited in Blender: the second UV map (TEXCOORD_1) gives the
     decal UVs (nearest original vertex when it was deleted); mirrored nodes get their triangles turned back as
     cmd_gltf turned them. Materials the model does not have get made from the file's (add_new_materials)."""
     objects = gltf_meshes(gltf, base_dir)
     data = add_new_materials(data, objects, gltf_materials(gltf, base_dir), log, ref)
-    return import_meshes(data, objects, log, ref, only, changed, unmirror=True)
+    return import_meshes(data, objects, log, ref, only, changed, unmirror=True, remove_missing=remove_missing)
 
 
 IDENTITY = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
@@ -1523,7 +1529,8 @@ def _subset(obj, tri_ids):
     return pick(pos), pick(uv0), pick(uv1), pick(nrm), out
 
 
-def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None, changed=None, unmirror=False):
+def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None, changed=None, unmirror=False,
+                  remove_missing=None):
     """import_obj on {object name: (positions, uv0, uv1, normals, triangles, triangle materials)} (obj_meshes,
     gltf_meshes).
     Materials: an object's triangles are grouped by material name (the model's own materials, named as the exported
@@ -1536,7 +1543,11 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
     the objects that matched (lod0 for a car's lod0 file), identity transform. Material: its largest group's, else
     the one of the nearest original part. Vertex format, header and flags come from a mesh of the model with that
     material; occlusion is that mesh's median, the decal UVs a transparent spot of the decal sheet when the file has
-    none. only / changed: node paths (a new object's: parent path + its name)."""
+    none. only / changed: node paths (a new object's: parent path + its name).
+    remove_missing (None: off): the parts the file was exported with that it no longer has (deleted in Blender) get
+    an empty placeholder in place of their geometry (one triangle of no area: nothing drawn, the node and its name
+    kept, so nothing else in the game changes); True: any unskinned mesh of the model, or a set of node names: the
+    meshes under them, as the export's --only (lod0 for a car's close-up file). With only, just those paths."""
     sg = SceneGraph(data)
     by_path, by_name = mesh_paths(sg)
     nodes = node_paths(sg)
@@ -1730,6 +1741,37 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             log(f'{name}: material(s) {", ".join(unknown)} not in this model and not made: drawn with {drawn}')
         if changed is not None:
             changed.append(target)
+    if remove_missing is not None:
+        # the parts the file was exported with but no longer has (deleted in Blender): an empty placeholder, one
+        # triangle of no area on an original vertex (draws nothing; the node, its name and material stay)
+        matched = {id(h[0]) for _, _, h, _ in plan if h}
+        scope = remove_missing if isinstance(remove_missing, (set, frozenset)) else None
+        for node, world, _, npath in sg.walk():
+            m = node.mesh
+            if not m or 'position' not in m.attrs or id(node) in matched or m.ntris <= 1:
+                continue
+            if scope and not scope.intersection(npath + (node.name,)):
+                continue
+            path = path_of[id(node)]
+            if only is not None and path not in only:
+                continue
+            if ref is not None:
+                if path not in tree_nodes or tree_nodes[path][0].mesh is None:
+                    continue
+                world = tree_nodes[path][1]
+            if m.skinned:
+                log(f'{path}: not in the file, but skinned: kept')
+                continue
+            p = xform(m.attrs['position'][0], world)
+            n = xform_dir(m.attrs['normal'][0], world) if m.attrs.get('normal') else (0.0, 1.0, 0.0)
+            uv = tuple(m.attrs['uv0'][0][:2]) if m.attrs.get('uv0') else (0.0, 0.0)
+            image, bounds, ntris, _, _ = geometry(m, world, ([p] * 3, [uv] * 3, None, [n] * 3, [(0, 1, 2)]), False)
+            hdr_at, bounds_at, size_at, end = node.mesh_at
+            edits += [(hdr_at, bounds_at + 24, head(node, bounds, ntris)),
+                      (size_at, end, struct.pack('>I', len(image)) + image)]
+            log(f'{path}: not in the file: removed (empty placeholder)')
+            if changed is not None:
+                changed.append(path)
     for parent, blobs, _ in adds.values():
         if blobs:
             edits += [(parent.count_at, parent.count_at + 4, struct.pack('>I', len(parent.children) + len(blobs))),
@@ -1743,6 +1785,15 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
         p = end
     out += data[p:]
     return bytes(out)
+
+
+def removal_arg(argv):
+    """--remove-missing [node names]: True (every part), a set of node names, or None (not given)."""
+    if '--remove-missing' not in argv[4:]:
+        return None
+    i = argv.index('--remove-missing')
+    names = argv[i + 1] if i + 1 < len(argv) else ''
+    return set(names.split(',')) if names and not names.startswith('--') else True
 
 
 def main(argv):
@@ -1759,7 +1810,8 @@ def main(argv):
         cmd_gltf(sg, argv[2], only)
     elif argv[0] == 'gltfimport' and len(argv) > 3:
         ref = Path(argv[argv.index('--ref') + 1]).read_bytes() if '--ref' in argv[4:-1] else None
-        new = import_gltf(sg.data, Path(argv[2]).read_bytes(), ref=ref, base_dir=Path(argv[2]).parent)
+        new = import_gltf(sg.data, Path(argv[2]).read_bytes(), ref=ref, base_dir=Path(argv[2]).parent,
+                          remove_missing=removal_arg(argv))
         SceneGraph(new)     # the result must parse
         Path(argv[3]).write_bytes(new)
         print(f'{argv[3]}: {len(new)} bytes')
@@ -1767,7 +1819,8 @@ def main(argv):
         cmd_textures(sg, argv[2])
     elif argv[0] == 'objimport' and len(argv) > 3:
         ref = Path(argv[argv.index('--ref') + 1]).read_bytes() if '--ref' in argv[4:-1] else None
-        new = import_obj(sg.data, Path(argv[2]).read_text(encoding='utf-8', errors='replace'), ref=ref)
+        new = import_obj(sg.data, Path(argv[2]).read_text(encoding='utf-8', errors='replace'), ref=ref,
+                         remove_missing=removal_arg(argv))
         SceneGraph(new)     # the result must parse
         Path(argv[3]).write_bytes(new)
         print(f'{argv[3]}: {len(new)} bytes')

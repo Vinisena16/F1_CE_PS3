@@ -228,7 +228,7 @@ endif()
 if(WIN32)
   enable_language(RC)
   # the resource compiler's include is not tracked: rebuild the version resource when version.h changes
-  set_source_files_properties(launcher/f1ce_launcher.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/launcher/version.h)
+  set_source_files_properties(launcher/f1ce_launcher.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/version.h;${CMAKE_CURRENT_SOURCE_DIR}/launcher/cm/content_manager.ico")
   add_executable(f1ce_launcher WIN32 launcher/f1ce_launcher.cpp launcher/wheel_tab.cpp runtime/self_decrypt.cpp launcher/f1ce_launcher.rc)
   set_target_properties(f1ce_launcher PROPERTIES COMPILE_OPTIONS "" LINK_OPTIONS "")   # no PGO/LTO
   target_compile_definitions(f1ce_launcher PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00)
@@ -279,5 +279,25 @@ if(F1CE_HOST STREQUAL "SDL")
   else()
     find_package(Threads REQUIRED)
     target_link_libraries(f1ce_launcher_new PRIVATE Threads::Threads)
+  endif()
+  # the Content Manager (season packs, helmet packs): the launcher's look; its Python tools run on the Python shipped
+  # next to it (tools/cm_bundle.py stages python/ and cm_tools/), else the repository's tools/
+  add_executable(f1ce_content_manager launcher/cm/main.cpp launcher/cm/widgets.cpp launcher/cm/pages.cpp launcher/cm/preview.cpp
+    launcher/cm/model3d.cpp
+    launcher/cm/backend.cpp launcher/cm/images.cpp launcher/cm/json.cpp launcher/cm/fs.cpp launcher/ini.cpp
+    ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp ${LAUNCHER_EMBEDS})
+  set_target_properties(f1ce_content_manager PROPERTIES COMPILE_OPTIONS "" LINK_OPTIONS "")   # no PGO/LTO
+  set_source_files_properties(launcher/cm/model3d.cpp PROPERTIES COMPILE_OPTIONS "-O2")   # (the 3D viewer draws on the CPU)
+  target_include_directories(f1ce_content_manager PRIVATE ${LAUNCHER_GEN} ${IMGUI_DIR})
+  target_link_libraries(f1ce_content_manager PRIVATE SDL3::SDL3-static)
+  if(WIN32)
+    set_target_properties(f1ce_content_manager PROPERTIES WIN32_EXECUTABLE ON)
+    set_source_files_properties(launcher/cm/content_manager.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/version.h;${CMAKE_CURRENT_SOURCE_DIR}/launcher/cm/content_manager.ico")
+    target_sources(f1ce_content_manager PRIVATE launcher/cm/content_manager.rc)
+    target_compile_definitions(f1ce_content_manager PRIVATE _WIN32_WINNT=0x0A00)
+    target_link_options(f1ce_content_manager PRIVATE -static)
+  else()
+    target_link_libraries(f1ce_content_manager PRIVATE Threads::Threads)
   endif()
 endif()

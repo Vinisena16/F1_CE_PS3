@@ -11,7 +11,12 @@ namespace ui {
 struct Fonts { ImFont *black, *xbold, *semi, *medium; };   // Exo 2: Black / ExtraBold / SemiBold italic, Medium
 extern Fonts F;
 extern float S;   // pixels per design unit (1280x760 design)
-extern const ImU32 INK, GREY, RED, HELP, WHITE;
+extern const ImU32 RED, WHITE;   // (WHITE: text and marks on carbon, in both themes)
+// the theme (General > Theme): INK text on the body, GREY dimmed, HELP descriptions, BODY the body's background
+extern ImU32 INK, GREY, HELP, BODY;
+void set_theme(bool dark);
+// a grey of the light theme's body as the theme shows it (dark: the same step from a dark grey body, inverted)
+ImU32 G(int v, int alpha = 255);
 
 void carbon(ImDrawList* dl, ImVec2 a, ImVec2 b, float gloss);
 void text(ImDrawList* dl, ImFont* f, float size, ImVec2 p, ImU32 col, const std::string& s, float wrap = 0);   // size: design units

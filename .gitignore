@@ -35,3 +35,5 @@ dbg/rec1/*
 fp_*.glsl
 vp_*.glsl
 freeze_task*.bin
+# downloads of tools/cm_bundle.py (the embeddable Python)
+tools/.cache/
