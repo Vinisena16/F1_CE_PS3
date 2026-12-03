@@ -403,6 +403,56 @@ void sync_mfd_live_values(u32 car, u32 phys) {
     }
 }
 
+// Optional engine telemetry in MFD footer (F1CE_ENGINE_HUD):
+//   0 / unset = off
+//   1 / status = live health status (OK / WARN 75% / BLOWN) without spoiling rolled failure distance
+//   2 / debug  = exact % remaining to rolled engine failure distance + odometer (for reliability testing)
+int engine_hud_mode() {
+    static const int mode = [] {
+        const char* e = getenv("F1CE_ENGINE_HUD");
+        if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) return 0;
+        if (strcmp(e, "2") == 0 || strcmp(e, "debug") == 0 || strcmp(e, "pct") == 0) {
+            LOG_I("mfd: engine telemetry = debug (%% to failure)");
+            return 2;
+        }
+        if (strcmp(e, "1") == 0 || strcmp(e, "status") == 0 || strcmp(e, "health") == 0) {
+            LOG_I("mfd: engine telemetry = status (health)");
+            return 1;
+        }
+        return 0;
+    }();
+    return mode;
+}
+
+std::string format_engine_telemetry(u32 phys) {
+    const int mode = engine_hud_mode();
+    if (mode == 0 || !phys || !mem::readable(phys + 4064, 4)) return {};
+    const float health = ldf(phys + 2384);  // 1.0 = healthy, 0.75 = gradual warning, 0.0 = blown
+    const char* state = (!std::isfinite(health) || health <= 0.01f) ? "BLOWN"
+                      : (health < 0.90f)                            ? "WARN 75%"
+                                                                    : "OK";
+    if (mode == 1) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "ENG: %s", state);
+        return buf;
+    }
+    // Debug mode: odometer (+4032) vs earliest rolled engine failure distance (min(+4056 gradual, +4060 sudden))
+    const float odo = ldf(phys + 4032);
+    const float d_grad = ldf(phys + 4056);
+    const float d_sud = ldf(phys + 4060);
+    float limit = 0.0f;
+    if (std::isfinite(d_grad) && d_grad > 100.0f) limit = d_grad;
+    if (std::isfinite(d_sud) && d_sud > 100.0f && (limit <= 0.0f || d_sud < limit)) limit = d_sud;
+    char buf[64];
+    if (limit > 100.0f && limit < 5000000.0f && std::isfinite(odo) && odo >= 0.0f) {
+        const float pct = std::clamp((1.0f - odo / limit) * 100.0f, 0.0f, 100.0f);
+        snprintf(buf, sizeof(buf), "ENG %s %.0f%% (%.1f/%.1fkm)", state, pct, odo / 1000.0f, limit / 1000.0f);
+    } else {
+        snprintf(buf, sizeof(buf), "ENG %s 100%% (%.1fkm)", state, std::max(0.0f, odo) / 1000.0f);
+    }
+    return buf;
+}
+
 void push_menu_overlay(u32 car, u32 phys, const char* custom_note, u64 popup_ms) {
     sync_mfd_live_values(car, phys);
     g_mfd.ov.visible = true;
@@ -412,8 +462,11 @@ void push_menu_overlay(u32 car, u32 phys, const char* custom_note, u64 popup_ms)
     if (custom_note && *custom_note) {
         g_mfd.ov.note = custom_note;
     } else {
+        const std::string eng = format_engine_telemetry(phys);
         const char* need = (hle_tyre_rule_enabled() && g_rule.pit_stops_active) ? missing_compound_label() : nullptr;
-        if (need) {
+        if (!eng.empty()) {
+            g_mfd.ov.note = eng;
+        } else if (need) {
             char buf[64];
             snprintf(buf, sizeof(buf), "2007 Rule: need %s", need);
             g_mfd.ov.note = buf;

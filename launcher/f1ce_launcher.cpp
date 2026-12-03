@@ -168,6 +168,12 @@ Combo g_combos[] = {
      {{L"Original", nullptr}, {L"Realistic variety (1/2/3-stop)", L"1"}}, 0, GAME,
      L"Mixes 1-stop, 2-stop and 3-stop AI strategies across the grid in 50%/75%/100% races (in the original game, "
      L"100% races skip the strategy randomiser and give every AI team the same stop count)."},
+    {L"AI pit stop speed", L"F1CE_AI_PIT_SPEED",
+     {{L"Original (PS3)", nullptr},
+      {L"Faster (-0.7s)", L"0.7"},
+      {L"Fast (-1.0s)", L"1.0"}}, 0, GAME,
+     L"Shortens AI pit-box stop durations by 0.7 s or 1.0 s so AI pit stops stay competitive against fast human "
+     L"interactive pit stops. Leaves the player's pit stop untouched."},
     {L"Tyre wear", L"F1CE_TYRE_WEAR",
      {{L"Original", nullptr},
       {L"Mild (1.5x + grip drop)", L"1.5"},
@@ -216,6 +222,12 @@ Combo g_combos[] = {
      L"On-track MFD while driving (menus/pause stay normal). Integrated MFD: 1st D-Pad tap opens the 5-row Car MFD "
      L"(Pit Tyre, Brake Bias, TC, ABS, Fuel), Up/Down selects, Left/Right adjusts. Quick D-Pad: 1-tap pit tyres. "
      L"Keyboard: F5 tyres, F6 TC, F7 ABS."},
+    {L"Engine telemetry (MFD)", L"F1CE_ENGINE_HUD",
+     {{L"Off", nullptr},
+      {L"Status (OK / Warning)", L"status"},
+      {L"Debug (% to failure)", L"debug"}}, 0, GAME,
+     L"Optional engine status line in the MFD footer. Status shows OK / WARN 75% / BLOWN without spoiling failures. "
+     L"Debug shows % remaining to the rolled failure distance for testing mechanical reliability."},
     // in-game cameras (runtime/hle_camera.cpp): the second TV pod camera of the view cycle as a broadcast T-cam, and
     // the right stick turning the chase cameras
     {L"Onboard TV camera", L"F1CE_TVCAM",

@@ -58,6 +58,7 @@ __attribute__((weak)) void sub_000E22B0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00113F90(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0062761C(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000BF5C8(PPUContext& __restrict c);
+__attribute__((weak)) void sub_00151640(PPUContext& __restrict c);
 
 namespace {
 
@@ -1409,5 +1410,84 @@ bool tyre_wear_hook(PPUContext& c) {
                   is_dry ? (is_soft ? "soft" : "hard") : "wet/inter", grip_mult, ai_avg * 100.0f);
         }
     }
+    return true;
+}
+
+// ------------------------------------------------------------------ AI pit-stop speed
+// 0x151640(pitBoxCtrl): AI / automatic pit-box stop timer.
+// F1CE_AI_PIT_SPEED: seconds shaved off AI pit stops (e.g. 0.7 or 1.0; default 0 = original).
+static float ai_pit_trim_seconds() {
+    static const float s = [] {
+        const char* e = getenv("F1CE_AI_PIT_SPEED");
+        if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "original") == 0) return 0.0f;
+        char* end = nullptr;
+        float v = strtof(e, &end);
+        if (end && end != e && std::isfinite(v) && v > 0.0f) {
+            v = std::clamp(v, 0.1f, 2.5f);
+            LOG_I("ai pit: trimming AI pit-stop duration by %.2fs", v);
+            return v;
+        }
+        return 0.0f;
+    }();
+    return s;
+}
+
+bool ai_pit_stop_hook(PPUContext& c) {
+    static thread_local bool inside = false;
+    const float trim_s = ai_pit_trim_seconds();
+    if (inside || trim_s <= 0.0f) return false;
+
+    const u32 ctrl = (u32)c.r[3];
+    if (!ctrl || !mem::readable(ctrl + 8, 4)) return false;
+    const u32 car = ld32(ctrl + 8);
+    if (!car || !mem::readable(car + 136, 4)) return false;
+
+    // Never touch the human player's car
+    if (ld32(car + 0x64) & 2u) return false;
+    const u32 tl = mem::readable(0x100DB3B8, 4) ? ld32(0x100DB3B8) : 0;
+    if (tl && mem::readable(tl + 0x1A5C, 88)) {
+        const u32 slot = ld32(car + 0x6C);
+        if (slot < 22 && ld32(tl + 0x1A5C + 4 * slot) == 0) return false;
+    }
+
+    // Only adjust once the AI car has actually stopped in the pit box (car + 132 > 0)
+    const u32 orig_stop_tick = ld32(car + 132);
+    if (orig_stop_tick == 0) return false;
+
+    float hz = 50.025f;
+    if (mem::readable(0x10041BA4, 4)) {
+        const float h = ldf(0x10041BA4);
+        if (std::isfinite(h) && h > 10.0f && h < 240.0f) hz = h;
+    }
+    const u32 trim_ticks = (u32)(trim_s * hz + 0.5f);
+
+    bool patched_tick = false;
+    u32 fake_stop_tick = orig_stop_tick;
+    if (orig_stop_tick > trim_ticks + 100u) {
+        fake_stop_tick = orig_stop_tick - trim_ticks;
+        st32(car + 132, fake_stop_tick);
+        patched_tick = true;
+    }
+
+    bool patched_dur = false;
+    u32 dur_ea = 0;
+    float orig_dur = 0.0f, fake_dur = 0.0f;
+    const u32 sub_obj = ld32(ctrl + 4);
+    if (sub_obj && mem::readable(sub_obj + 32, 4)) {
+        orig_dur = ldf(sub_obj + 32);
+        if (std::isfinite(orig_dur) && orig_dur > trim_s + 1.0f && orig_dur < 120.0f) {
+            dur_ea = sub_obj + 32;
+            fake_dur = orig_dur - trim_s;
+            stf(dur_ea, fake_dur);
+            patched_dur = true;
+        }
+    }
+
+    inside = true;
+    sub_00151640(c);
+    inside = false;
+
+    if (patched_tick && ld32(car + 132) == fake_stop_tick) st32(car + 132, orig_stop_tick);
+    if (patched_dur && ldf(dur_ea) == fake_dur) stf(dur_ea, orig_dur);
     return true;
 }

@@ -224,6 +224,12 @@ std::vector<Option> make_options() {
                        "In 100% races the original game assigns the same pit stop count to every AI team. Realistic "
                        "variety mixes 1-stop, 2-stop and 3-stop strategies across the grid (50%/75%/100% races), "
                        "staggering teammates and recalculating stint fuel automatically."));
+    v.push_back(choice(AI, "AI pit stop speed", "F1CE_AI_PIT_SPEED",
+                       {{"Original (PS3)", nullptr},
+                        {"Faster (-0.7s)", "0.7"},
+                        {"Fast (-1.0s)", "1.0"}}, 0,
+                       "Shortens AI pit-box stop durations by 0.7 s or 1.0 s so AI pit stops remain competitive "
+                       "against fast human interactive pit stops. Leaves the player's pit stop untouched."));
     v.push_back(choice(AI, "Tyre wear", "F1CE_TYRE_WEAR",
                        {{"Original", nullptr},
                         {"Mild (1.5x + grip drop)", "1.5"},
@@ -282,6 +288,13 @@ std::vector<Option> make_options() {
                        "Up/Down selects the row, Left/Right adjusts live, auto-hides after 5 s. "
                        "Quick D-Pad: 1-tap pit tyres (Up=SOFT, Down=HARD, Left=INTER, Right=WET). "
                        "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));
+    v.push_back(choice(AI, "Engine telemetry (MFD)", "F1CE_ENGINE_HUD",
+                       {{"Off", nullptr},
+                        {"Status (OK / Warning)", "status"},
+                        {"Debug (% to failure)", "debug"}}, 0,
+                       "Optional engine status line in the on-track MFD footer. Status shows OK / WARN 75% / BLOWN "
+                       "without spoiling rolled failures. Debug shows exact % remaining to the rolled failure distance "
+                       "for testing mechanical reliability."));
 
     // ---------------------------------------------------------------- Launcher (the theme button of the top band)
     v.push_back(choice(TOP_BAND, "Theme", "theme", {{"Light", nullptr}, {"Dark", "dark"}}, 0,
