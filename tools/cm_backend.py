@@ -5,19 +5,21 @@ while it runs, as one JSON request per line on stdin and one reply per line on s
 
 Request: {"id": n, "cmd": "<name>", ...}. Reply: {"id": n, "ok": true, "result": ..., "log": [lines]} or
 {"id": n, "ok": false, "error": "...", "log": [...]}; "log" holds what the tools printed meanwhile. Requests are
-answered in order, except "backdrop" (seconds of work: a thread of its own, answered when done).
+answered in order, except "backdrop" and "helmet_model" (seconds of work: a thread of their own, answered when done).
 Commands:
   open      {game, pack}            a season pack's database and template, as the window shows them (older packs
                                     updated like the Python Content Manager did), the game's line-up and its problems
   rims      {pack, cars, teams}     rims / tyre files and tyre makers of each team (the cars as edited now)
   new_maker {pack, name, like}      a custom tyre maker: a copy of a maker's sidewall PNGs
   backdrop  {game, base}            the pre-race backdrop made from the game's photos: <base>.png and <base>.json
+  helmet_model {game, dir}          the player profiles' helmet (Helmet0) as <dir>/Helmet0.glb, for the livery editor
 The long tasks (template, build, ...) run as season_pack.py processes of their own, not here.
 """
 import contextlib
 import copy
 import io
 import json
+import shutil
 import sys
 import threading
 import traceback
@@ -331,8 +333,28 @@ def cmd_backdrop(a):
     return {'colours': write_backdrop(usr, a['base'])}
 
 
+def cmd_helmet_model(a):
+    usr = usrdir(a.get('game'))
+    if not usr:
+        raise ValueError('the helmet model needs the game folder')
+    scene = season_pack.Game(usr).scene('offline.wad', 'Animations/Driver/Helmet/Helmet0.sg')
+    if scene is None:
+        raise ValueError('Animations/Driver/Helmet/Helmet0.sg is not in offline.wad')
+    out = Path(a['dir'])
+    stage = out / 'making'      # (the editor loads Helmet0.glb as soon as it exists: moved in when complete)
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True)
+    season_pack.sg.cmd_gltf(scene, stage / 'Helmet0.glb')
+    shutil.rmtree(out / 'Helmet0_textures', ignore_errors=True)
+    if (stage / 'Helmet0_textures').exists():
+        (stage / 'Helmet0_textures').replace(out / 'Helmet0_textures')
+    (stage / 'Helmet0.glb').replace(out / 'Helmet0.glb')
+    shutil.rmtree(stage, ignore_errors=True)
+    return {'file': str(out / 'Helmet0.glb')}
+
+
 COMMANDS = {'open': cmd_open, 'rims': cmd_rims, 'new_maker': cmd_new_maker, 'backdrop': cmd_backdrop,
-            'ping': lambda a: 'pong'}
+            'helmet_model': cmd_helmet_model, 'ping': lambda a: 'pong'}
 
 
 def reply(msg):
@@ -392,7 +414,7 @@ def main():
             except ValueError as e:
                 reply({'id': None, 'ok': False, 'error': f'bad request: {e}', 'log': []})
                 continue
-            if req.get('cmd') == 'backdrop':
+            if req.get('cmd') in ('backdrop', 'helmet_model'):
                 threading.Thread(target=run, args=(req,), daemon=True).start()
             else:
                 run(req)

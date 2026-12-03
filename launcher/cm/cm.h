@@ -1,6 +1,7 @@
 // The Content Manager (f1ce_content_manager): season packs and player helmet packs, the launcher's look (carbon bands,
 // heavy italic Exo 2, red accents) for a mouse-and-keyboard editor. main.cpp: the window, packs, saving, tasks and
-// dialogs; widgets.cpp: the look and the controls; pages.cpp: the sections; preview.cpp: the driver preview editor.
+// dialogs; widgets.cpp: the look and the controls; pages.cpp: the sections; preview.cpp: the driver preview editor;
+// livery.cpp: the player helmet livery editor; model3d.cpp: the 3D models (viewer and editor).
 // The Python side (tools/cm_backend.py, tools/season_pack.py): backend.cpp.
 #pragma once
 #include <functional>
@@ -113,7 +114,7 @@ void drop_target(ImVec2 a, ImVec2 b, std::function<void(const std::string&)> don
 bool drop_hover(ImVec2 a, ImVec2 b);   // a file is being dragged over the window, above this rectangle
 
 // ---------------------------------------------------------------- packs and the loaded data (main.cpp)
-enum Section { TEAMS, DRIVERS, RIMS, STEERING, CREW, CLASSIC, EXTRA, PREVIEW, POINTS, HELMETS, SECTIONS };
+enum Section { TEAMS, DRIVERS, RIMS, STEERING, CREW, CLASSIC, EXTRA, PREVIEW, POINTS, HELMETS, LIVERY, SECTIONS };
 struct PackRef { std::string name, path; bool season; };
 struct Season {
     Json ents, dyn, roles, figures, orig_drivers, orig_teams, rims;
@@ -168,6 +169,9 @@ void forms_reset();             // the open fields read their values again (the 
 bool forms_valid(std::string* what);   // no field holds a value that is not valid
 void preview_page(float x0, float y0, float x1, float y1);
 void preview_reset();           // another pack
+void livery_page(float x0, float y0, float x1, float y1);   // the helmet livery editor (livery.cpp)
+void livery_reset();            // another pack
+bool livery_unsaved();          // layers edited after the last Save helmet
 // the season's rows
 std::vector<Json*> rows_of(int section);
 std::string row_id(const Json& r);

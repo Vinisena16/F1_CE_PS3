@@ -22,32 +22,13 @@
 #include "cm.h"
 #include "fs.h"
 #include "images.h"
+#include "model3d.h"
 
 namespace cm {
-namespace {
-// ---------------------------------------------------------------- data
-struct Level { int w, h; std::vector<uint32_t> px; };   // RGBA (R in the low byte)
-struct Tex { std::vector<Level> levels; };
-struct Mat {
-    std::string name;
-    std::shared_ptr<Tex> base, decal;
-    uint32_t colour = 0xffb4b4b4;
-    bool blend = false, hidden = false;
-};
-struct Vtx { float p[3], n[3], uv0[2], uv1[2]; };
-struct Prim { int mat; std::vector<uint32_t> idx; };
-struct Model {
-    std::vector<Vtx> v;
-    std::vector<Prim> prims;
-    std::vector<Mat> mats;
-    float mn[3] = {1e9f, 1e9f, 1e9f}, mx[3] = {-1e9f, -1e9f, -1e9f};
-    size_t tris = 0;
-};
-
-std::shared_ptr<Tex> make_tex(const Pixels& p) {
+namespace m3d {
+std::shared_ptr<Tex> make_tex(int w, int h, const uint32_t* px) {
     auto t = std::make_shared<Tex>();
-    Level l{p.w, p.h, std::vector<uint32_t>((size_t)p.w * p.h)};
-    memcpy(l.px.data(), p.px.data(), l.px.size() * 4);
+    Level l{w, h, std::vector<uint32_t>(px, px + (size_t)w * h)};
     t->levels.push_back(std::move(l));
     while (t->levels.back().w > 1 || t->levels.back().h > 1) {   // box-filtered mip chain
         const Level& s = t->levels.back();
@@ -68,6 +49,15 @@ std::shared_ptr<Tex> make_tex(const Pixels& p) {
     }
     return t;
 }
+std::shared_ptr<Tex> make_tex(const Pixels& p) {
+    std::vector<uint32_t> px((size_t)p.w * p.h);
+    memcpy(px.data(), p.px.data(), px.size() * 4);
+    return make_tex(p.w, p.h, px.data());
+}
+}  // namespace m3d
+
+namespace {
+using namespace m3d;
 
 std::shared_ptr<Tex> tex_file(const std::string& path) {
     if (path.empty() || !exists(path)) return nullptr;
@@ -204,12 +194,6 @@ bool read_glb(const std::string& path, Glb& g, std::string& err) {
     g.dir = parent(path);
     return g.doc.type == Json::OBJ;
 }
-
-// how a model's materials and parts are chosen (by kind): texture paths replacing the file's, parts left out
-struct Rules {
-    std::function<std::string(const std::string& material, const std::string& image)> base;   // "" = the file's
-    std::function<bool(const std::string& node_path)> skip;
-};
 
 std::shared_ptr<Tex> glb_image(const Glb& g, int texture_index) {
     const Json* texs = g.doc.get("textures");
@@ -488,7 +472,7 @@ void load_model() {
 }
 
 // ---------------------------------------------------------------- drawing (CPU)
-struct SV { float x, y, iz, light; };
+struct SV { float x, y, iz, dz, light; };   // iz: the weight of perspective-correct interpolation (1: ortho); dz: the depth key
 // bilinear, wrapping (the parts' UVs go past 0..1)
 inline uint32_t sample(const Tex& t, int lv, float u, float v) {
     const Level& l = t.levels[std::min(lv, (int)t.levels.size() - 1)];
@@ -515,11 +499,39 @@ inline uint32_t mix(uint32_t dst, uint32_t src, int a) {   // src over dst, a 0.
     return o;
 }
 
-void render(int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb) {
-    const View& v = g_mv;
-    const Model& m = v.model;
+}  // namespace
+
+namespace m3d {
+Basis basis(const Camera& v, int H) {
+    Basis b;
+    const float cp = std::cos(v.pitch), sp = std::sin(v.pitch), cy = std::cos(v.yaw), sy = std::sin(v.yaw);
+    const float eye[3] = {v.tgt[0] + v.dist * cp * sy, v.tgt[1] + v.dist * sp, v.tgt[2] + v.dist * cp * cy};
+    const float f[3] = {-cp * sy, -sp, -cp * cy};
+    float r[3] = {-f[2], 0, f[0]};   // f x up
+    const float rl = std::sqrt(r[0] * r[0] + r[2] * r[2]);
+    for (float& c : r) c /= rl > 0 ? rl : 1;
+    const float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    memcpy(b.eye, eye, sizeof(eye));
+    memcpy(b.f, f, sizeof(f));
+    memcpy(b.r, r, sizeof(r));
+    memcpy(b.u, u, sizeof(u));
+    b.focal = v.ortho ? H / std::max(1e-6f, v.ortho_h) : (H / 2.0f) / std::tan(0.5f * 32.0f * 3.14159f / 180.0f);
+    return b;
+}
+bool project(const Camera& c, const Basis& b, int W, int H, const float p[3], float& x, float& y) {
+    const float d[3] = {p[0] - b.eye[0], p[1] - b.eye[1], p[2] - b.eye[2]};
+    const float vx = d[0] * b.r[0] + d[1] * b.r[1] + d[2] * b.r[2], vy = d[0] * b.u[0] + d[1] * b.u[1] + d[2] * b.u[2];
+    const float vz = d[0] * b.f[0] + d[1] * b.f[1] + d[2] * b.f[2];
+    const float k = c.ortho ? b.focal : vz > 1e-6f ? b.focal / vz : 0.0f;
+    x = W / 2.0f + vx * k;
+    y = H / 2.0f - vy * k;
+    return c.ortho || vz > 1e-6f;
+}
+
+void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb, std::vector<float>* uvb) {
     col.assign((size_t)W * H, 0);
     zb.assign((size_t)W * H, 0.0f);
+    if (uvb) uvb->assign((size_t)W * H * 2, -1.0f);
     // background: a vertical gradient in the theme's greys
     const bool dark = dark_theme();
     for (int y = 0; y < H; y++) {
@@ -529,15 +541,10 @@ void render(int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb) {
         std::fill(col.begin() + (size_t)y * W, col.begin() + (size_t)(y + 1) * W, c);
     }
     // camera
-    const float cp = std::cos(v.pitch), sp = std::sin(v.pitch), cy = std::cos(v.yaw), sy = std::sin(v.yaw);
-    const float eye[3] = {v.tgt[0] + v.dist * cp * sy, v.tgt[1] + v.dist * sp, v.tgt[2] + v.dist * cp * cy};
-    const float f[3] = {-cp * sy, -sp, -cp * cy};
-    float r[3] = {f[1] * 0 - f[2] * 1, f[2] * 0 - f[0] * 0, f[0] * 1 - f[1] * 0};   // f x up
-    const float rl = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-    for (float& c : r) c /= rl > 0 ? rl : 1;
-    const float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
-    const float focal = (H / 2.0f) / std::tan(0.5f * 32.0f * 3.14159f / 180.0f);
-    const float near_z = std::max(0.01f, v.dist * 0.02f);
+    const Basis bs = basis(v, H);
+    const float *eye = bs.eye, *f = bs.f, *r = bs.r, *u = bs.u;
+    const float focal = bs.focal;
+    const float near_z = v.ortho ? -1e9f : std::max(0.01f, v.dist * 0.02f);
     // light from the camera's upper left, both faces lit
     float L[3];
     for (int k = 0; k < 3; k++) L[k] = -f[k] * 0.75f + u[k] * 0.5f - r[k] * 0.35f;
@@ -551,10 +558,15 @@ void render(int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb) {
         const float x = d[0] * r[0] + d[1] * r[1] + d[2] * r[2], y = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
         const float z = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
         vz[i] = z;
-        const float iz = z > near_z ? 1.0f / z : 0.0f;
         const float nl = std::fabs(p.n[0] * L[0] + p.n[1] * L[1] + p.n[2] * L[2]);
         const bool has_n = p.n[0] != 0 || p.n[1] != 0 || p.n[2] != 0;
-        sv[i] = {W / 2.0f + x * iz * focal, H / 2.0f - y * iz * focal, iz, has_n ? 0.38f + 0.72f * nl : 0.85f};
+        const float light = has_n ? 0.38f + 0.72f * nl : 0.85f;
+        if (v.ortho) {   // (the depth key: nearer is larger, always > 0 in front of the far plane)
+            sv[i] = {W / 2.0f + x * focal, H / 2.0f - y * focal, 1.0f, 1.0f / (z + 4 * v.dist + 1), light};
+        } else {
+            const float iz = z > near_z ? 1.0f / z : 0.0f;
+            sv[i] = {W / 2.0f + x * iz * focal, H / 2.0f - y * iz * focal, iz, iz, light};
+        }
     }
     struct Tri { uint32_t a, b, c; int mat; float z; };
     std::vector<Tri> blended;
@@ -585,9 +597,9 @@ void render(int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb) {
                 float w1 = ((C.x - px) * (A.y - py) - (C.y - py) * (A.x - px)) * inv;
                 float w2 = 1 - w0 - w1;
                 if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                const float iz = w0 * A.iz + w1 * B.iz + w2 * C.iz;
+                const float iz = w0 * A.iz + w1 * B.iz + w2 * C.iz, dk = w0 * A.dz + w1 * B.dz + w2 * C.dz;
                 float& zd = zb[(size_t)y * W + x];
-                if (iz <= zd) continue;
+                if (dk <= zd) continue;
                 // perspective-correct weights
                 const float a = w0 * A.iz / iz, b = w1 * B.iz / iz, c = w2 * C.iz / iz;
                 uint32_t texel = mt.colour;
@@ -607,7 +619,12 @@ void render(int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb) {
                     out = mix(out, lit, al);
                 } else {
                     out = lit | 0xff000000u;
-                    zd = iz;
+                    zd = dk;
+                    if (uvb) {
+                        float* q = &(*uvb)[((size_t)y * W + x) * 2];
+                        q[0] = a * va.uv0[0] + b * vb.uv0[0] + c * vc.uv0[0];
+                        q[1] = a * va.uv0[1] + b * vb.uv0[1] + c * vc.uv0[1];
+                    }
                 }
             }
         }
@@ -627,11 +644,17 @@ void render(int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb) {
     std::sort(blended.begin(), blended.end(), [](const Tri& a, const Tri& b) { return a.z > b.z; });
     for (const Tri& t : blended) draw(t.a, t.b, t.c, m.mats[t.mat], true);
 }
+}  // namespace m3d
+
+namespace {
 
 void update_texture(int W, int H) {
     View& v = g_mv;
     const int s = v.fine ? 2 : 1;
-    render(W * s, H * s, s == 1 ? v.color : v.big, v.depth);
+    Camera cam;
+    cam.yaw = v.yaw, cam.pitch = v.pitch, cam.dist = v.dist;
+    memcpy(cam.tgt, v.tgt, sizeof(cam.tgt));
+    render(v.model, cam, W * s, H * s, s == 1 ? v.color : v.big, v.depth);
     if (s == 2) {   // 2x2 box down to the shown size
         v.color.resize((size_t)W * H);
         for (int y = 0; y < H; y++)
@@ -713,6 +736,19 @@ void open_model(Model3D kind, const std::string& id) {
     reset_camera();
 }
 bool model_viewer_open() { return g_mv.on; }
+
+bool m3d::load_glb(const std::string& path, const Rules& rules, Model& m, std::string& err) {
+    Glb g;
+    if (!read_glb(path, g, err)) return false;
+    std::map<std::string, std::shared_ptr<Tex>> cache;
+    const int base = (int)m.mats.size();
+    glb_materials(g, rules, m, cache);
+    if (!glb_meshes(g, rules, m, base)) {
+        err = "no meshes";
+        return false;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------- the overlay
 void model_viewer() {

@@ -44,7 +44,7 @@ const char* USED_LEGEND =
     "(white = reflective, black = matte); the cars that had one reflectivity all over get a white mask, which Build adds to "
     "the car once it is edited.";
 const char* NAMES[SECTIONS] = {"TEAMS", "DRIVERS", "RIMS & TYRES", "STEERING WHEELS", "PIT CREWS & GARAGE",
-                               "CLASSIC CARS", "EXTRA DRIVERS", "DRIVER PREVIEWS", "POINTS", "PLAYER HELMETS"};
+                               "CLASSIC CARS", "EXTRA DRIVERS", "DRIVER PREVIEWS", "POINTS", "PLAYER HELMETS", "LIVERY EDITOR"};
 
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 
@@ -878,8 +878,8 @@ void points_page() {
 
 void helmets_page(float x0, float y0, float x1, float y1) {
     if (!detail_begin("helmets", x0, y0, x1, y1)) return detail_end();
-    detail_header(pack()->name, "Player helmet designs: the helmets of the profiles (Drivers/Players/Player00-44). No Build: the launcher's "
-                                "helmet pack setting makes the game use them.");
+    detail_header(pack()->name, "Player helmet designs: the helmets of the profiles (Drivers/Players/Player00-44). Edit a PNG (or paint one "
+                                "in the Livery Editor tab), then Build; the launcher's helmet pack setting makes the game use them.");
     if (A.helmets.empty()) empty_page("No helmet designs in this folder");
     card_grid_begin(200);
     for (const std::string& d : A.helmets) card({d, join(join(pack()->path, d), "Colour.png"), ""});
@@ -934,7 +934,7 @@ const char* section_name(int s) { return NAMES[s]; }
 bool section_visible(int s) {
     const PackRef* p = pack();
     if (!p) return false;
-    return p->season ? s != HELMETS : s == HELMETS;
+    return p->season ? s != HELMETS && s != LIVERY : s == HELMETS || s == LIVERY;
 }
 void forms_reset() { g_fields.clear(); }
 bool forms_valid(std::string* what) {
@@ -971,6 +971,7 @@ void page_keys(int s) {
 
 void page(int s, float x0, float y0, float x1, float y1) {
     if (s == HELMETS) return helmets_page(x0, y0, x1, y1);
+    if (s == LIVERY) return livery_page(x0, y0, x1, y1);
     if (!season_open()) return;
     if (s == PREVIEW) return preview_page(x0, y0, x1, y1);
     if (s == POINTS) {

@@ -14,6 +14,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <mutex>
 
@@ -283,6 +284,7 @@ void open_pack(int index, bool force) {
     for (std::string& s : A.sel) s.clear();
     forms_reset();
     preview_reset();
+    livery_reset();
     const PackRef* p = pack();
     if (!p) return;
     g_user.set("paths", "last_pack", p->name);
@@ -415,8 +417,12 @@ void run_task(std::vector<std::string> args, std::function<void()> then) {
 void build() {
     const PackRef* p = pack();
     if (!p || A.loading) return;
-    if (!p->season) {
-        message("Build", "Player helmet packs need no Build: the game reads their PNGs.");
+    if (!p->season) {   // (the game reads the built GTFs, not the PNGs)
+        if (!exists(join(p->path, "template.json"))) {
+            message("Build", "This helmet pack has no template.json (not made by the Content Manager / season_pack.py): nothing to build.");
+            return;
+        }
+        run_task({"build", p->path});
         return;
     }
     if (!A.season.has_template) {
@@ -912,7 +918,7 @@ void frame() {
     x += std::max(text_w(F.black, 25, "CONTENT MANAGER"), text_w(F.semi, 12.5f, "F1 CHAMPIONSHIP EDITION  ·  v" F1CE_VERSION_SHORT)) + 34 * S;
     // right: build, save, folders
     float rx = W - 20 * S;
-    const bool can_build = pack() && pack()->season && !A.loading && !A.task;
+    const bool can_build = pack() && !A.loading && !A.task;
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
     {
         const float bw = text_w(F.xbold, 14, "BUILD") + 40 * S + text_w(F.semi, 11, "F5") + 22 * S;
@@ -932,7 +938,7 @@ void frame() {
         const float zw = text_w(F.xbold, 14, "EXPORT .ZIP") + 40 * S;
         rx -= zw + 10 * S;
         ImGui::SetCursorScreenPos(ImVec2(rx, 21 * S));
-        if (button("share", "Export .zip", Btn::GHOST, zw, nullptr, can_build,
+        if (button("share", "Export .zip", Btn::GHOST, zw, nullptr, can_build && pack()->season,
                    "Builds the pack, then writes a .zip with only what the game needs to run it (no editable pictures or "
                    "3D models): the pack to give to other players, who extract it into their MODS folder."))
             share_pack();
@@ -1131,6 +1137,39 @@ ImFont* add_font(const unsigned char* data, unsigned size) {
     return ImGui::GetIO().Fonts->AddFontFromMemoryTTF((void*)data, (int)size, 18.0f, &c);
 }
 
+// F1CE_CM_MOUSE (tests, with F1CE_CM_SHOT and F1CE_CM_SHOT_AFTER): mouse drags given to ImGui as if made by hand
+// (posted window messages do not do: SDL drops them, the real mouse being elsewhere), "x0,y0,x1,y1[,r]" in window
+// pixels, ';' between drags (r: the right button; a drag to the same point is a click); from the 120th frame
+void test_mouse() {
+    static const char* spec = SDL_getenv("F1CE_CM_MOUSE");
+    static std::vector<std::array<int, 5>> drags;
+    static int frame = 0;
+    if (!spec || !*spec) return;
+    if (frame == 0)
+        for (const char* p = spec; *p;) {
+            std::array<int, 5> d{0, 0, 0, 0, 0};
+            char r = 0;
+            const int n = sscanf(p, "%d,%d,%d,%d,%c", &d[0], &d[1], &d[2], &d[3], &r);
+            if (n < 4) break;
+            d[4] = r == 'r';
+            drags.push_back(d);
+            const char* semi = strchr(p, ';');
+            if (!semi) break;
+            p = semi + 1;
+        }
+    const int at = frame++ - 120;
+    if (at < 0) return;
+    const int k = at / 24, step = at % 24;   // each drag: move, press, 12 moves, release, a pause
+    if (k >= (int)drags.size()) return;
+    const auto& d = drags[k];
+    ImGuiIO& io = ImGui::GetIO();
+    const int btn = d[4] ? ImGuiMouseButton_Right : ImGuiMouseButton_Left;
+    if (step == 0) io.AddMousePosEvent((float)d[0], (float)d[1]);
+    else if (step == 2) io.AddMouseButtonEvent(btn, true);
+    else if (step >= 3 && step <= 14) io.AddMousePosEvent(d[0] + (d[2] - d[0]) * (step - 2) / 12.0f, d[1] + (d[3] - d[1]) * (step - 2) / 12.0f);
+    else if (step == 16) io.AddMouseButtonEvent(btn, false);
+}
+
 // F1CE_CM_SHOT: the window as a PNG once everything is in, then quit
 void maybe_shot() {
     static const char* shot = SDL_getenv("F1CE_CM_SHOT");
@@ -1139,6 +1178,11 @@ void maybe_shot() {
     const bool busy = A.loading || images::busy() || backend::busy_requests() || A.season.rims_loading;
     calm = busy ? 0 : calm + 1;
     if (calm < 20) return;
+    // F1CE_CM_SHOT_AFTER=<ms>: that much later (tests that post mouse messages to the window meanwhile)
+    static const char* after = SDL_getenv("F1CE_CM_SHOT_AFTER");
+    static Uint64 calm_at = 0;
+    if (!calm_at) calm_at = SDL_GetTicks();
+    if (after && SDL_GetTicks() - calm_at < (Uint64)atoi(after)) return;
     if (SDL_getenv("F1CE_CM_SAVE")) {   // (tests: the files a Save writes, compared with season_pack.py's)
         A.dirty = true;
         save();
@@ -1288,6 +1332,9 @@ int run(int argc, char** argv) {
                     g_quit = true;
                 };
                 dialog(std::move(d));
+            } else if (livery_unsaved()) {
+                confirm("Quit", "The livery editor's last edits are not in the helmet yet (Save helmet). The layers are kept: "
+                                "they can be saved next time.", "Quit anyway", [] { g_quit = true; });
             } else {
                 g_quit = true;
             }
@@ -1315,6 +1362,7 @@ int run(int argc, char** argv) {
         if (S <= 0) S = g_zoom;
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        test_mouse();
         ImGui::NewFrame();
         frame();
         ImGui::Render();
