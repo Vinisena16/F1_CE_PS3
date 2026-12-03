@@ -278,6 +278,13 @@ std::vector<Option> make_options() {
                         {"High (dramatic)", "high"}}, 0,
                        "Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
                        "or eligible from lap 1 with no lap protection). High increases native component failure rates."));
+    v.push_back(choice(AI, "Oil stains", "F1CE_OIL_STAINS",
+                       {{"Original (PS3)", nullptr},
+                        {"Fair (AI also loses grip)", "fair"},
+                        {"Off (no oil on track)", "off"}}, 0,
+                       "Controls oil slicks left on track after engine failures. Fair keeps oil slicks and makes AI cars "
+                       "also lose tyre grip when driving over oil. Off prevents oil slicks from spawning while keeping "
+                       "engine smoke and retirements intact."));
     v.push_back(choice(AI, "On-track MFD", "F1CE_ONTRACK_MFD",
                        {{"Off (original)", nullptr},
                         {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", "1"},

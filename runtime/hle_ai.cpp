@@ -1269,12 +1269,35 @@ float soft_grip_boost() {
     return boost;
 }
 
+enum class OilMode { original, fair, off };
+
+static OilMode oil_mode() {
+    static const OilMode mode = [] {
+        const char* e = getenv("F1CE_OIL_STAINS");
+        if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "original") == 0) return OilMode::original;
+        std::string s(e);
+        for (char& ch : s) ch = (char)tolower((unsigned char)ch);
+        if (s == "1" || s == "fair" || s == "ai") {
+            LOG_I("oil stains: fair mode (AI cars also lose tyre grip on oil)");
+            return OilMode::fair;
+        }
+        if (s == "2" || s == "off" || s == "none") {
+            LOG_I("oil stains: disabled (no oil slicks spawned on track)");
+            return OilMode::off;
+        }
+        return OilMode::original;
+    }();
+    return mode;
+}
+
 // 0x113F90(car): updates tyre temperature, per-wheel wear (car + 0x8B0), and final 4-wheel tyre grip (car + 0x4D0).
 bool tyre_wear_hook(PPUContext& c) {
     static thread_local bool inside = false;
     const TyreWearConfig& cfg = tyre_wear_config();
     const float s_boost = soft_grip_boost();
-    if (inside || (cfg.mode == TyreWearMode::original && s_boost <= 1.0005f && !ai_compounds_enabled())) return false;
+    if (inside || (cfg.mode == TyreWearMode::original && s_boost <= 1.0005f && !ai_compounds_enabled() &&
+                   oil_mode() != OilMode::fair))
+        return false;
 
     const u32 car = (u32)c.r[3];
     // Bit 1 of car + 0x1148 is SET when tyre wear is active (0x114988 runs when (flags & 2) != 0)
@@ -1370,6 +1393,19 @@ bool tyre_wear_hook(PPUContext& c) {
                 } else {
                     g_ai_soft_pace[slot] = 1.0f;
                 }
+            }
+        }
+    }
+
+    // Fair oil stains: carPhys + 716 (0x2CC) holds live oil slick intensity [0..1] from sub_0014E788.
+    // Apply proportional tyre grip loss to AI cars driving over oil so they slide/lose pace like the player.
+    if (is_ai && oil_mode() == OilMode::fair && mem::readable(car + 716, 4)) {
+        const float oil = ldf(car + 716);
+        if (std::isfinite(oil) && oil > 0.01f) {
+            const float oil_mult = std::clamp(1.0f - oil * 0.45f, 0.35f, 1.0f);
+            for (int i = 0; i < 4; i++) {
+                const float g = ldf(car + 0x4D0 + 4 * i);
+                if (std::isfinite(g) && g > 0.0f) stf(car + 0x4D0 + 4 * i, g * oil_mult);
             }
         }
     }
@@ -1489,5 +1525,13 @@ bool ai_pit_stop_hook(PPUContext& c) {
 
     if (patched_tick && ld32(car + 132) == fake_stop_tick) st32(car + 132, orig_stop_tick);
     if (patched_dur && ldf(dur_ea) == fake_dur) stf(dur_ea, orig_dur);
+    return true;
+}
+
+// 0x14ECE4(oilPool, ...): allocates one of 4 oil slick slots after an engine/hydraulics blowout.
+// Returning -1 cleanly skips laying down an oil slick while keeping engine smoke and DNF intact.
+bool oil_slick_alloc_hook(PPUContext& c) {
+    if (oil_mode() != OilMode::off) return false;
+    c.r[3] = 0xFFFFFFFFFFFFFFFFull;
     return true;
 }

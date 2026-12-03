@@ -214,6 +214,12 @@ Combo g_combos[] = {
       {L"High (dramatic)", L"high"}}, 0, GAME,
      L"Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
      L"or eligible from lap 1 with no lap protection). High increases native component failure rates."},
+    {L"Oil stains", L"F1CE_OIL_STAINS",
+     {{L"Original (PS3)", nullptr},
+      {L"Fair (AI also loses grip)", L"fair"},
+      {L"Off (no oil on track)", L"off"}}, 0, GAME,
+     L"Controls oil slicks left on track after engine failures. Fair makes AI cars also lose tyre grip on oil. "
+     L"Off prevents oil slicks from spawning while keeping engine smoke and retirements intact."},
     {L"On-track MFD", L"F1CE_ONTRACK_MFD",
      {{L"Off (original)", nullptr},
       {L"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", L"1"},
