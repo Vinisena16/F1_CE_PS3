@@ -69,6 +69,8 @@ struct Project {
     int size = 512;                  // the texture written (square)
     unsigned char base[3] = {235, 235, 235};
     bool original = true;            // the original picture under the layers instead of the base colour
+    bool details = false;            // the helmet details over every layer (off with the original picture: a design
+                                     // painted elsewhere has its own; on with a base colour)
     std::vector<Layer> layers;       // bottom first
 };
 
@@ -159,6 +161,7 @@ Json project_json(const Project& p) {
     j["size"] = Json::integer(p.size);
     j["base"] = Json::string(hex(p.base));
     j["original"] = Json::boolean(p.original);
+    j["details"] = Json::boolean(p.details);
     Json ls = Json::array();
     for (const Layer& l : p.layers) ls.a.push_back(layer_json(l));
     j["layers"] = ls;
@@ -169,6 +172,7 @@ Project project_of(const Json& j) {
     p.size = (int)num(j, "size", 512) >= 1024 ? 1024 : 512;
     unhex(j.str("base"), p.base);
     p.original = flag(j, "original", true);
+    p.details = flag(j, "details", !p.original);
     if (const Json* ls = j.get("layers"))
         for (const Json& l : ls->a) p.layers.push_back(layer_of(l));
     return p;
@@ -652,7 +656,7 @@ void compose(int step, std::vector<float>& out, int& N) {
                             const float a = cover(g_inst[k], g, x, y, i, (float)step, rgb);
                             if (a > 0) blend_into(c, rgb, a, g_inst[k].l.blend);
                         }
-                        if (det.tex) {   // the details, over everything
+                        if (det.tex && g_prj.details) {   // the details, over everything
                             if (const uint32_t px = sample_clamp(*det.tex, det_lv, (x + 0.5f) / g.R, (y + 0.5f) / g.R); px >> 24) {
                                 const float rgb[3] = {(px & 255) / 255.0f, (px >> 8 & 255) / 255.0f, (px >> 16 & 255) / 255.0f};
                                 blend_into(c, rgb, (px >> 24) / 255.0f, 0);
@@ -1263,20 +1267,6 @@ bool toggle(const char* id, const std::string& label, bool& v, float w, const ch
 void layer_rows(float w) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float rh = 46 * S;
-    {   // the details: always on top, not editable
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + rh), G(218));
-        const ImVec2 q(p.x + 40 * S, p.y + 8 * S);
-        checker(dl, q, ImVec2(q.x + 30 * S, q.y + 30 * S), 5 * S);
-        const ImVec2 sc(q.x + 15 * S, q.y + 15 * S);   // (a screw)
-        dl->AddCircleFilled(sc, 10 * S, IM_COL32(30, 30, 30, 255));
-        dl->AddCircleFilled(sc, 6 * S, IM_COL32(190, 190, 190, 255));
-        dl->AddLine(ImVec2(sc.x - 4 * S, sc.y), ImVec2(sc.x + 4 * S, sc.y), IM_COL32(60, 60, 60, 255), 1.5f * S);
-        text(dl, F.xbold, 14.5f, ImVec2(p.x + 80 * S, p.y + 5 * S), INK, "HELMET DETAILS");
-        text(dl, F.medium, 12, ImVec2(p.x + 80 * S, p.y + 25 * S), HELP,
-             details().tex ? "Vents and screws: always on top" : "base_player_helmet.png could not be read");
-        ImGui::Dummy(ImVec2(w, rh + 3 * S));
-    }
     for (int i = (int)g_prj.layers.size() - 1; i >= 0; i--) {   // top first
         Layer& l = g_prj.layers[i];
         ImGui::PushID(i);
@@ -1371,9 +1361,11 @@ void layer_rows(float w) {
 
 void base_box(float w) {
     group_title("Base", "Under every layer: one colour, or the design as it was before the editor. The visor keeps the original picture "
-                        "either way (its tint and strip) unless a layer paints it.");
+                        "either way (its tint and strip) unless a layer paints it. Over every layer: the helmet details (vents, screws), "
+                        "unless switched off (a design painted elsewhere keeps its own).");
     const ImVec2 p = ImGui::GetCursorScreenPos();
     if (colour_edit("basecol", g_prj.base, 44 * S, 32 * S)) {
+        if (g_prj.original) g_prj.details = true;
         g_prj.original = false;
         changed();
         commit();
@@ -1381,18 +1373,31 @@ void base_box(float w) {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("The base colour");
     ImGui::SetCursorScreenPos(ImVec2(p.x + 52 * S, p.y));
     if (button("basebtn", "Base colour", g_prj.original ? Btn::LIGHT : Btn::DARK, 0, nullptr, true,
-               "The helmet in one colour under the layers (click the swatch to choose it).")) {
+               "The helmet in one colour under the layers (click the swatch to choose it); the helmet details on.")) {
+        if (g_prj.original) g_prj.details = true;
         g_prj.original = false;
         changed();
         commit();
     }
     ImGui::SameLine(0, 6 * S);
     if (button("baseorig", "Original design", g_prj.original ? Btn::DARK : Btn::LIGHT, 0, nullptr, g_orig != nullptr,
-               "The design as it was before the editor under the layers.")) {
+               "The design as it was before the editor under the layers; the helmet details off (it has its own).")) {
+        if (!g_prj.original) g_prj.details = false;
         g_prj.original = true;
         changed();
         commit();
     }
+    ImGui::Dummy(ImVec2(0, 4 * S));
+    // the helmet details: on / off
+    if (button("details", g_prj.details ? "Helmet details: on" : "Helmet details: off", g_prj.details ? Btn::DARK : Btn::LIGHT, 0, nullptr,
+               details().tex != nullptr,
+               "The helmet's vents and screws over every layer (base_player_helmet.png). Off: nothing is added, e.g. for a design "
+               "painted elsewhere that has its own.")) {
+        g_prj.details = !g_prj.details;
+        changed();
+        commit();
+    }
+    if (!details().tex) note("base_player_helmet.png could not be read.");
     ImGui::Dummy(ImVec2(0, 4 * S));
     Grid g = grid_begin(2, 150, 58);
     grid_cell(g);
@@ -1856,7 +1861,7 @@ void livery_page(float x0, float y0, float x1, float y1) {
         g_comp_dirty = true;
     }
     // F1CE_CM_LIVERY (tests): "demo" (sample layers in place of the design's), a view (front, left, back, right, top,
-    // 2d), "sel=<n>" (the selected layer), space separated; once the helmet is in
+    // 2d), "sel=<n>" (the selected layer), "details" / "nodetails", "save", space separated; once the helmet is in
     if (static const char* t = SDL_getenv("F1CE_CM_LIVERY"); t && g_geo.ok) {
         static bool done = false;
         if (!done) {
@@ -1866,6 +1871,7 @@ void livery_page(float x0, float y0, float x1, float y1) {
             if (has("demo")) {
                 g_prj.layers.clear();
                 g_prj.original = false;
+                g_prj.details = true;
                 g_prj.base[0] = 20, g_prj.base[1] = 40, g_prj.base[2] = 120;
                 set_view(PI / 2, 0);   // stripes and a disc from the left, mirrored
                 add_layer(RECT);
@@ -1900,6 +1906,11 @@ void livery_page(float x0, float y0, float x1, float y1) {
                 if (has(views[k][0])) set_view(yaws[k], k == 4 ? 1.5705f : 0);
             if (has("2d")) g_v.two_d = true;
             if (const size_t at = s.find(" sel="); at != std::string::npos) g_sel = std::min((int)g_prj.layers.size() - 1, atoi(s.c_str() + at + 5));
+            if (has("nodetails") || has("details")) {
+                g_prj.details = has("details");
+                changed();
+                commit();
+            }
             if (has("save")) save_helmet();
         }
     }
