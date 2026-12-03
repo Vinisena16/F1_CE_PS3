@@ -451,10 +451,14 @@ void on_offence(u32 car, u32 tick, bool retail_severe_cut) {
     bool severe = retail_severe_cut;
     int entry_pos = 0;
 
+    bool has_excursion = false;
     if (g_ps.off_track) {
         const float actual_s = (tick > g_ps.off_entry_tick) ? ((float)(tick - g_ps.off_entry_tick) / hz) : 0.0f;
         const float exp_s = expected_segment_time(g_ps.off_entry_progress, car_lap_progress(car));
-        if (exp_s > 0.0f && actual_s > 0.05f) gain_s = std::clamp(exp_s - actual_s, -5.0f, 10.0f);
+        if (exp_s > 0.0f && actual_s > 0.05f) {
+            gain_s = std::clamp(exp_s - actual_s, -5.0f, 10.0f);
+            has_excursion = true;
+        }
         const int cur_pos = car_race_pos(car);
         pos_gained = (g_ps.off_entry_pos > 0 && cur_pos > 0 && cur_pos < g_ps.off_entry_pos);
         severe = severe || g_ps.off_severe_cut;
@@ -465,6 +469,15 @@ void on_offence(u32 car, u32 tick, bool retail_severe_cut) {
         pos_gained = g_ps.last_exc_pos_gained;
         severe = severe || g_ps.last_exc_severe;
         entry_pos = g_ps.last_exc_entry_pos;
+        has_excursion = true;
+    }
+
+    // Running wide without cutting a chicane, gaining a position, or gaining time
+    // (e.g. running wide at France T5 and losing >= 0.15s) should not cost a Steward Warning.
+    if (has_excursion && !pos_gained && !severe && !g_ps.gb_active && gain_s <= -0.15f) {
+        LOG_I("penalty: off-track excursion on lap %d with no advantage (gain %+.2fs) -> no warning",
+              cur_lap, gain_s);
+        return;
     }
 
     const bool blatant_shortcut = (gain_s >= 0.45f) || pos_gained || (severe && gain_s >= 0.25f);
