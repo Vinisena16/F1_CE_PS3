@@ -781,8 +781,15 @@ bool opening_laps_failure_hook(PPUContext& c) {
         if (plan.fault == reliability2006::Fault::none ||
             (protect_opening ? laps <= 2 : laps < 1) || laps > 150 ||
             (ld32(car + 104) & 0x0C000000u)) return true;
-        const double distance = ldf(phys + 4032);
+        const double odo_raw = ldf(phys + 4032);
+        const double odo = (std::isfinite(odo_raw) && odo_raw >= 0.0) ? odo_raw : 0.0;
         const double lap_length = track_length_m();
+        // Native Career Resume resets phys + 4032 (physics odometer) to 0 while restoring
+        // completed laps (car + 0x5C) and lap progress (car + 0x54). Use the larger of the
+        // two so scheduled mechanical failures still fire on their exact target lap after Resume.
+        const int cur_lap = std::max(0, (int)(s16)ld16(car + 0x5C));
+        const double lap_distance = ((double)cur_lap + (double)car_lap_progress(car)) * lap_length;
+        const double distance = std::max(odo, lap_distance);
         const double trigger_m = protect_opening
             ? lap_length * (2.0 + plan.fraction * (laps - 2))
             : lap_length * (plan.fraction * laps);
@@ -798,8 +805,11 @@ bool opening_laps_failure_hook(PPUContext& c) {
             field = 4068; damage_bit = 0x20000000; component = "suspension";
         }
         if (!sub_0010E54C) return false;
+        // sub_0010E54C compares ldf(phys + 4032) against ldf(phys + field), so base the
+        // threshold on the live odometer (not lap_distance) so it fires immediately after Resume.
+        const float fire_at = float(odo - 1.0);
         for (u32 off : {4052u, 4056u, 4060u, 4068u, 4072u})
-            stf(phys + off, off == field ? float(distance - 1.0) : 1.0e30f);
+            stf(phys + off, off == field ? fire_at : 1.0e30f);
         dispatching = true;
         sub_0010E54C(c);
         dispatching = false;
