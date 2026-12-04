@@ -493,6 +493,232 @@ if os.getenv("F1CE_UNLOCK_ALL") and type(getmetatable(game)) == "table" then
   end
 end
 
+-- "Races with classic cars" (launcher: F1CE_CLASSIC_RACES): the classic cars in Quick Race, each race a grid of the
+-- player's classic car only (cars of different eras cannot race each other), the drivers the season's.
+-- The classic cars are the team records after the num_teams() season teams, numclassiccars() of them (free ones,
+-- then rewards). The menus list them only in Time Trial: PreRace.lua (Menu.generateTeams), the 3D team select's
+-- activation and gCarRenderer.setForTeamSelect (its car models) add them when game.gamemode() ==
+-- game.mode_testdrive. In Quick Race that question gets mode_testdrive from these builders only: armed by the
+-- num_teams() the two screens call first (PreRace: while its team list is still empty, so not for generateDrivers,
+-- whose Time Trial entry is the classic car's own driver), disarmed by the numclassiccars() that follows the
+-- question; setForTeamSelect asks without num_teams and is wrapped. The classic cars' own rules stay
+-- (game.teamIsClassic: no driving aids, ...).
+-- The player drives a classic car as a season driver, as every Quick Race: the classic cars' drivers (Time Trial's)
+-- have no helmet a race can load, and their records have placeholder names. So in Quick Race the team choices'
+-- classic driver is not taken (the driver stays), PreRace's driver choice keeps a classic team (the team row picks
+-- the car, the driver row the driver), and PreRace's activation, which puts Alonso in a classic team outside Time
+-- Trial, is skipped when the player has a season driver. A player with none races as Alonso.
+-- The grid (GridGenerator.lua randomGridRealistic, or the quick start's copy below) is stored with game.grid(i,
+-- driver, team) and closed by game.entrantcount(n): with a classic player team every car is that team's, in the
+-- order the game drew (the player last).
+if os.getenv("F1CE_CLASSIC_RACES") and type(getmetatable(game)) == "table" then
+  if F1CEClassicRaces == nil then
+    xmove("F1CEClassicRaces", {entries = {}, wrapped = setmetatable({}, {__mode = "k"})})
+  end
+  local C = F1CEClassicRaces
+  local mt = getmetatable(game)
+
+  function C.quickRace()
+    return C.gamemode() == game.mode_custom_race_1p
+  end
+
+  -- PreRace.lua or the 3D team select (TeamSelect.lua), by their own globals (the Menu class can be shared)
+  function C.isPreRace(env)
+    return rawget(env, "setTeam") ~= nil and rawget(env, "setDriver") ~= nil and rawget(env, "getTeam") ~= nil
+  end
+  function C.isTeamSelect(env)
+    return type(rawget(env, "TeamSelect")) == "table" and type(rawget(env, "Menu")) == "table" and
+           rawget(rawget(env, "Menu"), "mTeamSelect") ~= nil
+  end
+
+  -- the screen of the function that called the wrapper (pcall, this function and the wrapper come first)
+  function C.listScreen()
+    for level = 2, 5 do
+      local ok, env = pcall(getfenv, level)
+      if ok and type(env) == "table" and env ~= _G and (C.isPreRace(env) or C.isTeamSelect(env)) then
+        return env
+      end
+    end
+    return nil
+  end
+
+  -- PreRace's team list is being made (generateTeams empties it, then asks num_teams)
+  function C.teamList(env)
+    local menu = rawget(env, "Menu")
+    local team = type(menu) == "table" and menu.mTeam
+    return type(team) == "table" and type(team.mValueMappings) == "table" and next(team.mValueMappings) == nil
+  end
+
+  function C.seasonDriver(driver)
+    for t = 1, C.num_teams() do
+      local info = game.teaminfo(t)
+      if info.driver1 == driver or info.driver2 == driver then
+        return true
+      end
+    end
+    return false
+  end
+
+  function C.classicDriver(driver)
+    local info = game.driverinfo(driver)
+    return info ~= nil and info.team ~= nil and game.teamIsClassic(info.team) == true
+  end
+
+  -- PreRace's driver choice: setDriver(driver, player) sets the driver's team too; a classic team stays
+  function C.wrapSetDriver(env)
+    local setDriver = rawget(env, "setDriver")
+    if C.wrapped[env] == setDriver then
+      return
+    end
+    local wrapped = function(driver, player)
+      local current = game.playercurrent()
+      game.playercurrent(player)
+      local team = game.playerteam()
+      game.playercurrent(current)
+      setDriver(driver, player)
+      if C.quickRace() and game.teamIsClassic(team) then
+        game.playercurrent(player)
+        game.playerteam(team)
+        game.playercurrent(current)
+      end
+    end
+    rawset(env, "setDriver", wrapped)
+    C.wrapped[env] = wrapped
+  end
+
+  function C.classicGrid()
+    return C.quickRace() and game.playercount() == 1 and game.teamIsClassic(game.playerteam())
+  end
+
+  function C.makeGrid(n)
+    local team = game.playerteam()
+    local player = game.playerdriver()
+    if not C.seasonDriver(player) then
+      player = "falonso"
+      C.playerdriver(player)
+    end
+    local drivers = {}
+    for i = 1, n do
+      local d = C.entries[i]
+      if d ~= nil and d ~= player then
+        table.insert(drivers, d)
+      end
+    end
+    while table.getn(drivers) > 21 do
+      table.remove(drivers)
+    end
+    table.insert(drivers, player)
+    for i = 1, table.getn(drivers) do
+      C.grid(i, drivers[i], team)
+    end
+    C.entries = {}
+    print("F1CE: classic race: " .. table.getn(drivers) .. " x " .. tostring(team) .. ", player " .. player)
+    return table.getn(drivers)
+  end
+
+  if C.wrappers == nil then
+    C.wrappers = {
+      num_teams = function()
+        if C.quickRace() then
+          local env = C.listScreen()
+          if env ~= nil and C.isPreRace(env) then
+            C.wrapSetDriver(env)
+            if not C.teamList(env) then
+              env = nil
+            end
+          end
+          if env ~= nil then
+            C.armed = env
+          end
+        end
+        return C.num_teams()
+      end,
+      numclassiccars = function()
+        if C.listed ~= nil then
+          C.keepDriver = C.isPreRace(C.listed)
+        end
+        C.armed = nil
+        C.listed = nil
+        return C.numclassiccars()
+      end,
+      gamemode = function(mode)
+        if mode ~= nil then
+          return C.gamemode(mode)
+        end
+        if C.force then
+          return game.mode_testdrive
+        end
+        if C.armed ~= nil then
+          local armed = C.armed
+          C.armed = nil
+          if C.listScreen() == armed then
+            C.listed = armed
+            return game.mode_testdrive
+          end
+        end
+        local r = gCarRenderer
+        if type(r) == "table" and type(rawget(r, "setForTeamSelect")) == "function" and
+           rawget(r, "setForTeamSelect") ~= C.setForTeamSelect then
+          local setFor = rawget(r, "setForTeamSelect")
+          C.setForTeamSelect = function(self)
+            C.force = C.quickRace()
+            local ok, err = pcall(setFor, self)
+            C.force = false
+            if not ok then
+              error(err)
+            end
+          end
+          rawset(r, "setForTeamSelect", C.setForTeamSelect)
+        end
+        return C.gamemode()
+      end,
+      playerdriver = function(driver)
+        if driver == nil then
+          return C.playerdriver()
+        end
+        if C.quickRace() then
+          local keep = C.keepDriver
+          C.keepDriver = false
+          if C.classicDriver(driver) then
+            return
+          end
+          if keep and driver == "falonso" and game.teamIsClassic(game.playerteam()) and
+             C.seasonDriver(C.playerdriver()) then
+            return
+          end
+        end
+        return C.playerdriver(driver)
+      end,
+      grid = function(i, driver, team)
+        if driver ~= nil and C.classicGrid() then
+          C.entries[i] = driver
+        end
+        if driver == nil then
+          return C.grid(i)
+        end
+        return C.grid(i, driver, team)
+      end,
+      entrantcount = function(n)
+        if n == nil then
+          return C.entrantcount()
+        end
+        if C.classicGrid() then
+          return C.entrantcount(C.makeGrid(n))
+        end
+        C.entries = {}
+        return C.entrantcount(n)
+      end,
+    }
+  end
+  for name, wrapper in pairs(C.wrappers) do
+    local f = rawget(mt, name)
+    if f ~= nil and f ~= wrapper then
+      C[name] = f
+      rawset(mt, name, wrapper)
+    end
+  end
+end
+
 if gClassTextMenu ~= nil and Q.menuPatched ~= tostring(gClassTextMenu) then
   Q.menuPatched = tostring(gClassTextMenu)
   H.patchMenu(gClassTextMenu, true)
@@ -606,7 +832,19 @@ if os.getenv("F1CE_QR_START") and type(graph) == "table" then
       end
     end
     if want then
-      print("F1CE: quick start: driver " .. want .. " is in no team, the profile's driver races")
+      -- (with classic races: a classic car's driver, its team after the season teams)
+    if want and os.getenv("F1CE_CLASSIC_RACES") then
+      local n = game.num_teams()
+      for team = n + 1, n + game.numclassiccars() do
+        local info = game.teaminfo(team)
+        if info.driver1 == want then
+          game.playerdriver(want)
+          game.playerteam(info.name)
+          return
+        end
+      end
+    end
+    print("F1CE: quick start: driver " .. want .. " is in no team, the profile's driver races")
     end
     local current = game.playerdriver()
     if (current == nil or current == "") and first ~= nil then
@@ -782,12 +1020,16 @@ bool lua_os_exit_hook(PPUContext& c) {
 
 // 0x5A8EF0 os.getenv (never called by the game's scripts): os.getenv("F1CE_SCENE3D") is true while the frame shown
 // is a 3D scene (garage, race, pause menus: >= 800 draws), where the patch keeps the button away;
-// os.getenv("F1CE_UNLOCK_ALL") is the launcher option; F1CE_QR_*: the launcher's START QUICK RACE (hle_quickrace.cpp,
+// os.getenv("F1CE_UNLOCK_ALL") and ("F1CE_CLASSIC_RACES") are launcher options; F1CE_QR_*: the launcher's START QUICK RACE (hle_quickrace.cpp,
 // some answer a string: lua_pushstring 0x5898FC, as the original os.getenv does)
 bool quick_start_getenv(const std::string& name, bool& value, std::string& text);   // hle_quickrace.cpp
 bool lua_os_getenv_hook(PPUContext& c) {
     static const bool unlock_all = [] {
         const char* e = getenv("F1CE_UNLOCK_ALL");
+        return e && *e && *e != '0';
+    }();
+    static const bool classic_races = [] {
+        const char* e = getenv("F1CE_CLASSIC_RACES");
         return e && *e && *e != '0';
     }();
     const u32 L = (u32)c.r[3];
@@ -798,6 +1040,7 @@ bool lua_os_getenv_hook(PPUContext& c) {
     std::string text;
     if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
     else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
+    else if (name == "F1CE_CLASSIC_RACES") value = classic_races;
     else if (!quick_start_getenv(name, value, text)) return false;
     if (!text.empty()) {
         static std::string last;

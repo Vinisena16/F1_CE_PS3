@@ -244,6 +244,15 @@ std::vector<Option> make_options() {
                        "All the classic cars and the Jerez circuit in Time Trial, without winning the races, "
                        "championships and medals that unlock them. Your save keeps its real progress: turn it off and "
                        "they are locked again until won."));
+    {
+        Option o = toggle(GENERAL, "Races with classic cars", "F1CE_CLASSIC_RACES",
+                          "The classic cars in Quick Race (the ones you have unlocked, or all of them with the option "
+                          "above). With a classic car, every car of the race is that car: cars of different eras are "
+                          "too different to race each other. Experimental: with a classic car the driving aids stay "
+                          "on whatever your settings, and the Honda RA272's drivers can disappear.");
+        o.experimental = true;
+        v.push_back(o);
+    }
     v.push_back(header(GENERAL, "Debug"));
     v.push_back(toggle(GENERAL, "No log file", "F1CE_NO_LOG",
                        "No f1ce_recomp.log. Keep it off when reporting a bug: the log is what tells what went wrong."));
