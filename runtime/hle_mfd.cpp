@@ -766,6 +766,36 @@ void mfd_pad_filter(host::PadState& s) {
 
     // 2007+ Two-Compound Rule monitoring during Races (even if MFD mode is off)
     if (hle_tyre_rule_enabled() && g_rule.pit_stops_active && !g_rule.wet_waived) {
+        // Also observe the player's live mounted tyre on track so garage/setup starting tyres
+        // are always recorded even if mounted before the race flag activated or before a Resume.
+        if (pit_state == 0 && !finished_or_dnf && is_race_session_mfd(car) && phys && mem::readable(phys + 2491, 1)) {
+            const u8 ttype = ld8(phys + 2489);   // 0=Dry, 1=Inter, 2=Wet
+            const u8 dcomp = ld8(phys + 2490);   // 0=Hard, 1=Soft
+            if (ttype == 1 || ttype == 2) {
+                g_rule.wet_waived = true;
+                LOG_I("tyre_rule: detected player on-track %s -> dry two-compound rule waived",
+                      ttype == 1 ? "INTER" : "WET");
+            } else if (ttype == 0) {
+                bool changed = false;
+                if (dcomp == 1 && !g_rule.human_used_soft) {
+                    g_rule.human_used_soft = true;
+                    changed = true;
+                } else if (dcomp == 0 && !g_rule.human_used_hard) {
+                    g_rule.human_used_hard = true;
+                    changed = true;
+                }
+                if (changed) {
+                    LOG_I("tyre_rule: detected player on-track %s (used S=%d H=%d)",
+                          dcomp ? "SOFT" : "HARD",
+                          g_rule.human_used_soft ? 1 : 0, g_rule.human_used_hard ? 1 : 0);
+                    if (g_rule.human_used_soft && g_rule.human_used_hard && !g_rule.satisfied_toast) {
+                        g_rule.satisfied_toast = true;
+                        push_rule_banner(overlay::PenaltySeverity::Info, "2007 TYRE RULE SATISFIED",
+                                         "Both Soft & Hard compounds used", 4500);
+                    }
+                }
+            }
+        }
         if (track_wetness_mfd() >= 0.25f) {
             g_rule.wet_waived = true;
             LOG_I("tyre_rule: track wetness >= 25%% -> mandatory dry two-compound rule waived");
