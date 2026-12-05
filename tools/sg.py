@@ -780,25 +780,37 @@ def material_donor(sg, alpha):
 
 
 def add_material(data: bytes, name, alpha, tex_name, tex_path, new_gtf: bytes, donor: bytes = None,
-                 spec=None) -> bytes:
+                 extra=None) -> bytes:
     """New .sg bytes with a new material `name` drawing the texture new_gtf (a new Texture node tex_name, tex_path)
-    with the model's uv0: a copy of material_donor's material (its constants and compiled shaders) with the texture
-    swapped, and its specular map spec = (texture name, path, GTF bytes) when the donor has one (else spec is not
-    used). A model without such a material takes it and its shader objects from `donor` (the race model, for the
-    garage model)."""
+    with the model's uv0: a copy of a material (its constants and compiled shaders) with the textures swapped.
+    Opaque: the car's reflective paint (reflection_donor: colour, decal sheet, reflection map, the way the
+    bodywork shines and reflects the scene) when `extra` gives those textures, else material_donor's; with alpha
+    material_donor's. extra = {sampler slot: (texture name, path, GTF bytes)} for the donor's other slots
+    (BaseColour2, Reflectivity, SpecularIntensity; the slots it lacks are not used). A model without the material
+    takes it and its shader objects from `donor` (the race model, for the garage model)."""
     sg = SceneGraph(data)
     if any(m.name == name for m in sg.materials):
         raise ValueError(f'{name}: this model already has a material of that name')
     lay = resource_layout(sg)
-    src = sg if material_donor(sg, alpha) else SceneGraph(donor) if donor else None
-    dm = src and material_donor(src, alpha)
+    extra = extra or {}
+    dsg = SceneGraph(donor) if donor else None
+    src = dm = None
+    if not alpha and {'BaseColour2', 'Reflectivity'} <= set(extra):
+        for cand in (sg, dsg):
+            if cand is not None and reflection_donor(cand):
+                src, dm = cand, reflection_donor(cand)
+                break
+    if dm is None:
+        src = sg if material_donor(sg, alpha) else dsg
+        dm = src and material_donor(src, alpha)
     if dm is None:
         raise ValueError(f'{name}: no material to make it from in this model')
     src_lay = resource_layout(src) if src is not sg else lay
     names, textures = {dm.samplers['BaseColour']: tex_name}, [(tex_name, tex_path, new_gtf)]
-    if spec and 'SpecularIntensity' in dm.samplers:
-        names[dm.samplers['SpecularIntensity']] = spec[0]
-        textures.append(spec)
+    for slot, tex in extra.items():
+        if slot in dm.samplers and slot != 'BaseColour':
+            names[dm.samplers[slot]] = tex[0]
+            textures.append(tex)
     block = _material_block(src, src_lay, dm, name, names)
     return _with_material(data, lay, src, src_lay, block, textures)
 
@@ -932,25 +944,30 @@ class _Nearest:
                    (sum((self.uv1[i][j] - uv1[j]) ** 2 for j in range(2)) if self.uv1 and uv1 else 0))
 
 
-def obj_meshes(text):
+def obj_meshes(text, upright=()):
     """{object name: (positions, uv0, uv1, normals, triangles, triangle materials)} of an OBJ: world space, game UVs
-    (v down), no uv1; normals None when some corner has none; the material of each triangle (usemtl) or None."""
+    (v down: 1 - v, as the exported OBJ's UVs on the upside-down DDS copies of the textures), no uv1; normals None
+    when some corner has none; the material of each triangle (usemtl) or None. upright: the materials whose UVs
+    were made on an upright picture of a texture the game stores upside down (one of the car's own materials given
+    a PNG in the .mtl): their v is kept as it is."""
     objects, v, vt, vn, mats = parse_obj(text)
     out = {}
     for name, faces in objects.items():
         verts, index, tris, tri_mats = [], {}, [], []
         for face, mtl in zip(faces, mats[name]):
             ids = []
+            keep = mtl in upright
             for corner in face:
-                if corner not in index:
-                    index[corner] = len(verts)
-                    verts.append(corner)
-                ids.append(index[corner])
+                if (corner, keep) not in index:
+                    index[(corner, keep)] = len(verts)
+                    verts.append((corner, keep))
+                ids.append(index[(corner, keep)])
             tris += [(ids[0], ids[k], ids[k + 1]) for k in range(1, len(ids) - 1)]
             tri_mats += [mtl] * (len(ids) - 2)
-        uv = [(vt[c[1]][0], 1.0 - vt[c[1]][1]) if c[1] is not None else (0.0, 0.0) for c in verts]
-        nrm = [vn[c[2]] for c in verts] if all(c[2] is not None for c in verts) else None
-        out[name] = ([v[c[0]] for c in verts], uv, None, nrm, tris, tri_mats)
+        uv = [(vt[c[1]][0], vt[c[1]][1] if keep else 1.0 - vt[c[1]][1]) if c[1] is not None else (0.0, 0.0)
+              for c, keep in verts]
+        nrm = [vn[c[2]] for c, _ in verts] if all(c[2] is not None for c, _ in verts) else None
+        out[name] = ([v[c[0]] for c, _ in verts], uv, None, nrm, tris, tri_mats)
     return out
 
 
@@ -1059,12 +1076,12 @@ def mtl_image(mtl_dir, ref):
 SPEC_SUFFIXES = ('_s', '_spec', '_specular')
 
 
-def specular_file(base_file, mtl_dir):
-    """The specular map PNG painted for a material's texture: <texture>_s.png (or _spec, _specular) next to the
-    texture, next to the .mtl or in the team's livery/ folder; None when there is none."""
+def specular_file(base_file, mtl_dir, suffixes=SPEC_SUFFIXES):
+    """The specular map PNG painted for a material's texture: <texture>_s.png (or _spec, _specular; or the given
+    suffixes) next to the texture, next to the .mtl or in the team's livery/ folder; None when there is none."""
     stem = Path(base_file).stem
     for d in (Path(base_file).parent, Path(mtl_dir), Path(mtl_dir).parent / 'livery'):
-        for sfx in SPEC_SUFFIXES:
+        for sfx in suffixes:
             if (d / f'{stem}{sfx}.png').is_file():
                 return d / f'{stem}{sfx}.png'
     return None
@@ -1106,6 +1123,9 @@ def obj_materials(text, base_dir=None):
                     cur['alpha'] = True
                 elif (f := mtl_image(path.parent, rest)) is not None:
                     cur['png'], cur['file'] = f.read_bytes(), f
+                    # the picture the UVs were made on: an upright one (PNG, BMP, ...), not the upside-down DDS
+                    # copy of the game's texture that the exported files name
+                    cur['ref_upright'] = not rest.split()[-1].lower().endswith('.dds')
                 else:
                     cur['problem'] = (f'{Path(rest.split()[-1].replace(chr(92), "/")).name}: not found (put a PNG of '
                                       f'that name next to the .mtl or in livery/)')
@@ -1114,6 +1134,10 @@ def obj_materials(text, base_dir=None):
             info['spec_file'] = specular_file(info['file'], info['mtl_dir'])
         if info['spec_file'] is not None:
             info['spec_png'] = info['spec_file'].read_bytes()
+        if info['file'] is not None:
+            info['refl_file'] = specular_file(info['file'], info['mtl_dir'], ('_reflection',))
+            if info['refl_file'] is not None:
+                info['refl_png'] = info['refl_file'].read_bytes()
     return out
 
 
@@ -1178,11 +1202,50 @@ def specular_texture(info):
     return _material_textures[key]
 
 
+def reflection_texture(info):
+    """GTF bytes (DXT5) of a material's reflection map (the paint's Reflectivity slot): colour = its specular map
+    (specular_texture's picture), alpha = where it reflects the scene: <picture>_reflection.png (greyscale, white =
+    reflective) when there is one ('refl_png'), else the specular map's grey (the shiny parts reflect)."""
+    import hashlib
+    if info.get('spec_png'):
+        w, h, px = gtf.read_image(info['spec_png'])
+        if info.get('spec_from_alpha'):
+            out = bytearray(len(px))
+            out[0::4] = out[1::4] = out[2::4] = px[3::4]
+            px = bytes(out)
+    else:
+        w = h = 8
+        px = bytes((info.get('spec_level', 128),) * 3 + (255,)) * 64
+    px = bytearray(px)
+    if info.get('refl_png'):
+        rw, rh, rp = gtf.read_image(info['refl_png'])
+        mask = rp[0::4] if (rw, rh) == (w, h) else None
+        if mask is None:        # (another size: nearest pixel)
+            mask = bytes(rp[4 * ((y * rh // h) * rw + x * rw // w)] for y in range(h) for x in range(w))
+        px[3::4] = mask
+    else:
+        px[3::4] = px[0::4]
+    px = bytes(px)
+    upright = info.get('upright', False)
+    key = ('refl', hashlib.sha1(px).hexdigest(), w, h, upright)
+    if key not in _material_textures:
+        _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px), kind='DXT5')
+    return _material_textures[key]
+
+
+def empty_decals():
+    """An 8x8 fully transparent decal sheet (a new material on the paint's shaders has no decals)."""
+    if 'decals' not in _material_textures:
+        _material_textures['decals'] = gtf.gtf_from_rgba(8, 8, bytes(4 * 64), kind='DXT5')
+    return _material_textures['decals']
+
+
 def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None) -> bytes:
     """New .sg bytes with a material for each material name the objects' triangles use that the model does not
     have (a Blender material with its own texture or colour: add_material, named like it, texture
-    textures/<name>.gtf, and its specular map textures/<name>_s.gtf: specular_texture). defs = gltf_materials /
-    obj_materials."""
+    textures/<name>.gtf; opaque ones on the car's reflective paint shaders with their reflection map
+    textures/<name>_r.gtf, reflection_texture, else their specular map textures/<name>_s.gtf, specular_texture).
+    defs = gltf_materials / obj_materials."""
     have = {safe(m.name) for m in SceneGraph(data).materials}
     for name in sorted({mt for obj in objects.values() for mt in obj[5] if mt}):
         key = safe(name)
@@ -1192,10 +1255,11 @@ def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None
         if info['problem']:
             log(f'material {name}: {info["problem"]}; its colour is used')
         tex, alpha = material_texture(info)
-        spec = specular_texture(info)
+        extra = {'SpecularIntensity': (f'{key}_spec', f'textures/{key}_s.gtf', specular_texture(info)),
+                 'Reflectivity': (f'{key}_refl', f'textures/{key}_r.gtf', reflection_texture(info)),
+                 'BaseColour2': (f'{key}_decals', f'textures/{key}_decals.gtf', empty_decals())}
         try:
-            data = add_material(data, key, alpha, f'{key}_tex', f'textures/{key}.gtf', tex, donor,
-                                spec=(f'{key}_spec', f'textures/{key}_s.gtf', spec))
+            data = add_material(data, key, alpha, f'{key}_tex', f'textures/{key}.gtf', tex, donor, extra=extra)
         except ValueError as e:
             log(f'material {name}: not made ({e})')
             continue
@@ -1203,6 +1267,9 @@ def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None
         w, h = gtf.Gtf(tex).w, gtf.Gtf(tex).h
         what = (f'specular {Path(info["spec_file"]).name}' if info.get('spec_file') else
                 'specular map' if info.get('spec_png') else f'flat specular {info.get("spec_level", 128)}')
+        slots = set(next(m for m in SceneGraph(data).materials if m.name == key).samplers)
+        what += (', reflects' + (f' ({Path(info["refl_file"]).name})' if info.get('refl_file') else '')
+                 if 'Reflectivity' in slots else '')
         log(f'material {name}: new material ({w}x{h} texture{", with alpha" if alpha else ""}, {what})')
     return data
 
@@ -1668,11 +1735,13 @@ def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=No
     made from the .mtl next to it (base_dir): add_new_materials. remove_missing: the parts the file was exported
     with but lacks become empty placeholders (import_meshes). simple: the detail level a simplified car model
     replaces (simple_car_parts; None: never), its original parts then always become empty placeholders."""
-    objects = obj_meshes(obj_text)
+    defs = obj_materials(obj_text, base_dir)
+    own = {safe(m.name) for m in SceneGraph(data).materials}
+    objects = obj_meshes(obj_text, {n for n, d in defs.items() if safe(n) in own and d.get('ref_upright')})
     renamed = simple_car_parts(data, objects, simple, ref, log)
     if renamed is not None:
         objects, remove_missing = renamed, {simple}
-    data = add_new_materials(data, objects, obj_materials(obj_text, base_dir), log, ref)
+    data = add_new_materials(data, objects, defs, log, ref)
     return import_meshes(data, objects, log, ref, only, changed, remove_missing=remove_missing)
 
 
@@ -1796,8 +1865,12 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
         if safe(m.name) in templates:
             by_kind.setdefault(kind(m), templates[safe(m.name)])
     for m in sg.materials:
-        if safe(m.name) not in templates and kind(m) in by_kind:
-            templates[safe(m.name)], mat_name[safe(m.name)] = by_kind[kind(m)], m.name
+        if safe(m.name) in templates:
+            continue
+        # (a reflective paint material the model's meshes do not use, e.g. in the garage model: the livery's)
+        k = kind(m) if kind(m) in by_kind else (kind(m)[0] - {'Reflectivity'}, kind(m)[1])
+        if k in by_kind:
+            templates[safe(m.name)], mat_name[safe(m.name)] = by_kind[k], m.name
     known = lambda mt: safe(mt) if mt and safe(mt) in templates else None  # noqa: E731
 
     plan = []

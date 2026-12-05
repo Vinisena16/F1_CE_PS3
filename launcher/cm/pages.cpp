@@ -472,8 +472,9 @@ void material_cards(const Json& t) {
     ImGui::Dummy(ImVec2(0, 6 * S));
     group_title("Model materials",
                 "The materials of the edited OBJ (its .mtl) with a picture of their own: Build makes each one a material of the car "
-                "(race and garage models). Colour = map_Kd; specular = map_Ks or <picture>_s.png beside the picture (greyscale, "
-                "white = most shine).");
+                "(race and garage models), shining and reflecting like the car's paint. Colour = map_Kd; specular = map_Ks or "
+                "<picture>_s.png beside the picture (greyscale, white = most shine; it also says where the scene is reflected, "
+                "unless a <picture>_reflection.png mask is there: white = reflective).");
     card_grid_begin(250, 2);
     for (const MtlMat& m : mats) {
         const bool inside = !pack_rel(m.base).empty();

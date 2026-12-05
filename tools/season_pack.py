@@ -56,7 +56,10 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     as windscreen or carbonfiber uses the game's), its map_Kd a PNG of that name
                                     next to the .mtl or in livery/, else the path in the .mtl (PNG or BMP); its
                                     specular map map_Ks or <picture>_s.png (build makes a flat one to paint next
-                                    to a pack PNG that has none). The top wishbones (skinned, in no file) go
+                                    to a pack PNG that has none; it also masks the reflections, unless there is a
+                                    <picture>_reflection.png: white = reflective), on the car's reflective paint.
+                                    A car material of the game (driverswap, ...) given an upright PNG in the .mtl
+                                    keeps the UVs made on it. The top wishbones (skinned, in no file) go
                                     with the rest of their side's suspension arms
   CARS/<team>/model/<team>.glb      with --models: the same car as glTF with both UV sets (UVMap = paint,
                                     UVMap.001 = decals) and the scene tree, using the livery PNGs above (edit them,
