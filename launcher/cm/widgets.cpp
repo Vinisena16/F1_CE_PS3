@@ -506,10 +506,11 @@ void picture(ImDrawList* dl, const std::string& path, ImVec2 a, ImVec2 b, bool f
 }
 }  // namespace
 
-void card_grid_begin(float card_w) {
+void card_grid_begin(float card_w, int multiple) {
     const float avail = ImGui::GetContentRegionAvail().x;
     g_cg.gap = 14 * S;
     g_cg.cols = std::max(1, (int)((avail + g_cg.gap) / (card_w * S + g_cg.gap)));
+    if (multiple > 1) g_cg.cols = std::max(multiple, g_cg.cols / multiple * multiple);   // (pairs stay on one row)
     g_cg.cw = (avail - g_cg.gap * (g_cg.cols - 1)) / g_cg.cols;
     const ImVec2 p = ImGui::GetCursorScreenPos();
     g_cg.x0 = p.x;

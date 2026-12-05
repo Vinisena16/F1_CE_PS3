@@ -285,7 +285,7 @@ if(F1CE_HOST STREQUAL "SDL")
   # the Content Manager (season packs, helmet packs): the launcher's look; its Python tools run on the Python shipped
   # next to it (tools/cm_bundle.py stages python/ and cm_tools/), else the repository's tools/
   add_executable(f1ce_content_manager launcher/cm/main.cpp launcher/cm/widgets.cpp launcher/cm/pages.cpp launcher/cm/preview.cpp
-    launcher/cm/model3d.cpp launcher/cm/livery.cpp
+    launcher/cm/model3d.cpp launcher/cm/livery.cpp launcher/cm/mtl.cpp
     launcher/cm/backend.cpp launcher/cm/images.cpp launcher/cm/json.cpp launcher/cm/fs.cpp launcher/ini.cpp
     ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
     ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp ${LAUNCHER_EMBEDS})

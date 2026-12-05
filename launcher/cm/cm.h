@@ -74,7 +74,7 @@ struct Card {
     std::string title, path, note;
     bool replace = true;   // Replace / drop allowed
 };
-void card_grid_begin(float card_w);
+void card_grid_begin(float card_w, int multiple = 1);   // multiple: columns in multiples of it
 void card(const Card& c);
 void card_grid_end();
 void viewer();            // the full picture over the window (opened by a click on a card)

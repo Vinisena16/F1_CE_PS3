@@ -38,7 +38,9 @@ int g_decoding = 0;
 std::thread g_worker;
 
 bool decode(const std::string& path, Pixels& out, std::string& err) {
-    SDL_Surface* s = SDL_LoadPNG(path.c_str());
+    // (a BMP: a model's texture made elsewhere, named by its .mtl)
+    const bool bmp = lower(path).size() > 4 && lower(path).substr(path.size() - 4) == ".bmp";
+    SDL_Surface* s = bmp ? SDL_LoadBMP(path.c_str()) : SDL_LoadPNG(path.c_str());
     if (!s) {
         err = SDL_GetError();
         return false;

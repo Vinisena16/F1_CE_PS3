@@ -760,10 +760,11 @@ def _with_material(data, lay, src, src_lay, block, textures, replace=None):
 
 
 def material_donor(sg, alpha):
-    """A material of a model that a new one-texture material can be made from: the plain colour texture of the
-    common parts (one BaseColour sampler, e.g. common = common06_ca), or with alpha one whose texture is also its
-    Opacity (floating decals, driverswap); only materials an unskinned mesh uses (it gives the vertex format). None
-    when the model has none (some classic cars)."""
+    """A material of a model that a new material can be made from: the colour + specular map of the common parts
+    (BaseColour and SpecularIntensity samplers: common = common06_ca + common06_s), else a plain colour texture (one
+    BaseColour sampler), or with alpha one whose texture is also its Opacity (floating decals, driverswap); only
+    materials an unskinned mesh uses (it gives the vertex format). None when the model has none (some classic
+    cars)."""
     used = {n.mesh.material for n, _, _, _ in sg.walk()
             if n.mesh and not n.mesh.skinned and 'position' in n.mesh.attrs}
     if alpha:
@@ -771,14 +772,19 @@ def material_donor(sg, alpha):
                  m.samplers['BaseColour'] == m.samplers['Opacity'] and m.name in used]
         return next((m for m in cands if 'float' in m.name), cands[0] if cands else None)
     tex = {t.name: t.path.lower() for t in sg.textures}
-    cands = [m for m in sg.materials if set(m.samplers) == {'BaseColour'} and m.name in used]
-    return next((m for m in cands if 'common06' in tex.get(m.samplers['BaseColour'], '')), cands[0] if cands else None)
+    for slots in ({'BaseColour', 'SpecularIntensity'}, {'BaseColour'}):
+        cands = [m for m in sg.materials if set(m.samplers) == slots and m.name in used]
+        if cands:
+            return next((m for m in cands if 'common06' in tex.get(m.samplers['BaseColour'], '')), cands[0])
+    return None
 
 
-def add_material(data: bytes, name, alpha, tex_name, tex_path, new_gtf: bytes, donor: bytes = None) -> bytes:
+def add_material(data: bytes, name, alpha, tex_name, tex_path, new_gtf: bytes, donor: bytes = None,
+                 spec=None) -> bytes:
     """New .sg bytes with a new material `name` drawing the texture new_gtf (a new Texture node tex_name, tex_path)
     with the model's uv0: a copy of material_donor's material (its constants and compiled shaders) with the texture
-    swapped. A model without such a material takes it and its shader objects from `donor` (the race model, for the
+    swapped, and its specular map spec = (texture name, path, GTF bytes) when the donor has one (else spec is not
+    used). A model without such a material takes it and its shader objects from `donor` (the race model, for the
     garage model)."""
     sg = SceneGraph(data)
     if any(m.name == name for m in sg.materials):
@@ -789,8 +795,12 @@ def add_material(data: bytes, name, alpha, tex_name, tex_path, new_gtf: bytes, d
     if dm is None:
         raise ValueError(f'{name}: no material to make it from in this model')
     src_lay = resource_layout(src) if src is not sg else lay
-    block = _material_block(src, src_lay, dm, name, {dm.samplers['BaseColour']: tex_name})
-    return _with_material(data, lay, src, src_lay, block, [(tex_name, tex_path, new_gtf)])
+    names, textures = {dm.samplers['BaseColour']: tex_name}, [(tex_name, tex_path, new_gtf)]
+    if spec and 'SpecularIntensity' in dm.samplers:
+        names[dm.samplers['SpecularIntensity']] = spec[0]
+        textures.append(spec)
+    block = _material_block(src, src_lay, dm, name, names)
+    return _with_material(data, lay, src, src_lay, block, textures)
 
 
 def texture_from_file(path, like: gtf.Gtf, flip=False):
@@ -1001,18 +1011,27 @@ def gltf_materials(data: bytes, base_dir=None):
         f = pbr.get('baseColorFactor', [1, 1, 1, 1])
         info = {'png': None, 'color': tuple(_srgb(c) for c in f[:3]) + (round(255 * f[3]),),
                 'alpha': m.get('alphaMode', 'OPAQUE') != 'OPAQUE', 'problem': None}
-        tex = pbr.get('baseColorTexture')
-        if tex is not None:
+        def image(tex):
             img = doc['images'][doc['textures'][tex['index']]['source']]
             if 'bufferView' in img:
                 bv = doc['bufferViews'][img['bufferView']]
-                raw = buffers[bv['buffer']][bv.get('byteOffset', 0):bv.get('byteOffset', 0) + bv['byteLength']]
-            else:
-                raw = _uri_bytes(img['uri'], base_dir)
+                return buffers[bv['buffer']][bv.get('byteOffset', 0):bv.get('byteOffset', 0) + bv['byteLength']]
+            return _uri_bytes(img['uri'], base_dir)
+        tex = pbr.get('baseColorTexture')
+        if tex is not None:
+            raw = image(tex)
             if raw[:8] == b'\x89PNG\r\n\x1a\n':
                 info['png'] = raw
             else:
                 info['problem'] = 'its texture is not a PNG (in Blender: Save As PNG, or export with Images: PNG)'
+        # the specular map (Blender exports the Principled BSDF's Specular as KHR_materials_specular): the colour
+        # texture as it is, else the strength texture's alpha channel
+        ks = m.get('extensions', {}).get('KHR_materials_specular', {})
+        info['spec_level'] = round(255 * min(1.0, ks.get('specularFactor', 0.5)))
+        for key, from_alpha in (('specularColorTexture', False), ('specularTexture', True)):
+            if key in ks and image(ks[key])[:8] == b'\x89PNG\r\n\x1a\n':
+                info['spec_png'], info['spec_from_alpha'] = image(ks[key]), from_alpha
+                break
         out[name] = info
     return out
 
@@ -1037,9 +1056,24 @@ def mtl_image(mtl_dir, ref):
     return None
 
 
+SPEC_SUFFIXES = ('_s', '_spec', '_specular')
+
+
+def specular_file(base_file, mtl_dir):
+    """The specular map PNG painted for a material's texture: <texture>_s.png (or _spec, _specular) next to the
+    texture, next to the .mtl or in the team's livery/ folder; None when there is none."""
+    stem = Path(base_file).stem
+    for d in (Path(base_file).parent, Path(mtl_dir), Path(mtl_dir).parent / 'livery'):
+        for sfx in SPEC_SUFFIXES:
+            if (d / f'{stem}{sfx}.png').is_file():
+                return d / f'{stem}{sfx}.png'
+    return None
+
+
 def obj_materials(text, base_dir=None):
     """gltf_materials for an OBJ: its .mtl files (mtllib, next to it): Kd (linear colour), d (alpha), map_Kd (a PNG
-    or BMP, found by mtl_image; 'png' holds its bytes)."""
+    or BMP, found by mtl_image; 'png' holds its bytes, 'file' its path); the specular map: map_Ks, else
+    specular_file of the texture ('spec_png', 'spec_file'), else the grey of Ks ('spec_level')."""
     out = {}
     for lib in re.findall(r'^mtllib\s+(.+?)\s*$', text, re.M):
         path = Path(base_dir or '.') / lib
@@ -1054,7 +1088,8 @@ def obj_materials(text, base_dir=None):
             if key == 'newmtl':
                 cur = out[re.sub(r'\.\d{3}$', '', rest)] = {'png': None, 'color': (255, 255, 255, 255),
                                                             'alpha': False, 'problem': None,
-                                                            'upright': True}
+                                                            'upright': True, 'file': None, 'spec_file': None,
+                                                            'spec_level': 128, 'mtl_dir': path.parent}
             elif cur is None:
                 continue
             elif key == 'Kd':
@@ -1062,14 +1097,23 @@ def obj_materials(text, base_dir=None):
             elif key == 'd':
                 cur['color'] = cur['color'][:3] + (round(255 * float(rest.split()[0])),)
                 cur['alpha'] = float(rest.split()[0]) < 1
+            elif key == 'Ks':
+                cur['spec_level'] = round(255 * min(1.0, sum(float(c) for c in rest.split()[:3]) / 3))
+            elif key == 'map_Ks':
+                cur['spec_file'] = mtl_image(path.parent, rest)
             elif key in ('map_Kd', 'map_d'):
                 if key == 'map_d':
                     cur['alpha'] = True
                 elif (f := mtl_image(path.parent, rest)) is not None:
-                    cur['png'] = f.read_bytes()
+                    cur['png'], cur['file'] = f.read_bytes(), f
                 else:
                     cur['problem'] = (f'{Path(rest.split()[-1].replace(chr(92), "/")).name}: not found (put a PNG of '
                                       f'that name next to the .mtl or in livery/)')
+    for info in out.values():
+        if info['spec_file'] is None and info['file'] is not None:
+            info['spec_file'] = specular_file(info['file'], info['mtl_dir'])
+        if info['spec_file'] is not None:
+            info['spec_png'] = info['spec_file'].read_bytes()
     return out
 
 
@@ -1096,10 +1140,49 @@ def material_texture(info):
     return _material_textures[key], alpha
 
 
+def missing_specular_maps(obj_text, base_dir):
+    """The specular map PNGs to make for an OBJ's materials whose texture is a PNG in the pack folder above base_dir
+    (the team folder) and has none yet: [(path <texture>_s.png next to it, width, height, grey level of Ks)]."""
+    team = Path(base_dir).resolve().parent
+    out = []
+    for info in obj_materials(obj_text, base_dir).values():
+        f = info.get('file')
+        if f is None or info['spec_file'] is not None or f.suffix.lower() != '.png':
+            continue
+        if team not in Path(f).resolve().parents:
+            continue
+        d = info['png']
+        w, h = struct.unpack('>II', d[16:24])
+        out.append((Path(f).with_name(f'{Path(f).stem}_s.png'), w, h, info['spec_level']))
+    return out
+
+
+def specular_texture(info):
+    """GTF bytes (DXT1) of a material's specular map: its image ('spec_png'; with 'spec_from_alpha' the alpha
+    channel as grey), else an 8x8 texture of its grey level; stored the way material_texture stores the colour."""
+    import hashlib
+    if info.get('spec_png'):
+        w, h, px = gtf.read_image(info['spec_png'])
+        if info.get('spec_from_alpha'):
+            out = bytearray(len(px))
+            out[0::4] = out[1::4] = out[2::4] = px[3::4]
+            out[3::4] = b'\xff' * (w * h)
+            px = bytes(out)
+    else:
+        w = h = 8
+        px = bytes((info.get('spec_level', 128),) * 3 + (255,)) * 64
+    upright = info.get('upright', False)
+    key = ('spec', hashlib.sha1(px).hexdigest(), w, h, upright)
+    if key not in _material_textures:
+        _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px), kind='DXT1')
+    return _material_textures[key]
+
+
 def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None) -> bytes:
     """New .sg bytes with a material for each material name the objects' triangles use that the model does not
     have (a Blender material with its own texture or colour: add_material, named like it, texture
-    textures/<name>.gtf). defs = gltf_materials / obj_materials."""
+    textures/<name>.gtf, and its specular map textures/<name>_s.gtf: specular_texture). defs = gltf_materials /
+    obj_materials."""
     have = {safe(m.name) for m in SceneGraph(data).materials}
     for name in sorted({mt for obj in objects.values() for mt in obj[5] if mt}):
         key = safe(name)
@@ -1109,14 +1192,18 @@ def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None
         if info['problem']:
             log(f'material {name}: {info["problem"]}; its colour is used')
         tex, alpha = material_texture(info)
+        spec = specular_texture(info)
         try:
-            data = add_material(data, key, alpha, f'{key}_tex', f'textures/{key}.gtf', tex, donor)
+            data = add_material(data, key, alpha, f'{key}_tex', f'textures/{key}.gtf', tex, donor,
+                                spec=(f'{key}_spec', f'textures/{key}_s.gtf', spec))
         except ValueError as e:
             log(f'material {name}: not made ({e})')
             continue
         have.add(key)
         w, h = gtf.Gtf(tex).w, gtf.Gtf(tex).h
-        log(f'material {name}: new material ({w}x{h} texture{", with alpha" if alpha else ""})')
+        what = (f'specular {Path(info["spec_file"]).name}' if info.get('spec_file') else
+                'specular map' if info.get('spec_png') else f'flat specular {info.get("spec_level", 128)}')
+        log(f'material {name}: new material ({w}x{h} texture{", with alpha" if alpha else ""}, {what})')
     return data
 
 
@@ -1390,6 +1477,21 @@ def old_skin(old, rd):
             raise ValueError('skinning blocks differ between batches, not handled')
         out = blk
     return out
+
+
+def collapsed_image(img: bytes) -> bytes:
+    """A mesh image with every triangle collapsed onto its first corner (drawn as nothing); vertices, skinning and
+    sizes unchanged, for meshes whose image is not rebuilt (skinned on several bones)."""
+    out = bytearray(img)
+    rd = lambda o: struct.unpack_from('>I', img, o)[0]  # noqa: E731
+    table = rd(0x30)
+    for i in range(struct.unpack_from('>H', img, 0x2A)[0]):
+        bh = rd(table + 4 * i)
+        ntris, ib = struct.unpack_from('>H', img, bh + 6)[0], rd(bh + 0x10)
+        for t in range(ntris):
+            a = struct.unpack_from('>H', img, ib + 6 * t)[0]
+            struct.pack_into('>HHH', out, ib + 6 * t, a, a, a)
+    return bytes(out)
 
 
 def build_image(old: bytes, batches):
@@ -1871,21 +1973,43 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
         # triangle of no area on an original vertex (draws nothing; the node, its name and material stay)
         matched = {id(h[0]) for _, _, h, _ in plan if h}
         scope = remove_missing if isinstance(remove_missing, (set, frozenset)) else None
+        matched_paths = [path_of[i] for i in matched]
+
+        def arms_gone(side):
+            # the file has none of that side's suspension arms (steering bars, lower wishbone, pushrod)
+            return not any(f'.suspensionfull_{side}.' in p and f'.wheelandscoop{side}' not in p for p in matched_paths)
         for node, world, _, npath in sg.walk():
             m = node.mesh
             if not m or 'position' not in m.attrs or id(node) in matched or m.ntris <= 1:
                 continue
-            if scope and not scope.intersection(npath + (node.name,)):
-                continue
             path = path_of[id(node)]
-            if only is not None and path not in only:
-                continue
-            if ref is not None:
-                if path not in tree_nodes or tree_nodes[path][0].mesh is None:
+            # the top wishbones are in no exported file: in the race model skinned meshes of their own branch
+            # (suspensionskinsfl, on the suspension bones), in the garage model parts the race model lacks
+            # (lod0.suspensionfull_fl.topwishbonefl); they go with the rest of their side's suspension arms
+            side = next((sd for sd in ('fl', 'fr') if f'suspensionskins{sd}' in npath or
+                         any(n.startswith(f'topwishbone{sd}') for n in npath + (node.name,))), None)
+            if side:
+                if not arms_gone(side):
                     continue
-                world = tree_nodes[path][1]
+            else:
+                if scope and not scope.intersection(npath + (node.name,)):
+                    continue
+                if only is not None and path not in only:
+                    continue
+                if ref is not None:
+                    if path not in tree_nodes or tree_nodes[path][0].mesh is None:
+                        continue
+                    world = tree_nodes[path][1]
             if m.skinned:
-                log(f'{path}: not in the file, but skinned: kept')
+                if not side:
+                    log(f'{path}: not in the file, but skinned: kept')
+                    continue
+                # (a skinned mesh's geometry is not rebuilt: its triangles collapse to zero area in place)
+                _, _, size_at, end = node.mesh_at
+                edits.append((size_at + 4, end, collapsed_image(m.image)))
+                log(f'{path}: its suspension side is not in the file: removed (triangles collapsed)')
+                if changed is not None:
+                    changed.append(path)
                 continue
             p = xform(m.attrs['position'][0], world)
             n = xform_dir(m.attrs['normal'][0], world) if m.attrs.get('normal') else (0.0, 1.0, 0.0)

@@ -18,11 +18,13 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <set>
 
 #include "cm.h"
 #include "fs.h"
 #include "images.h"
 #include "model3d.h"
+#include "mtl.h"
 
 namespace cm {
 namespace m3d {
@@ -385,13 +387,15 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
 }
 
 // ---------------------------------------------------------------- the viewer's state
-struct Part { std::string glb, obj; };   // one model file (obj: used when newer than the glb)
+struct Part {   // one model file (obj: used when newer than the glb)
+    std::string glb, obj;
+    Rules rules;   // its pictures and the nodes left out
+};
 struct View {
     bool on = false;
     Model3D kind = Model3D::CAR;
     std::string id, title, sub, error, note;
     std::vector<Part> parts;
-    Rules rules;
     std::vector<std::string> watched;   // files whose change reloads the model
     std::vector<int64_t> stamps;
     Uint64 checked = 0;
@@ -450,17 +454,36 @@ void load_model() {
                 v.error = pack_rel(part.glb) + ": " + err;
                 continue;
             }
-            glb_materials(g, v.rules, v.model, cache);
+            glb_materials(g, part.rules, v.model, cache);
             v.watched.push_back(part.glb);
         } else {
             v.model.mats.push_back(Mat{});
         }
+        if (file == part.obj) {
+            // the OBJ's own materials (its .mtl) that the glTF lacks: made in Blender, with their pictures
+            std::set<std::string> have;
+            for (int i = base; i < (int)v.model.mats.size(); i++) have.insert(key_of(v.model.mats[i].name));
+            for (const MtlMat& mm : mtl_materials(part.obj)) {
+                if (have.count(key_of(mm.name))) continue;
+                Mat mt;
+                mt.name = mm.name;
+                if (!mm.base.empty()) {
+                    auto it = cache.find(mm.base);
+                    mt.base = it != cache.end() ? it->second : (cache[mm.base] = tex_file(mm.base));
+                }
+                uint32_t c = (uint32_t)std::clamp(mm.d * 255.0f, 0.0f, 255.0f) << 24;
+                for (int k = 0; k < 3; k++) c |= (uint32_t)std::clamp(mm.kd[k] * 255.0f, 0.0f, 255.0f) << (8 * k);
+                mt.colour = c;
+                mt.blend = mm.d < 1;
+                v.model.mats.push_back(std::move(mt));
+            }
+        }
         const int count = (int)v.model.mats.size() - base;
         if (file == part.obj) {
-            obj_meshes(part.obj, v.rules, v.model, base, count);
-            v.note = "Showing the edited OBJ (newer than the glTF: Build imports it), with the glTF's materials";
+            obj_meshes(part.obj, part.rules, v.model, base, count);
+            v.note = "Showing the edited OBJ (newer than the glTF: Build imports it), with the glTF's materials and its own .mtl ones";
         } else {
-            glb_meshes(g, v.rules, v.model, base);
+            glb_meshes(g, part.rules, v.model, base);
         }
         if (!part.obj.empty()) v.watched.push_back(part.obj);
     }
@@ -676,6 +699,40 @@ void update_texture(int W, int H) {
 }  // namespace
 
 // ---------------------------------------------------------------- opening
+// the race tyres of a team: WHEELS/model/Wheels (lod0, the four wheels where every 2006 car's wheel hooks are) with
+// the team's rim, sidewall (Blur0) and dry tread in place of the defaults; sub: what they show
+Part tyre_part(const std::string& id, std::string* sub) {
+    const std::string s = pack_path("WHEELS/model/Wheels");
+    Part part{s + ".glb", s + ".obj", {}};
+    // the team's rim, sidewall and tread (the rims page's data)
+    std::string rim, side, tread;
+    if (const Json* teams = A.season.rims.get("teams"); teams && teams->get(id)) {
+        const Json& info = *teams->get(id);
+        if (const Json* r = info.get("rim")) rim = r->str("rel");
+        if (const Json* sd = info.get("side"))
+            for (const Json& f : sd->a)
+                if (side.empty() || lower(f.s).find("blur0") != std::string::npos) side = f.s;
+        tread = info.str("tread_dry");
+    }
+    auto full = [](const std::string& rel) { return rel.empty() ? std::string() : pack_path(rel); };
+    const std::string prim = full(rim), psid = full(side), ptr = full(tread);
+    if (sub)
+        *sub = "Rim " + (rim.empty() ? std::string("(default)") : file_name(rim)) + "   ·   sidewall " +
+               (side.empty() ? std::string("(default)") : file_name(side));
+    part.rules.base = [prim, psid, ptr](const std::string& material, const std::string&) {
+        const std::string m = lower(material);
+        if (m.find("alloy") != std::string::npos) return prim;
+        if (m.find("sidewall") != std::string::npos) return psid;
+        if (m.find("tred") != std::string::npos || m.find("tread") != std::string::npos) return ptr;
+        return std::string();
+    };
+    // the close wheels only (lod0)
+    part.rules.skip = [](const std::string& path) {
+        return path.find("lod1") != std::string::npos || path.find("lod2") != std::string::npos || path.find("shadowcaster") != std::string::npos;
+    };
+    return part;
+}
+
 void open_model(Model3D kind, const std::string& id) {
     View& v = g_mv;
     v = View{};
@@ -686,51 +743,36 @@ void open_model(Model3D kind, const std::string& id) {
         const Json* t = find_row("teams", id);
         v.title = (t ? team_name(*t) : id) + "   ·   car";
         const std::string stem_path = pack_path("CARS/" + id + "/model/" + id);
-        v.parts = {{stem_path + ".glb", stem_path + ".obj"}};
+        v.parts = {{stem_path + ".glb", stem_path + ".obj", {}}};
+        // a race car: its race tyres for reference (the classic cars' wheels are part of their own model)
+        const auto& race = A.season.race_teams;
+        if (std::find(race.begin(), race.end(), id) != race.end() && !newest(tyre_part(id, nullptr)).empty()) {
+            std::string tyres;
+            v.parts.push_back(tyre_part(id, &tyres));
+            v.sub = "With the race tyres (WHEELS/model, for reference)   ·   " + tyres;
+        }
     } else if (kind == Model3D::HELMET) {
         const Json* d = find_row("drivers", id);
         v.title = (d ? d->str("display_name", id) : id) + "   ·   helmet";
         const int shape = d && d->get("helmet_model") ? (int)d->get("helmet_model")->num() : 0;
         const int vent = d && d->get("helmet_vent") ? (int)d->get("helmet_vent")->num() : -1;
-        auto part = [](const std::string& n) { const std::string s = pack_path("HELMETS/" + n + "/" + n); return Part{s + ".glb", s + ".obj"}; };
-        v.parts.push_back(part("Helmet" + std::to_string(std::clamp(shape, 0, 2))));
-        if (vent >= 0 && vent <= 5) v.parts.push_back(part("Vent" + std::to_string(vent)));
         const std::string colour = pack_path("DRIVERS/" + id + "/Helmet/Colour.png");
-        v.sub = "Shape Helmet" + std::to_string(std::clamp(shape, 0, 2)) + (vent >= 0 ? ", vent Vent" + std::to_string(vent) : ", no vent") +
-                "   ·   paint " + pack_rel(colour);
-        v.rules.base = [colour](const std::string&, const std::string& image) {
+        Rules rules;
+        rules.base = [colour](const std::string&, const std::string& image) {
             return lower(image) == "colour" && exists(colour) ? colour : std::string();
         };
+        auto part = [rules](const std::string& n) {
+            const std::string s = pack_path("HELMETS/" + n + "/" + n);
+            return Part{s + ".glb", s + ".obj", rules};
+        };
+        v.parts.push_back(part("Helmet" + std::to_string(std::clamp(shape, 0, 2))));
+        if (vent >= 0 && vent <= 5) v.parts.push_back(part("Vent" + std::to_string(vent)));
+        v.sub = "Shape Helmet" + std::to_string(std::clamp(shape, 0, 2)) + (vent >= 0 ? ", vent Vent" + std::to_string(vent) : ", no vent") +
+                "   ·   paint " + pack_rel(colour);
     } else {
         const Json* t = find_row("teams", id);
         v.title = (t ? team_name(*t) : id) + "   ·   tyres";
-        const std::string s = pack_path("WHEELS/model/Wheels");
-        v.parts = {{s + ".glb", s + ".obj"}};
-        // the team's rim, sidewall and tread (the rims page's data)
-        std::string rim, side, tread;
-        if (const Json* teams = A.season.rims.get("teams"); teams && teams->get(id)) {
-            const Json& info = *teams->get(id);
-            if (const Json* r = info.get("rim")) rim = r->str("rel");
-            if (const Json* sd = info.get("side"))
-                for (const Json& f : sd->a)
-                    if (side.empty() || lower(f.s).find("blur0") != std::string::npos) side = f.s;
-            tread = info.str("tread_dry");
-        }
-        auto full = [](const std::string& rel) { return rel.empty() ? std::string() : pack_path(rel); };
-        const std::string prim = full(rim), psid = full(side), ptr = full(tread);
-        v.sub = "Rim " + (rim.empty() ? std::string("(default)") : file_name(rim)) + "   ·   sidewall " +
-                (side.empty() ? std::string("(default)") : file_name(side));
-        v.rules.base = [prim, psid, ptr](const std::string& material, const std::string&) {
-            const std::string m = lower(material);
-            if (m.find("alloy") != std::string::npos) return prim;
-            if (m.find("sidewall") != std::string::npos) return psid;
-            if (m.find("tred") != std::string::npos || m.find("tread") != std::string::npos) return ptr;
-            return std::string();
-        };
-        // the close wheels only (lod0)
-        v.rules.skip = [](const std::string& path) {
-            return path.find("lod1") != std::string::npos || path.find("lod2") != std::string::npos || path.find("shadowcaster") != std::string::npos;
-        };
+        v.parts = {tyre_part(id, &v.sub)};
     }
     load_model();
     reset_camera();

@@ -54,7 +54,10 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     any node name such as brakediscfl) go under that node, the others are fixed to
                                     the car; each .mtl material becomes a game material (a game material name such
                                     as windscreen or carbonfiber uses the game's), its map_Kd a PNG of that name
-                                    next to the .mtl or in livery/, else the path in the .mtl (PNG or BMP)
+                                    next to the .mtl or in livery/, else the path in the .mtl (PNG or BMP); its
+                                    specular map map_Ks or <picture>_s.png (build makes a flat one to paint next
+                                    to a pack PNG that has none). The top wishbones (skinned, in no file) go
+                                    with the rest of their side's suspension arms
   CARS/<team>/model/<team>.glb      with --models: the same car as glTF with both UV sets (UVMap = paint,
                                     UVMap.001 = decals) and the scene tree, using the livery PNGs above (edit them,
                                     Image > Reload in Blender); run tools/blender_decals.py in Blender after the
@@ -1592,6 +1595,10 @@ def cmd_build(usrdir, pack, only=None):
             load = lambda data, **kw: sg.import_gltf(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
         else:
             src = (pack / rel).read_text(encoding='utf-8', errors='replace')
+            # a flat specular map to paint for each new material texture of the pack that has none
+            for png, w, h, level in sg.missing_specular_maps(src, (pack / rel).parent):
+                gtf.write_png(png, w, h, bytes((level, level, level, 255)) * (w * h))
+                print(f'  {png.relative_to(pack).as_posix()}: made (flat specular map of {png.stem[:-2]}, paint it)')
             load = lambda data, **kw: sg.import_obj(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
         race, names = imported.get((group, archive, path)) or game.get(archive, path), []
         # a car file can be a simplified model (sg.simple_car_parts): a whole new car of its detail level

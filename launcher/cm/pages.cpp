@@ -11,6 +11,7 @@
 #include "backend.h"
 #include "cm.h"
 #include "fs.h"
+#include "mtl.h"
 
 namespace cm {
 namespace {
@@ -456,6 +457,39 @@ void team_cards(const Json& t) {
     card_grid_end();
 }
 
+// the materials of the car's OBJ model files that the cards above do not show (made in Blender, e.g. a car built
+// from scratch): each one's colour picture beside its specular map, found as Build finds them (mtl.h)
+void material_cards(const Json& t) {
+    const std::string id = t.str("id");
+    std::vector<MtlMat> mats;
+    std::set<std::string> seen;
+    // (not the car's own materials of an exported file: their pictures are the export's <file>_textures/ copies)
+    auto exported = [](const std::string& p) { return pack_rel(p).find("_textures/") != std::string::npos; };
+    for (const char* sfx : {"", "_lod1", "_lod2"})
+        for (const MtlMat& m : mtl_materials(pack_path("CARS/" + id + "/model/" + id + sfx + ".obj")))
+            if (!m.base.empty() && !file_info(m.base) && !exported(m.base) && seen.insert(lower(m.base)).second) mats.push_back(m);
+    if (mats.empty()) return;
+    ImGui::Dummy(ImVec2(0, 6 * S));
+    group_title("Model materials",
+                "The materials of the edited OBJ (its .mtl) with a picture of their own: Build makes each one a material of the car "
+                "(race and garage models). Colour = map_Kd; specular = map_Ks or <picture>_s.png beside the picture (greyscale, "
+                "white = most shine).");
+    card_grid_begin(250, 2);
+    for (const MtlMat& m : mats) {
+        const bool inside = !pack_rel(m.base).empty();
+        card({m.name + "  ·  colour", m.base,
+              inside ? "" : "outside the pack (" + m.base + "): copy it into livery/ as a PNG to edit it and to share the pack", inside});
+        if (!m.spec.empty())
+            card({m.name + "  ·  specular", m.spec, "", !pack_rel(m.spec).empty()});
+        else if (!m.spec_new.empty() && inside)
+            card({m.name + "  ·  specular", m.spec_new, "none yet: Build makes a flat one to paint (or drop a picture here)"});
+        else
+            card({m.name + "  ·  specular", "",
+                  "flat shine (the .mtl's Ks); a PNG colour picture in the pack gets a specular map to paint", false});
+    }
+    card_grid_end();
+}
+
 void team_detail(int s, Json& t) {
     const std::string id = t.str("id"), prefix = std::to_string(s) + "|" + id + "|";
     std::string sub = id;
@@ -502,6 +536,7 @@ void team_detail(int s, Json& t) {
     deleted_parts_button(row);
     ImGui::Dummy(ImVec2(0, 8 * S));
     team_cards(t);
+    material_cards(t);
 }
 
 // ---------------------------------------------------------------- drivers and extra drivers
