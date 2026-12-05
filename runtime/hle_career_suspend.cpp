@@ -428,6 +428,25 @@ bool career_resume_dispatch_hook(PPUContext& c) {
         sub_0024777C(sub);
     }
 
+    // 3b) sub_0060E974 (0x60EC4C) zeroes RaceWeekend+5136 on mid-race resume because stock PS3
+    //     only allowed mid-race suspend in standalone GP (no season object). Restore +5136=1
+    //     (and +5140=1) whenever season_obj (+5156) is valid so sub_00606538 commits all 22
+    //     car results, fastest lap, and finish status to Career on chequered flag.
+    if (mem::readable(0x100DE2A0, 4)) {
+        const u32 mgr = ld32(0x100DE2A0);
+        if (mgr && mem::readable(mgr + 5136, 24)) {
+            const u32 season_obj = ld32(mgr + 5156);
+            const u32 prev_5136  = ld32(mgr + 5136);
+            const u32 prev_5140  = ld32(mgr + 5140);
+            if (season_obj != 0) {
+                st32(mgr + 5136, 1u);
+                if (prev_5140 == 0) st32(mgr + 5140, 1u);
+                LOG_I("career_suspend: restored RaceWeekend season link (mgr=%08x season=%08x +5136:%u->1 +5140:%u->1)",
+                      mgr, season_obj, prev_5136, prev_5140);
+            }
+        }
+    }
+
     // 4) Clean up in_game_stream and reset loader state, mirroring L_1EC02C in sub_001EBF2C.
     destroy_native_stream(c, in_game_stream);
     st32(stream_ptr, 0);
