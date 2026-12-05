@@ -3,7 +3,7 @@ the runtime overrides (runtime/mods.cpp). The original game files are only read.
 
   python -I tools/season_pack.py template <USRDIR> <MODS/pack> [--models]
   python -I tools/season_pack.py helmets <USRDIR> <PLAYER_HELMETS/pack>
-  python -I tools/season_pack.py build <USRDIR> <MODS/pack | PLAYER_HELMETS/pack>
+  python -I tools/season_pack.py build <USRDIR> <MODS/pack | PLAYER_HELMETS/pack> [--only CARS/Renault,...]
   python -I tools/season_pack.py tyremaker <MODS/pack> <name> [--like Bridgestone|Michelin]
   python -I tools/season_pack.py wheelmodels <USRDIR> <MODS/pack>    adds WHEELS/model to a pack made without --models
   python -I tools/season_pack.py carlods <USRDIR> <MODS/pack>        adds the car model files a pack lacks (lod1/lod2)
@@ -48,6 +48,13 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     (any vertex / triangle count, new UVs) and build imports the changed parts into
                                     the race model and the garage model (sg.py objimport; object names must stay;
                                     skinned parts are not); the decal UVs (uv1) are not in the OBJ
+                                    Or a simplified model made from scratch (no object named like an exported
+                                    part): the whole lod0 is replaced; objects named after the parts the game
+                                    moves (SUSPENSION_FL/FR, WHEELANDSCOOP_FL/FR, REAR_WING, NOSE, FRONT_WING, or
+                                    any node name such as brakediscfl) go under that node, the others are fixed to
+                                    the car; each .mtl material becomes a game material (a game material name such
+                                    as windscreen or carbonfiber uses the game's), its map_Kd a PNG of that name
+                                    next to the .mtl or in livery/, else the path in the .mtl (PNG or BMP)
   CARS/<team>/model/<team>.glb      with --models: the same car as glTF with both UV sets (UVMap = paint,
                                     UVMap.001 = decals) and the scene tree, using the livery PNGs above (edit them,
                                     Image > Reload in Blender); run tools/blender_decals.py in Blender after the
@@ -1479,12 +1486,21 @@ def finish_template(pack, manifest):
     print(f'{pack}: template written: ' + ', '.join(f'{k} {v}' for k, v in sorted(groups.items())) + ' images')
 
 
-def cmd_build(usrdir, pack):
+def cmd_build(usrdir, pack, only=None):
+    """only: build just these pack folders (CARS/Renault, DRIVERS/jbutton, WHEELS, DATABASE, ...): the files built
+    earlier from the other folders stay as they are."""
     game = Game(usrdir)
     pack = Path(pack)
     manifest = json.loads((pack / 'template.json').read_text())
+    if only:
+        # the garage sheets (PATCHES) are made from the CREW folders
+        only = set(only) | ({'PATCHES'} if any(o.split('/')[0] == 'CREW' for o in only) else set())
+        print(f'building only {", ".join(sorted(only))}')
+
+    def selected(rel):
+        return not only or any(rel == o or rel.startswith(f'{o}/') for o in only)
     db = pack / 'DATABASE' / 'entities.json'
-    if db.exists():
+    if db.exists() and selected('DATABASE/entities.json'):
         problems = entities.lineup_problems(read_entities(db),
                                             entities.export(entities.parse(game.get('offline.wad', 'entities.bin'))))
         if problems:      # before the slow part and before any built file changes
@@ -1510,7 +1526,7 @@ def cmd_build(usrdir, pack):
     jobs = {}               # (pack path, format) -> encode_texture job
     placed = []             # (job key, group, archive, wad path, texture key or None for a standalone GTF)
     for rel, info in manifest['files'].items():
-        if info.get('alpha_of') or info.get('new_mask') or info.get('garage'):
+        if info.get('alpha_of') or info.get('new_mask') or info.get('garage') or not selected(rel):
             continue        # merged into the map it was taken from / added to its material / the garage sheets, below
         src = pack / rel
         dds = src.with_suffix('.dds')
@@ -1536,7 +1552,7 @@ def cmd_build(usrdir, pack):
     new_masks = {}          # pack path -> (new_mask info, encode_new_mask job) of the edited masks of liveries
     for rel, info in manifest['files'].items():
         m = info.get('new_mask')
-        if m and (pack / rel).exists() and sha1(pack / rel) != info['sha1']:
+        if m and selected(rel) and (pack / rel).exists() and sha1(pack / rel) != info['sha1']:
             race = game.scene(*m['models'][0])
             like = next(t for t in race.textures if t.name == sg.reflection_donor(race).samplers['Reflectivity']).gtf
             new_masks[rel] = (m, (pack, rel, like))
@@ -1550,8 +1566,9 @@ def cmd_build(usrdir, pack):
     imported = {}           # (group, archive, wad path) -> model with the edited OBJ / glTF geometry
     models = dict(manifest.get('models', {}))
     models.update({rel: {'sha1': None, 'target': t} for rel, t in untracked_models(pack, manifest).items()})
+    models = {rel: info for rel, info in models.items() if selected(rel)}
     for rel, digest in manifest.get('reference_models', {}).items():
-        if (pack / rel).exists() and sha1(pack / rel) != digest:
+        if selected(rel) and (pack / rel).exists() and sha1(pack / rel) != digest:
             print(f'WARNING: {rel}: changed, but the garage / podium figures are skinned with many bones and their '
                   f'geometry is not imported (only their textures, DRIVERS/<id>/figure/)')
     # glTF first (it carries the decal UVs): an OBJ edited as well for the same file is ignored; the files of one
@@ -1577,8 +1594,10 @@ def cmd_build(usrdir, pack):
             src = (pack / rel).read_text(encoding='utf-8', errors='replace')
             load = lambda data, **kw: sg.import_obj(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
         race, names = imported.get((group, archive, path)) or game.get(archive, path), []
+        # a car file can be a simplified model (sg.simple_car_parts): a whole new car of its detail level
+        lod = next(iter(model_scope(rel))) if Path(rel).parts[0] == 'CARS' else None
         imported[(group, archive, path)] = load(race, log=lambda m: print('  ' + m), changed=names,
-                                                remove_missing=model_scope(rel) if remove else None)
+                                                remove_missing=model_scope(rel) if remove else None, simple=lod)
         lod0 = {n for n in names if 'lod0' in n.split('.')}
         if path.endswith('/CarParts.sg') and lod0:
             # the garage model has the same lod0 parts: the same edits, placed by the race model's transforms
@@ -1610,10 +1629,15 @@ def cmd_build(usrdir, pack):
         for material, name, tex_path, tex, race in mask_adds.get(key, []):
             data = sg.add_reflection_map(data, material, name, tex_path, tex, donor=race)
         outputs[f'{group}/{archive}/{path}'] = data
-    generated = build_tyre_makers(game, pack, manifest.get('generated', {}), outputs)
-    build_garage(game, pack, manifest, outputs)
+    if selected('WHEELS/SideWalls'):
+        generated = build_tyre_makers(game, pack, manifest.get('generated', {}), outputs)
+    else:
+        generated = manifest.get('generated', {})
+    if selected('PATCHES'):
+        build_garage(game, pack, manifest, outputs)
     db = pack / 'DATABASE' / 'entities.json'
-    if db.exists() and sha1(db) != manifest.get('database'):
+    database = selected('DATABASE/entities.json')
+    if database and db.exists() and sha1(db) != manifest.get('database'):
         ents = entities.parse(game.get('offline.wad', 'entities.bin'))
         edits, original = read_entities(db), entities.export(ents)
         n = entities.apply(ents, edits) + entities.arrange(ents, edits, original)
@@ -1622,17 +1646,17 @@ def cmd_build(usrdir, pack):
             print(f'DATABASE/entities.json: {n} change(s)')
             build_driver_figures(game, edits, outputs)
     db = pack / 'DATABASE' / 'dynamics.json'
-    if db.exists() and sha1(db) != manifest.get('dynamics'):
+    if database and db.exists() and sha1(db) != manifest.get('dynamics'):
         dyn = dynamics.parse(game.get('offline.wad', 'dynamics.bin'))
         n = dynamics.apply(dyn, json.loads(db.read_text(encoding='utf-8')))
         if n:
             outputs['DATABASE/offline.wad/dynamics.bin'] = dynamics.build(dyn)
             print(f'DATABASE/dynamics.json: {n} change(s)')
     db = pack / 'DATABASE' / 'entities.json'
-    if db.exists():
+    if database and db.exists():
         write_grid(pack, read_entities(db))
     for rel in manifest.get('built', []):
-        if rel not in outputs and (pack / rel).exists():
+        if selected(rel) and rel not in outputs and (pack / rel).exists():
             (pack / rel).unlink()
             print(f'{rel}: removed (back to the original)')
     for rel, data in outputs.items():
@@ -1640,7 +1664,8 @@ def cmd_build(usrdir, pack):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
         print(f'{rel}: built ({len(data)} bytes)')
-    manifest['built'] = sorted(outputs)
+    manifest['built'] = sorted(set(outputs) | {rel for rel in manifest.get('built', []) if not selected(rel) and
+                                                (pack / rel).exists()})
     manifest['generated'] = generated
     (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
     print(f'{pack}: {len(outputs)} game file(s)')
@@ -1711,7 +1736,8 @@ def main(argv):
     elif argv[0] == 'helmets':
         cmd_helmets(argv[1], argv[2])
     elif argv[0] == 'build':
-        return cmd_build(argv[1], argv[2])
+        only = argv[argv.index('--only') + 1].split(',') if '--only' in argv[3:-1] else None
+        return cmd_build(argv[1], argv[2], only)
     elif argv[0] == 'wheelmodels':
         cmd_wheelmodels(argv[1], argv[2])
     elif argv[0] == 'carlods':

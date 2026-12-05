@@ -352,6 +352,38 @@ def read_png(path) -> tuple:
     return w, h, bytes(out)
 
 
+def read_bmp(path) -> tuple:
+    """(w, h, RGBA bytes, top row first) of an uncompressed 24 / 32-bit or 8-bit palette BMP; path or bytes."""
+    d = bytes(path) if isinstance(path, (bytes, bytearray)) else open(path, 'rb').read()
+    if d[:2] != b'BM':
+        raise ValueError('not a BMP file')
+    off, hsize, w, h, _, bpp, comp = struct.unpack_from('<I I i i H H I', d, 10)
+    if bpp not in (8, 24, 32) or comp not in (0, 3) or (comp == 3 and bpp != 32):
+        raise ValueError('BMP must be uncompressed 24 / 32-bit or 8-bit palette')
+    top_down, h = h < 0, abs(h)
+    stride = (w * bpp // 8 + 3) & ~3
+    rows = [d[off + y * stride:off + y * stride + w * bpp // 8] for y in range(h)]
+    data = b''.join(rows if top_down else rows[::-1])
+    out = bytearray(w * h * 4)
+    if bpp == 8:
+        n = struct.unpack_from('<I', d, 46)[0] or 256
+        pal = d[14 + hsize:14 + hsize + 4 * n]
+        lut = [bytes((pal[4 * i + 2], pal[4 * i + 1], pal[4 * i], 255)) for i in range(n)]
+        lut += [b'\0\0\0\xff'] * (256 - n)
+        return w, h, b''.join(lut[i] for i in data)
+    ch = bpp // 8
+    out[0::4], out[1::4], out[2::4] = data[2::ch], data[1::ch], data[0::ch]
+    # 32-bit: BGRA when the alpha is used (all zero in most writers' files: opaque)
+    out[3::4] = data[3::4] if ch == 4 and any(data[3::4]) else b'\xff' * (w * h)
+    return w, h, bytes(out)
+
+
+def read_image(path) -> tuple:
+    """read_png or read_bmp by the file's signature."""
+    d = bytes(path) if isinstance(path, (bytes, bytearray)) else open(path, 'rb').read()
+    return read_bmp(d) if d[:2] == b'BM' else read_png(d)
+
+
 def _to565(c):
     return (min(31, (c[0] * 31 + 127) // 255) << 11) | (min(63, (c[1] * 63 + 127) // 255) << 5) | \
         min(31, (c[2] * 31 + 127) // 255)

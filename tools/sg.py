@@ -809,8 +809,10 @@ def texture_from_file(path, like: gtf.Gtf, flip=False):
 
 # ---------------------------------------------------------------------------------------------------- OBJ import
 # A batch's vertices and indices must fit the budget of the game's biggest batches (77824 bytes, 1728 vertices),
-# probably the SPU buffer the meshes are processed in.
-BATCH_BYTES, BATCH_VERTS = 0x12000, 1700
+# probably the SPU buffer the meshes are processed in. Dense batches fault the game at race load far below that
+# (2026-12-05, Renault06: 1700 vertices with 1992-2369 triangles -> memcpy from 0x20 in 0x48b3e4; 1502 / 1795 and
+# 1444 / 2080 load; the densest originals: 1400-1430 vertices, 2048-2165 triangles), so batches stay inside that.
+BATCH_BYTES, BATCH_VERTS, BATCH_TRIS = 0x12000, 1400, 2048
 
 
 def parse_obj(text):
@@ -831,6 +833,8 @@ def parse_obj(text):
             cur = line[2:].strip()
         elif line.startswith('usemtl '):
             mtl = line[7:].strip()
+            if mtl == '(null)':     # Blender: faces without a material
+                mtl = None
         elif line.startswith('f '):
             face = []
             for tok in line.split()[1:]:
@@ -1013,8 +1017,29 @@ def gltf_materials(data: bytes, base_dir=None):
     return out
 
 
+IMAGE_KINDS = (b'\x89PNG\r\n\x1a\n', b'BM')
+
+
+def mtl_image(mtl_dir, ref):
+    """The image file a .mtl map line names (rest of the line: options, then the path, which may hold spaces), or
+    None: a PNG of that name in the pack first (next to the .mtl, in the team's livery/ folder, or the referenced
+    path), then the referenced file itself or one of its name in those folders when it is a PNG or BMP (a model made
+    elsewhere names its textures by paths on its author's PC)."""
+    toks = ref.split()
+    cands = [ref.strip()] + [' '.join(toks[i:]) for i in range(1, len(toks))]
+    given = [Path(mtl_dir) / c.strip('"') for c in cands]
+    name = Path(cands[-1].replace('\\', '/').strip('"')).name
+    folders = [Path(mtl_dir), Path(mtl_dir).parent / 'livery'] + [g.parent for g in given if g.parent.is_dir()]
+    stem = name.rsplit('.', 1)[0]
+    for f in [d / f'{stem}.png' for d in folders] + given + [d / name for d in folders]:
+        if f.is_file() and f.read_bytes()[:8].startswith(IMAGE_KINDS):
+            return f
+    return None
+
+
 def obj_materials(text, base_dir=None):
-    """gltf_materials for an OBJ: its .mtl files (mtllib, next to it): Kd (linear colour), d (alpha), map_Kd."""
+    """gltf_materials for an OBJ: its .mtl files (mtllib, next to it): Kd (linear colour), d (alpha), map_Kd (a PNG
+    or BMP, found by mtl_image; 'png' holds its bytes)."""
     out = {}
     for lib in re.findall(r'^mtllib\s+(.+?)\s*$', text, re.M):
         path = Path(base_dir or '.') / lib
@@ -1028,7 +1053,8 @@ def obj_materials(text, base_dir=None):
             key, rest = w[0], (w[1] if len(w) > 1 else '')
             if key == 'newmtl':
                 cur = out[re.sub(r'\.\d{3}$', '', rest)] = {'png': None, 'color': (255, 255, 255, 255),
-                                                            'alpha': False, 'problem': None}
+                                                            'alpha': False, 'problem': None,
+                                                            'upright': True}
             elif cur is None:
                 continue
             elif key == 'Kd':
@@ -1037,32 +1063,36 @@ def obj_materials(text, base_dir=None):
                 cur['color'] = cur['color'][:3] + (round(255 * float(rest.split()[0])),)
                 cur['alpha'] = float(rest.split()[0]) < 1
             elif key in ('map_Kd', 'map_d'):
-                f = path.parent / rest.split()[-1]
                 if key == 'map_d':
                     cur['alpha'] = True
-                elif f.exists() and f.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n':
+                elif (f := mtl_image(path.parent, rest)) is not None:
                     cur['png'] = f.read_bytes()
                 else:
-                    cur['problem'] = f'{f.name}: not found or not a PNG'
+                    cur['problem'] = (f'{Path(rest.split()[-1].replace(chr(92), "/")).name}: not found (put a PNG of '
+                                      f'that name next to the .mtl or in livery/)')
     return out
 
 
-_material_textures = {}     # (sha1 of the image or colour, alpha) -> GTF bytes (one encoding per build)
+_material_textures = {}     # (sha1 of the image or colour, size, alpha, upright) -> GTF bytes (one encoding per build)
 
 
 def material_texture(info):
     """(GTF bytes, alpha) of a material from gltf_materials / obj_materials: its image (any size; DXT5 when it has
-    alpha, DXT1 otherwise), else an 8x8 texture of its colour."""
+    alpha, DXT1 otherwise), else an 8x8 texture of its colour. Stored upside down as the game's textures, except
+    for an OBJ ('upright'): its game UVs (1 - v) already address an upright image, as the exported OBJs address the
+    upside-down DDS copies (2026-12-05: Renault R27 livery PNGs were drawn flipped)."""
     import hashlib
     if info['png']:
-        w, h, px = gtf.read_png(info['png'])
+        w, h, px = gtf.read_image(info['png'])
     else:
         w = h = 8
         px = bytes(info['color']) * 64
     alpha = info['alpha'] or any(a < 255 for a in px[3::4])
-    key = (hashlib.sha1(px).hexdigest(), w, h, alpha)
+    upright = info.get('upright', False)
+    key = (hashlib.sha1(px).hexdigest(), w, h, alpha, upright)
     if key not in _material_textures:
-        _material_textures[key] = gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, px), kind='DXT5' if alpha else 'DXT1')
+        _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px),
+                                                    kind='DXT5' if alpha else 'DXT1')
     return _material_textures[key], alpha
 
 
@@ -1298,7 +1328,7 @@ def split_batches(mesh: Mesh, tris):
     for t in tris:
         new = [k for k in t if k not in ids]
         size = 0x40 + (len(ids) + len(new)) * stride + (len(local) + 1) * 6 + 0x100
-        if local and (len(ids) + len(new) > BATCH_VERTS or size > BATCH_BYTES):
+        if local and (len(ids) + len(new) > BATCH_VERTS or len(local) >= BATCH_TRIS or size > BATCH_BYTES):
             batches.append((cur, local))
             cur, ids, local = [], {}, []
             new = list(dict.fromkeys(t))
@@ -1449,8 +1479,83 @@ def mesh_paths(sg):
     return by_path, by_name
 
 
+# a simplified car model (made from scratch, not from the exported one): readable object names for the parts the game
+# moves -> the name of the node they go under (compared in lower case without '_', '-', spaces: WHEELANDSCOOPFR is
+# WHEELANDSCOOP_FR); the game's own node names (rwing, brakediscfl, ...) work as well
+SIMPLE_PARTS = {'suspensionfl': 'suspensionfull_fl', 'suspensionfr': 'suspensionfull_fr',
+                'wheelfl': 'wheelandscoopfl', 'wheelfr': 'wheelandscoopfr',
+                'scoopfl': 'wheelandscoopfl', 'scoopfr': 'wheelandscoopfr',
+                'rearwing': 'rwing', 'frontwing': 'fwing', 'nosecone': 'nose'}
+
+
+def _simple_key(name):
+    return re.sub(r'[^a-z0-9]', '', name.lower())
+
+
+# the Transform under a moving node that a new part joins: the one holding its main original mesh, in this order
+HOLDER_PREFS = ('livery', 'common', 'lowwishbone', 'scoop')
+
+
+def mesh_holder(nodes, path):
+    """The node a simplified model's part goes under in place of the moving node path: path itself when it holds a
+    mesh, else its Transform child holding the main original mesh (HOLDER_PREFS: nose -> nose.nose_livery, rwing ->
+    rwing.rwing_livery, wheelandscoopfl -> scoopfl). The garage poses those Transforms, not the moving node above
+    them: a part straight under nose or wheelandscoopfl was drawn out of place in the driver select (2026-12-05),
+    while in the race both are the same."""
+    node = nodes[path][0]
+    if any(c.mesh for c in node.children):
+        return path
+    kids = [c for c in node.children if c.kind == 'Transform' and any(k.mesh for k in c.children)]
+    if not kids:
+        return path
+    best = next((c for pref in HOLDER_PREFS for c in kids if pref in c.name), kids[0])
+    return f'{path}.{safe(best.name)}'
+
+
+def simple_car_parts(data: bytes, objects, lod, ref: bytes = None, log=print):
+    """The objects of a simplified car model renamed to node paths, or None when the file is not one. A simplified
+    model has no object named like a part of the model (sg.py obj names) and the model has carparts.<lod> (a car):
+    it is a whole new car of that detail level. Each object goes under the moving node it names (SIMPLE_PARTS, or a
+    node of that name in the lod branch: REAR_WING -> carparts.lod0.rwing, NOSE -> carparts.lod0.pitsnose.nose, so
+    it moves with it; the longest such name the object's name starts with, so NOSE_cone02 is the nose; for a glTF the last name of the object's path), any other object is fixed to the car
+    (carparts.<lod>, placed by part_holder). Each becomes a mesh node of its name under that node: no Transform is
+    added (a new Transform faults the game). ref: as import_meshes."""
+    if not lod:
+        return None
+    nodes = node_paths(SceneGraph(ref if ref is not None else data))
+    root = f'carparts.{lod}'
+    if root not in nodes:
+        return None
+    by_path, by_name = mesh_paths(SceneGraph(data))
+    for name in objects:
+        key = re.sub(r'\.\d{3}$', '', name or '')
+        if key in by_path or key.split('.')[-1] in by_name:
+            return None
+    movable = {}        # simple key -> the shallowest node path of that name in the branch
+    for p in sorted((p for p in nodes if p.startswith(f'{root}.')), key=lambda p: p.count('.')):
+        if nodes[p][0].kind == 'Transform':
+            movable.setdefault(_simple_key(p.rsplit('.', 1)[1]), p)
+    out, where = {}, {}
+    for name, obj in objects.items():
+        base = safe(re.sub(r'\.\d{3}$', '', name or 'part').split('.')[-1] or 'part')
+        # the longest part name the object's name starts with: Blender's OBJ export names an object
+        # <object>_<mesh data> (NOSE_cone02) when the mesh data has its own name
+        k = _simple_key(base)
+        hit = max((a for a in list(SIMPLE_PARTS) + list(movable) if k.startswith(a)), key=len, default=None)
+        parent = mesh_holder(nodes, movable.get(_simple_key(SIMPLE_PARTS.get(hit, hit)), root)) if hit else root
+        n, key = 1, f'{parent}.{base}'
+        while key in out:
+            n += 1
+            key = f'{parent}.{base}_{n}'
+        out[key] = obj
+        where.setdefault(parent[len(root) + 1:] or '(fixed to the car)', []).append(name)
+    log(f'simplified {lod} model: the {lod} parts are replaced; ' +
+        '; '.join(f'{p}: {", ".join(names)}' for p, names in where.items()))
+    return out
+
+
 def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=None, changed=None, base_dir=None,
-               remove_missing=None):
+               remove_missing=None, simple='lod0'):
     """New .sg bytes with the geometry of the meshes named in the OBJ replaced (object names as cmd_obj writes them:
     the node path; Blender's .001 suffixes are ignored). Each mesh keeps its material and vertex format; uv1
     (decal UVs) and occlusion come from the nearest original vertex; tangents are computed.
@@ -1459,18 +1564,25 @@ def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=No
     its world matrices take the geometry back to node space. only: the object names to import (others are left
     alone); changed: a list the names of the replaced meshes are appended to. Materials the model does not have get
     made from the .mtl next to it (base_dir): add_new_materials. remove_missing: the parts the file was exported
-    with but lacks become empty placeholders (import_meshes)."""
+    with but lacks become empty placeholders (import_meshes). simple: the detail level a simplified car model
+    replaces (simple_car_parts; None: never), its original parts then always become empty placeholders."""
     objects = obj_meshes(obj_text)
+    renamed = simple_car_parts(data, objects, simple, ref, log)
+    if renamed is not None:
+        objects, remove_missing = renamed, {simple}
     data = add_new_materials(data, objects, obj_materials(obj_text, base_dir), log, ref)
     return import_meshes(data, objects, log, ref, only, changed, remove_missing=remove_missing)
 
 
 def import_gltf(data: bytes, gltf: bytes, log=print, ref: bytes = None, only=None, changed=None, base_dir=None,
-                remove_missing=None):
+                remove_missing=None, simple='lod0'):
     """import_obj for a glTF written by cmd_gltf and edited in Blender: the second UV map (TEXCOORD_1) gives the
     decal UVs (nearest original vertex when it was deleted); mirrored nodes get their triangles turned back as
     cmd_gltf turned them. Materials the model does not have get made from the file's (add_new_materials)."""
     objects = gltf_meshes(gltf, base_dir)
+    renamed = simple_car_parts(data, objects, simple, ref, log)
+    if renamed is not None:
+        objects, remove_missing = renamed, {simple}
     data = add_new_materials(data, objects, gltf_materials(gltf, base_dir), log, ref)
     return import_meshes(data, objects, log, ref, only, changed, unmirror=True, remove_missing=remove_missing)
 
@@ -1517,6 +1629,18 @@ def new_fill(sg, tmpl):
     if 'uv1' in fill:
         fill['uv1'] = clear_uv(sg, m.material) or fill['uv1']
     return fill
+
+
+def part_holder(nodes, path):
+    """The node a new part goes under in place of the node path (node_paths): a car's detail level branch
+    (carparts.lodN) holds only the parts' Transforms (and a new Transform faults the game at race load: 2026-12-05,
+    Renault06), so a part fixed to the car goes in its mainbody_livery Transform (static, always drawn), else its
+    first Transform that holds a mesh, keeping the game's layout."""
+    if not re.fullmatch(r'carparts\.lod\d+', path) or path not in nodes:
+        return path
+    kids = [c for c in nodes[path][0].children if c.kind == 'Transform' and any(k.mesh for k in c.children)]
+    best = next((c for c in kids if c.name == 'mainbody_livery'), kids[0] if kids else None)
+    return f'{path}.{safe(best.name)}' if best else path
 
 
 def _subset(obj, tri_ids):
@@ -1699,8 +1823,9 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             target = path
         else:
             parts = key.split('.')
-            parent_path = next(('.'.join(parts[:n]) for n in range(len(parts) - 1, 0, -1)
-                                if '.'.join(parts[:n]) in tree_nodes), default)
+            branch = next(('.'.join(parts[:n]) for n in range(len(parts) - 1, 0, -1)
+                           if '.'.join(parts[:n]) in tree_nodes), default)
+            parent_path = part_holder(tree_nodes, branch)
             target = f'{parent_path}.{parts[-1]}' if parent_path else parts[-1]
             if only is not None and key not in only and target not in only:
                 continue
@@ -1718,7 +1843,7 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
                 # the material of the nearest original part (bounds centres) in the same branch (lod0, not the
                 # damage or low-detail parts), else anywhere
                 c = [sum(p[i] for p in obj[0]) / len(obj[0]) for i in range(3)]
-                inside = [(p, nw) for p, nw in tree_nodes.items() if p.startswith(f'{parent_path}.')]
+                inside = [(p, nw) for p, nw in tree_nodes.items() if p.startswith(f'{branch}.')]
                 cands = [(sum((a - b) ** 2 for a, b in zip(xform(n.mesh.bounds[:3], w), c)), safe(n.mesh.material))
                          for _, (n, w) in (inside or tree_nodes.items()) if n.mesh and known(n.mesh.material)]
                 if not cands:

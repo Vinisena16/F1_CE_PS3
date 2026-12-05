@@ -431,6 +431,28 @@ void build() {
     }
     if (save()) run_task({"build", p->path}, [] { reload_pack(); });
 }
+// the pack folder of the row selected on this page, which "Build only" builds alone (season_pack.py build --only):
+// "" when the page has none or the pack lacks the folder
+std::string build_target() {
+    const PackRef* p = pack();
+    if (!p || !p->season || !A.season.has_template) return "";
+    const std::string& id = A.sel[A.section];
+    std::string t;
+    switch (A.section) {
+        case TEAMS: case CLASSIC: t = id.empty() ? "" : "CARS/" + id; break;
+        case DRIVERS: case EXTRA: t = id.empty() ? "" : "DRIVERS/" + id; break;
+        case STEERING: t = id.empty() ? "" : "STEERING/" + id; break;
+        case CREW: t = id.empty() ? "" : "CREW/" + id; break;
+        case RIMS: t = "WHEELS"; break;
+        default: break;
+    }
+    return !t.empty() && exists(join(p->path, t)) ? t : "";
+}
+void build_only() {
+    const std::string t = build_target();
+    if (t.empty() || A.loading || A.task) return;
+    if (save()) run_task({"build", pack()->path, "--only", t}, [] { reload_pack(); });
+}
 // a zip of the pack for other players: Build, then only the files the game reads (season_pack.py share)
 void share_pack() {
     const PackRef* p = pack();
@@ -878,7 +900,7 @@ void frame() {
     if (!modal) {
         const bool ctrl = io.KeyCtrl;
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) save();
-        if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) build();
+        if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) io.KeyShift ? build_only() : build();
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_L, false)) g_log_open = !g_log_open;
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) step_section(io.KeyShift ? -1 : 1);
         if (ctrl && ImGui::IsKeyPressed(ImGuiKey_F, false)) g_focus_filter = true;
@@ -926,6 +948,20 @@ void frame() {
         ImGui::SetCursorScreenPos(ImVec2(rx, 21 * S));
         if (button("build", "Build", Btn::PRIMARY, bw, "F5", can_build,
                    "Saves, then makes the files the game loads from this pack's edits (a few seconds to a minute).")) build();
+        // build only the folder of the selected team / driver / ... (the rest stays as built before)
+        const std::string target = build_target();
+        std::string what = target.empty() ? "SELECTION" : upper(target.substr(target.find('/') + 1));
+        if (what.size() > 14) what = what.substr(0, 12) + "...";
+        const std::string ol = "Build " + what;
+        const float ow = text_w(F.xbold, 14, upper(ol)) + 40 * S + text_w(F.semi, 11, "SHIFT+F5") + 22 * S;
+        rx -= ow + 10 * S;
+        ImGui::SetCursorScreenPos(ImVec2(rx, 21 * S));
+        static std::string only_tip;
+        only_tip = target.empty()
+                       ? "Builds only the selected team's, driver's, steering wheel's or crew's folder (or the rims): select one first."
+                       : "Saves, then builds only " + target + "/ (much faster). The files built earlier from the rest of the pack "
+                         "stay as they are; database edits (names, line-up, ratings) need the full Build.";
+        if (button("buildonly", ol, Btn::GHOST, ow, "SHIFT+F5", can_build && !target.empty(), only_tip.c_str())) build_only();
         const float sw = text_w(F.xbold, 14, "SAVE") + 40 * S + text_w(F.semi, 11, "CTRL+S") + 22 * S;
         rx -= sw + 10 * S;
         ImGui::SetCursorScreenPos(ImVec2(rx, 21 * S));
