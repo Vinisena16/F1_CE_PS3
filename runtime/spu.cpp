@@ -860,6 +860,9 @@ bool check_interpret(SPUThread& t, u32 from, u32 to) {
 }
 }  // namespace
 
+// the interpreter alone (no blocks, no native entries) from t.pc to `to`: the checks of w0_cmd.cpp
+bool spu_interpret_until(SPUThread& t, u32 to) { return check_interpret(t, t.pc, to); }
+
 void spu_cull_check(const v128* gpr, const u8* ls) {
     static CheckCounts c;
     const u32 call = c.calls++;

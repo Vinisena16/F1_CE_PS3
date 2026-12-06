@@ -1346,5 +1346,7 @@ template <class S> bool spu_skip_pm_job_done(S& s) {
     return spu_pm_job_done(s);
 }
 template <class S> bool spu_skip_pm_grab(S& s) { return spu_pm_call(s, spu_pm_grab); }
+bool spu_skip_w0_cmd2(SPUThread& s);   // w0_cmd.cpp: workload w0's job, command types
+bool spu_skip_w0_cmd0(SPUThread& s);
 template <class S> bool spu_skip_pm_irq_enter(S& s) { return spu_pm_call(s, spu_pm_irq_enter); }
 template <class S> bool spu_skip_pm_irq_leave(S& s) { return spu_pm_call(s, spu_pm_irq_leave); }

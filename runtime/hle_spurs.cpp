@@ -38,6 +38,7 @@ void wkl_hist_dump() {
     }
 }
 void geom_hle_report();
+void w0_report();   // w0_cmd.cpp
 void geom_hle_dump();
 std::atomic<int> g_worker_wid[8] = {-1, -1, -1, -1, -1, -1, -1, -1};   // profiling (F1CE_PROFILE): workload each SPU worker runs
 
@@ -213,6 +214,37 @@ u64 run_workload(SPUThread& spu, u32 wid, const Workload& w) {
               ld32(line + 20), ld32(line + 24), ld32(line + 28), s.ls32((lsa & 0x3FF80)), s.ls32((lsa & 0x3FF80) + 4),
               s.ls32((lsa & 0x3FF80) + 8), s.ls32((lsa & 0x3FF80) + 12));
     };
+    // debug (F1CE_W0_TRACE=<runs>, F1CE_W0_TRACE_AFTER=<s>, default 50): every MFC command of that many runs of workload
+    // 0 (the frame job list writer) with the bytes it moves, to w0_trace.txt: GET = guest source, PUT = local store
+    static const int w0_trace = getenv("F1CE_W0_TRACE") ? atoi(getenv("F1CE_W0_TRACE")) : 0;
+    static std::atomic<int> w0_traced{0};
+    static FILE* w0_file = nullptr;
+    static const u64 w0_after = (u64)((getenv("F1CE_W0_TRACE_AFTER") ? atof(getenv("F1CE_W0_TRACE_AFTER")) : 50) * 1e6);
+    static const u64 w0_t0 = time_usec();
+    const bool w0_tracing = wid == 0 && w0_trace && time_usec() - w0_t0 > w0_after && w0_traced < w0_trace;
+    static thread_local std::string w0_buf;
+    if (w0_tracing) {
+        auto out = [](const char* f, auto... v) { char b[96]; snprintf(b, sizeof(b), f, v...); w0_buf += b; };
+        w0_buf.clear();
+        out("spu%u run start pc=%05x\n", spu.id, spu.pc);
+        spu.on_dma = [out](SPUThread& s, u32 cmd, u32 lsa, u32 ea, u32 size) {
+            const u32 c8 = cmd & 0xFF;
+            out("pc=%05x cmd=%02x lsa=%05x ea=%08x size=%x tag=%u", s.pc, c8, lsa, ea, size, s.mfc_tag);
+            const bool line = c8 == 0xD0 || (c8 & 0xF0) == 0xB0, get = (c8 & 0xF0) == 0x40 || c8 == 0xD0;
+            const bool list = c8 == 0x44 || c8 == 0x24 || c8 == 0x45 || c8 == 0x25;
+            if (list) {   // the elements (size, ea), and for a GET the bytes each one brings
+                for (u32 k = 0; k < size && k < 0x800; k += 8) {
+                    const u32 sz = s.ls32((ea & 0x3FFF8) + k) & 0x7FFF, e = s.ls32((ea & 0x3FFF8) + k + 4);
+                    out("\n  [%x @%08x]", sz, e);
+                    if (get) for (u32 j = 0; j + 4 <= sz && j < 0x200; j += 4) out("%s%08x", j % 32 ? " " : "\n    ", ld32(e + j));
+                }
+            } else if (size <= 0x4000) {
+                const u32 n = line ? 128 : size, a = line ? ea & ~127u : ea, l = line ? lsa & 0x3FF80 : lsa;
+                for (u32 k = 0; k + 4 <= n; k += 4) out("%s%08x", k % 32 ? " " : "\n  ", get ? ld32(a + k) : s.ls32(l + k));
+            }
+            out("\n");
+        };
+    }
     // debug: F1CE_TRACE_WKL=<wid> logs the block start addresses of that workload's runs (consecutive repeats merged)
     static const int trace_wkl = getenv("F1CE_TRACE_WKL") ? atoi(getenv("F1CE_TRACE_WKL")) : -1;
     std::vector<u32> trace;
@@ -223,6 +255,16 @@ u64 run_workload(SPUThread& spu, u32 wid, const Workload& w) {
     static const int hist_wkl = getenv("F1CE_WKL_PC_HIST") ? atoi(getenv("F1CE_WKL_PC_HIST")) : -1;
     if ((int)wid == hist_wkl) { t_spu_pc_hist = g_wkl_hist; t_spu_pc_word = g_wkl_word; }
     spu.run();
+    if (w0_tracing) {
+        spu.on_dma = nullptr;
+        static std::mutex m;
+        std::lock_guard lk(m);
+        if (!w0_file) w0_file = fopen("w0_trace.txt", "w");
+        fprintf(w0_file, "%sspu%u run %d end pc=%05x instructions=%llu\n\n", w0_buf.c_str(), spu.id, w0_traced.load(), spu.pc,
+                (unsigned long long)spu.instructions);
+        fflush(w0_file);
+        w0_traced++;
+    }
     t_spu_pc_hist = nullptr; t_spu_pc_word = nullptr;
     g_spu_by_wkl[wid] = nullptr;
     spu.pc_trace = nullptr;
@@ -456,7 +498,7 @@ void spu_worker(u32 num) {
                 for (u32 i = 0; i < 16; i++)
                     if (u32 n = g_ready_calls[i].load()) { char b[24]; snprintf(b, sizeof(b), " w%u:%u", i, n); rc += b; }
                 LOG_I("SPURS ready-count stores:%s", rc.c_str());
-                geom_hle_report(); if (getenv("F1CE_WKL_PC_HIST")) wkl_hist_dump();
+                geom_hle_report(); w0_report(); if (getenv("F1CE_WKL_PC_HIST")) wkl_hist_dump();
                 auto dump = [](const char* what, u32 ea, u32 n) {
                     std::string h;
                     for (u32 k = 0; k < n; k += 4) { char b[12]; snprintf(b, sizeof(b), "%s%08x", k % 32 ? " " : " | ", ld32(ea + k)); h += b; }

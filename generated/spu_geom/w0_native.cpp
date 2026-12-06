@@ -251,6 +251,7 @@ jump:   // an indirect target or the pc a native loop left at
     case 0x063A0: goto L_063a0;
     case 0x063CC: goto L_063cc;
     case 0x063E4: goto L_063e4;
+    case 0x063E8: goto L_063e8;
     case 0x06418: goto L_06418;
     case 0x06440: goto L_06440;
     case 0x064D8: goto L_064d8;
@@ -2775,6 +2776,7 @@ L_05938:
     s.instructions++; op_lqd(s, 0x34260086u);   // 05938 lqd r6,2432(r1)
     s.instructions++; if (__builtin_expect(s.interrupts && (s.event_stat & s.event_mask), 0)) { s.pc = 0x047D4; return false; } goto L_047d4;   // 0593c br r0,0x47d4
 L_05940:
+    s.pc = 0x05940; if (!t_geom_exact && spu_skip_w0_cmd0(s)) { to = s.pc; goto jump; }
     s.instructions++; op_il(s, 0x40800402u);   // 05940 il r2,0x8
     s.instructions++; op_il(s, 0x40800606u);   // 05944 il r6,0xc
     s.instructions++; op_a(s, 0x1800A884u);   // 0594c a r4,r81,r2
@@ -3110,6 +3112,7 @@ L_05d50:
     s.instructions++; if (s.pref(2) != 0) { if (__builtin_expect(s.interrupts && (s.event_stat & s.event_mask), 0)) { s.pc = 0x0524C; return false; } goto L_0524c; }   // 05db0 brnz r2,0x524c
     s.instructions++; if (__builtin_expect(s.interrupts && (s.event_stat & s.event_mask), 0)) { s.pc = 0x05468; return false; } goto L_05468;   // 05db4 br r0,0x5468
 L_05db8:
+    s.pc = 0x05DB8; if (!t_geom_exact && spu_skip_w0_cmd2(s)) { to = s.pc; goto jump; }
     s.instructions++; op_il(s, 0x40800604u);   // 05db8 il r4,0xc
     s.instructions++; op_il(s, 0x40800402u);   // 05dbc il r2,0x8
     s.instructions++; op_a(s, 0x18012886u);   // 05dc4 a r6,r81,r4
@@ -3606,6 +3609,7 @@ L_063cc:
     s.instructions++; op_shufb(s, 0xB0A14106u);   // 063dc shufb r5,r2,r5,r6
     s.instructions++; op_stqd(s, 0x240E8085u);   // 063e0 stqd r5,928(r1)
 L_063e4:
+L_063e8:
     s.instructions++; op_lqd(s, 0x340E8082u);   // 063e8 lqd r2,928(r1)
     s.instructions++; op_rotqbyi(s, 0x3F830103u);   // 063ec rotqbyi r3,r2,12
     s.instructions++; op_rotqbyi(s, 0x3F810104u);   // 063f0 rotqbyi r4,r2,4

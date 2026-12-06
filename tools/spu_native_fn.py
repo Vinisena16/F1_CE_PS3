@@ -65,7 +65,8 @@ GEOM = Image(
 # job manager's services are called through the table pointer the entry saves at 0xE020. Main's switch at 0x5298 jumps
 # through a table of 10 offsets from the table itself (0x52A0, base r105 = 0x12A0 + the job's address).
 W0 = Image("w0", 0x10094700, 0x4000, 0xA040, 0xE000, {0x04030: "job entry", 0x041D8: "constructor"},
-           ila_targets=False, entries=True, jump_tables={0x05298: (0x052A0, 10)}, nest=False)
+           ila_targets=False, entries=True, jump_tables={0x05298: (0x052A0, 10)}, nest=False,
+           native_at={0x05DB8: ("spu_skip_w0_cmd2", [0x063E8]), 0x05940: ("spu_skip_w0_cmd0", [0x05B64])})
 
 # The job manager (SPURS policy module, runtime/spu_pm.cpp): entry 0xA00 (main loop at 0x2A10), the event handler 0x21C0
 # (called by the interrupt entry), the job services (table at 0x1340). Its native functions are entered at their heads.
