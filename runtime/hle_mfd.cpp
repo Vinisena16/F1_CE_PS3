@@ -779,59 +779,71 @@ void mfd_pad_filter(host::PadState& s) {
     }
 
     // 2007+ Two-Compound Rule monitoring during Races (even if MFD mode is off)
-    if (hle_tyre_rule_enabled() && g_rule.pit_stops_active && !g_rule.wet_waived) {
-        // Also observe the player's live mounted tyre on track so garage/setup starting tyres
-        // are always recorded even if mounted before the race flag activated or before a Resume.
-        if (pit_state == 0 && !finished_or_dnf && is_race_session_mfd(car) && phys && mem::readable(phys + 2491, 1)) {
-            const u8 ttype = ld8(phys + 2489);   // 0=Dry, 1=Inter, 2=Wet
-            const u8 dcomp = ld8(phys + 2490);   // 0=Hard, 1=Soft
-            if (ttype == 1 || ttype == 2) {
-                g_rule.wet_waived = true;
-                LOG_I("tyre_rule: detected player on-track %s -> dry two-compound rule waived",
-                      ttype == 1 ? "INTER" : "WET");
-            } else if (ttype == 0) {
-                bool changed = false;
-                if (dcomp == 1 && !g_rule.human_used_soft) {
-                    g_rule.human_used_soft = true;
-                    changed = true;
-                } else if (dcomp == 0 && !g_rule.human_used_hard) {
-                    g_rule.human_used_hard = true;
-                    changed = true;
-                }
-                if (changed) {
-                    LOG_I("tyre_rule: detected player on-track %s (used S=%d H=%d)",
-                          dcomp ? "SOFT" : "HARD",
-                          g_rule.human_used_soft ? 1 : 0, g_rule.human_used_hard ? 1 : 0);
-                    if (g_rule.human_used_soft && g_rule.human_used_hard && !g_rule.satisfied_toast) {
-                        g_rule.satisfied_toast = true;
-                        push_rule_banner(overlay::PenaltySeverity::Info, "2007 TYRE RULE SATISFIED",
-                                         "Both Soft & Hard compounds used", 4500);
+    if (hle_tyre_rule_enabled() && is_race_session_mfd(car)) {
+        // Activate pit-stop tracking immediately on lap 1 whenever native tyre wear (phys+0x1148 bit 1)
+        // or planned stops (car+0x9F) is active, without waiting for an AI car to pit first.
+        if (!g_rule.pit_stops_active) {
+            const bool wear_on = phys && mem::readable(phys + 0x1148, 4) && ((ld32(phys + 0x1148) & 0x2u) != 0);
+            const bool has_stops = mem::readable(car + 0x9F, 1) && (ld8(car + 0x9F) > 0);
+            if (wear_on || has_stops) g_rule.pit_stops_active = true;
+        }
+        if (g_rule.pit_stops_active && !g_rule.wet_waived) {
+            // Observe the player's live mounted tyre directly from physics wear-rate (phys + 0x37C:
+            // Hard ~0.070, Soft ~0.085, Inter ~0.35, Wet ~0.7875), which is always populated on track
+            // even when starting tyres were set in garage/quali without going through 0x10D3E8.
+            if (pit_state == 0 && !finished_or_dnf && phys && mem::readable(phys + 0x37C, 4)) {
+                const float orig_hi = ldf(phys + 0x37C);
+                if (std::isfinite(orig_hi) && orig_hi > 0.001f) {
+                    if (orig_hi >= 0.20f) {
+                        g_rule.wet_waived = true;
+                        LOG_I("tyre_rule: detected player on-track WET/INTER (hi=%.3f) -> dry two-compound rule waived",
+                              orig_hi);
+                    } else {
+                        const bool is_soft = (orig_hi >= 0.080f);
+                        bool changed = false;
+                        if (is_soft && !g_rule.human_used_soft) {
+                            g_rule.human_used_soft = true;
+                            changed = true;
+                        } else if (!is_soft && !g_rule.human_used_hard) {
+                            g_rule.human_used_hard = true;
+                            changed = true;
+                        }
+                        if (changed) {
+                            LOG_I("tyre_rule: detected player on-track %s (hi=%.3f, used S=%d H=%d)",
+                                  is_soft ? "SOFT" : "HARD", orig_hi,
+                                  g_rule.human_used_soft ? 1 : 0, g_rule.human_used_hard ? 1 : 0);
+                            if (g_rule.human_used_soft && g_rule.human_used_hard && !g_rule.satisfied_toast) {
+                                g_rule.satisfied_toast = true;
+                                push_rule_banner(overlay::PenaltySeverity::Info, "2007 TYRE RULE SATISFIED",
+                                                 "Both Soft & Hard compounds used", 4500);
+                            }
+                        }
                     }
                 }
             }
-        }
-        if (track_wetness_mfd() >= 0.25f) {
-            g_rule.wet_waived = true;
-            LOG_I("tyre_rule: track wetness >= 25%% -> mandatory dry two-compound rule waived");
-        } else {
-            const char* need = missing_compound_label();
-            const u32 total_laps = race_total_laps_mfd();
-            const int cur_lap = mem::readable(car + 0x5C, 2) ? (int)(s16)ld16(car + 0x5C) : 0;
-            const bool race_finished = ((c104 & 0x08000000u) != 0) || (total_laps >= 2 && cur_lap > (int)total_laps);
-            if (need && !g_rule.late_warn_shown && total_laps >= 3 && cur_lap >= (int)total_laps - 1 && !race_finished) {
-                g_rule.late_warn_shown = true;
-                char msg[80];
-                snprintf(msg, sizeof(msg), "Fit %s tyres before the finish or face DSQ", need);
-                LOG_I("tyre_rule: penultimate lap warning - player still needs %s", need);
-                push_rule_banner(overlay::PenaltySeverity::Warning, "2007 TYRE RULE", msg, 6000);
-            }
-            if (race_finished && !g_rule.finish_checked) {
-                g_rule.finish_checked = true;
-                if (need) {
+            if (!g_rule.wet_waived && track_wetness_mfd() >= 0.25f) {
+                g_rule.wet_waived = true;
+                LOG_I("tyre_rule: track wetness >= 25%% -> mandatory dry two-compound rule waived");
+            } else if (!g_rule.wet_waived) {
+                const char* need = missing_compound_label();
+                const u32 total_laps = race_total_laps_mfd();
+                const int cur_lap = mem::readable(car + 0x5C, 2) ? (int)(s16)ld16(car + 0x5C) : 0;
+                const bool race_finished = ((c104 & 0x08000000u) != 0) || (total_laps >= 2 && cur_lap > (int)total_laps);
+                if (need && !g_rule.late_warn_shown && total_laps >= 3 && cur_lap >= (int)total_laps - 1 && !race_finished) {
+                    g_rule.late_warn_shown = true;
                     char msg[80];
-                    snprintf(msg, sizeof(msg), "Finished dry race without using %s tyres", need);
-                    LOG_W("tyre_rule: VIOLATION - player finished dry race without %s compound!", need);
-                    push_rule_banner(overlay::PenaltySeverity::BlackFlag, "TYRE RULE BREACH (DSQ)", msg, 10000);
+                    snprintf(msg, sizeof(msg), "Fit %s tyres before the finish or face DSQ", need);
+                    LOG_I("tyre_rule: penultimate lap warning - player still needs %s", need);
+                    push_rule_banner(overlay::PenaltySeverity::Warning, "2007 TYRE RULE", msg, 6000);
+                }
+                if (race_finished && !g_rule.finish_checked) {
+                    g_rule.finish_checked = true;
+                    if (need) {
+                        char msg[80];
+                        snprintf(msg, sizeof(msg), "Finished dry race without using %s tyres", need);
+                        LOG_W("tyre_rule: VIOLATION - player finished dry race without %s compound!", need);
+                        push_rule_banner(overlay::PenaltySeverity::BlackFlag, "TYRE RULE BREACH (DSQ)", msg, 10000);
+                    }
                 }
             }
         }
@@ -1090,7 +1102,7 @@ bool tyre_mount_hook(PPUContext& c) {
     // 2) 2007+ Two-Compound Rule: AI dry Soft/Hard assignment (grid start & pit stops) + human compound tracking
     if (rule_on && is_race_session_mfd(car)) {
         const u8 total_stops = mem::readable(car + 0x9F, 1) ? ld8(car + 0x9F) : 0;
-        if (!human && total_stops > 0) g_rule.pit_stops_active = true;
+        if (total_stops > 0 || is_pit) g_rule.pit_stops_active = true;
 
         if (!human && tyre_type == 0 && total_stops > 0 && mem::readable(car + 0x6C, 4)) {
             const u32 slot = ld32(car + 0x6C);
