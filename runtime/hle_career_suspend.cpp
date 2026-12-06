@@ -467,8 +467,11 @@ bool career_resume_loop_hook(PPUContext& c) {
     g_saved_ingame_this_run = false;
 
     inside = true;
-    PPUContext sub = c;
-    sub_00249950(sub);
+    const u64 saved_lr = c.lr;
+    const u64 saved_r2 = c.r[2];
+    sub_00249950(c);
+    c.lr = saved_lr;
+    c.r[2] = saved_r2;
     inside = false;
 
     if (g_resumed_career_active) {
@@ -537,6 +540,21 @@ bool career_resume_cleanup_hook(PPUContext& c) {
     if (!mem::readable(0x100DE2A0, 4) || ld32(0x100DE2A0) == 0) {
         c.r[3] = 0;
         return true;
+    }
+    return false;
+}
+
+// Hook 0x585A54(size, align): Lua fixed-pool allocator init.
+// When resuming a Career race directly from Main Menu Lua (0x24D870), both the Main Menu
+// Lua state and the in-game HUD/Pause Lua VM share this pool; stock 2.0-2.5 MB can exhaust
+// the pool on resume (causing luaM_realloc_ -> memcpy(NULL, ...) crash). Expand to 5 MB
+// when Career suspend is enabled.
+bool career_lua_pool_hook(PPUContext& c) {
+    if (!career_suspend_enabled()) return false;
+    const u32 sz = (u32)c.r[3];
+    if (sz > 0 && sz < 0x500000u) {
+        c.r[3] = 0x500000u;
+        LOG_I("career_suspend: expanded Lua memory pool 0x%x -> 0x500000", sz);
     }
     return false;
 }
