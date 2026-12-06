@@ -76,6 +76,8 @@ void gl_swap();
 void* gl_create_shared_context(bool share = true);   // share = false: a separate share group
 bool gl_make_current(void* ctx);
 void gl_drawable_size(int* w, int* h);
+// refresh rate of the display the window is on (Hz), 0 if unknown
+float display_refresh_hz();
 // Vulkan path: waits for the window and loads the Vulkan library. Returns vkGetInstanceProcAddr, or null if unavailable.
 void* vk_begin();
 const char* const* vk_instance_extensions(u32* count);   // what the window system needs

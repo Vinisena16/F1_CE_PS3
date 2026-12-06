@@ -46,6 +46,9 @@
 
 extern u64 g_rsx_idle_us;   // hle_gcm.cpp: time the FIFO reader waited for commands (profiling)
 bool gfx_skip_program(u64 fh, bool blend);   // hle_gfxopts.cpp: draws left out (motion blur off: its plain copy pass)
+void vblank_display_seen(u64 t_us, float refresh_hz);   // hle_gcm.cpp: a presented frame reached the screen
+void set_thread_name(const char* name);                  // core.cpp
+
 namespace rsx {
 namespace vk {
 void zpass_service();
@@ -2144,6 +2147,45 @@ u32 g_acquire_i = 0;
 VkSurfaceFormatKHR g_swap_fmt;
 VkExtent2D g_swap_ext{};
 
+// Present wait: each present carries an id; this thread waits for the newest one to reach the screen and passes the
+// time to the emulated vblank (hle_gcm.cpp), which locks its phase to the display's refreshes.
+bool g_present_wait = false;
+PFN_vkWaitForPresentKHR g_wait_present = nullptr;
+std::mutex g_swap_m;   // the waiter against swapchain recreation
+std::mutex g_pw_m;
+std::condition_variable g_pw_cv;
+u64 g_pw_sent = 0;
+void start_present_waiter() {
+    std::thread([] {
+        set_thread_name("present wait");
+        u64 done = 0;
+        for (;;) {
+            u64 id;
+            {
+                std::unique_lock lk(g_pw_m);
+                g_pw_cv.wait(lk, [&] { return g_pw_sent > done; });
+                id = g_pw_sent;
+            }
+            VkResult r;
+            {
+                std::lock_guard lk(g_swap_m);
+                if (!g_swap) { done = id; continue; }
+                r = g_wait_present(g_dev, g_swap, id, 20000000ull);
+            }
+            if (r == VK_SUCCESS) {
+                static float hz = 0;
+                static u64 hz_at = 0;
+                const u64 now = time_usec();
+                if (now - hz_at > 2000000) { hz = host::display_refresh_hz(); hz_at = now; }
+                vblank_display_seen(now, hz);
+                done = id;
+            } else if (r != VK_TIMEOUT) {
+                done = id;
+            }
+        }
+    }).detach();
+}
+
 bool create_swapchain() {
     if (host::quit_requested()) return false;   // the window goes first while the game shuts down
     VkSurfaceCapabilitiesKHR caps;
@@ -2188,6 +2230,7 @@ bool create_swapchain() {
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = mode;
     ci.clipped = VK_TRUE;
+    std::lock_guard swap_lk(g_swap_m);
     VkSwapchainKHR old = g_swap;
     ci.oldSwapchain = old;
     check(vkCreateSwapchainKHR(g_dev, &ci, nullptr, &g_swap), "vkCreateSwapchainKHR");
@@ -2231,7 +2274,19 @@ void present(u32 index) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &g_swap;
     pi.pImageIndices = &index;
+    VkPresentIdKHR pid{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+    u64 id = 0;
+    if (g_present_wait) {
+        { std::lock_guard lk(g_pw_m); id = g_pw_sent + 1; }
+        pid.swapchainCount = 1;
+        pid.pPresentIds = &id;
+        pi.pNext = &pid;
+    }
     VkResult r = vkQueuePresentKHR(g_queue, &pi);
+    if (g_present_wait) {
+        { std::lock_guard lk(g_pw_m); g_pw_sent = id; }
+        g_pw_cv.notify_one();
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) create_swapchain();
     else if (r != VK_SUCCESS) LOG_W("rsx: vkQueuePresentKHR: %d", (int)r);
 }
@@ -2529,7 +2584,11 @@ void create_device() {
     g_ts_ok = qf[g_qfam].timestampValidBits >= 64 && g_props.limits.timestampPeriod > 0;
 
     // features
+    VkPhysicalDevicePresentWaitFeaturesKHR pwf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    VkPhysicalDevicePresentIdFeaturesKHR pidf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    pidf.pNext = &pwf;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    eds3.pNext = &pidf;
     VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
     plr.pNext = &eds3;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -2555,6 +2614,10 @@ void create_device() {
     for (const char* x : dev_exts) if (!ext(x)) { char b[128]; snprintf(b, sizeof(b), "the GPU lacks %s", x); fatal(b); }
     g_list_restart = ext(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME) && plr.primitiveTopologyListRestart;
     if (g_list_restart) dev_exts.push_back(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+    // present wait: when each frame reached the screen, for the emulated vblank's phase lock (F1CE_PRESENT_WAIT=0: off)
+    g_present_wait = !(getenv("F1CE_PRESENT_WAIT") && atoi(getenv("F1CE_PRESENT_WAIT")) == 0) && ext(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+                     ext(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && pidf.presentId && pwf.presentWait;
+    if (g_present_wait) { dev_exts.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME); dev_exts.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME); }
 
     // what is enabled: only the features used
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT on3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -2563,6 +2626,12 @@ void create_device() {
     VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT onr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
     onr.primitiveTopologyListRestart = g_list_restart;
     onr.pNext = &on3;
+    VkPhysicalDevicePresentWaitFeaturesKHR onpw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    onpw.presentWait = VK_TRUE;
+    VkPhysicalDevicePresentIdFeaturesKHR onpid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    onpid.presentId = VK_TRUE;
+    onpid.pNext = &onpw;
+    if (g_present_wait) on3.pNext = &onpid;
     VkPhysicalDeviceVulkan13Features on13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     on13.dynamicRendering = on13.synchronization2 = VK_TRUE;
     on13.pNext = &onr;
@@ -2593,6 +2662,10 @@ void create_device() {
     VK_DEVICE_FUNCS(X)
 #undef X
     vkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
+    if (g_present_wait) g_wait_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(g_dev, "vkWaitForPresentKHR");
+    g_present_wait = g_present_wait && g_wait_present;
+    LOG_I("rsx: present wait %s", g_present_wait ? "on (the emulated vblank follows the display)" : "not available");
+    if (g_present_wait) start_present_waiter();
 
     // depth: D24S8 where the GPU has it, else 32-bit float depth
     VkFormatProperties fp;

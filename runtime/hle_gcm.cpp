@@ -303,6 +303,29 @@ void log_cpu_use() {
 // after the last vblank the flip ran (the renderer reaches the flip when the frame's draws are done)
 std::atomic<u64> g_last_vblank_us{0};
 std::atomic<u32> g_vblank_late[5], g_flip_after[5];   // < 0.2 / 0.5 / 1 / 2 / more ms; < 2 / 5 / 10 / 16.7 / more ms
+
+// Display lock (Vulkan present wait, rsx_vk.cpp): the time each presented frame reached the screen. A free-running
+// 59.94 Hz vblank drifts against the display's own refresh; a flip near a refresh boundary then shows for two
+// refreshes or three by a millisecond either way (an uneven 30 fps line, 33-38 ms, on the Steam Deck). With the
+// display at 59-61 Hz, vblank_thread keeps its period and pulls its phase to just after the display's refresh, so
+// the flips reach the compositor ~12 ms before the next one. F1CE_VBLANK_LOCK=0: free-running.
+std::atomic<u64> g_disp_seen_us{0};
+std::atomic<u32> g_disp_period_us{0};    // the display's refresh period when the lock applies, else 0
+std::atomic<u32> g_disp_refreshes[5];    // frames on screen for 1 / 2 / 3 / 4 / more refreshes
+std::atomic<u32> g_vblank_lock_ticks{0};
+}  // namespace
+void vblank_display_seen(u64 t, float hz) {
+    static u64 last = 0;
+    const double p = hz > 1 ? 1e6 / hz : 0;
+    if (last && p > 0) {
+        const long long n = llround((double)(t - last) / p);
+        g_disp_refreshes[n < 1 ? 0 : n > 5 ? 4 : n - 1].fetch_add(1, std::memory_order_relaxed);
+    }
+    last = t;
+    g_disp_period_us.store(hz >= 59 && hz <= 61 ? (u32)(p + 0.5) : 0, std::memory_order_relaxed);
+    g_disp_seen_us.store(t, std::memory_order_release);
+}
+namespace {
 // frame pacing over 5 s: median / 99th percentile / worst flip interval ("1% low" = 1000 / p99), and for each frame over
 // 45 ms what the renderer thread spent it on (semaphore waits = waiting for the game, flip = present + GPU)
 void log_frame_pacing(u64 flip_us) {
@@ -365,10 +388,13 @@ void log_frame_pacing(u64 flip_us) {
         for (u32 d : s) { over40 += d > 40000; over60 += d > 60000; }
         LOG_I("pacing: %zu frames, ms p50 %.1f p90 %.1f p99 %.1f max %.1f | 1%% low %.1f fps | >40 ms %u, >60 ms %u",
               s.size(), pct(0.5), pct(0.9), pct(0.99), s.back() / 1e3, 1000.0 / pct(0.99), over40, over60);
-        u32 vl[5], fa[5];
-        for (int k = 0; k < 5; k++) { vl[k] = g_vblank_late[k].exchange(0); fa[k] = g_flip_after[k].exchange(0); }
+        u32 vl[5], fa[5], dr[5];
+        for (int k = 0; k < 5; k++) { vl[k] = g_vblank_late[k].exchange(0); fa[k] = g_flip_after[k].exchange(0); dr[k] = g_disp_refreshes[k].exchange(0); }
         LOG_I("pacing detail: vblank wake late <0.2 %u <0.5 %u <1 %u <2 %u more %u ms | flip after vblank <2 %u <5 %u <10 %u <16.7 %u more %u ms",
               vl[0], vl[1], vl[2], vl[3], vl[4], fa[0], fa[1], fa[2], fa[3], fa[4]);
+        if (dr[0] + dr[1] + dr[2] + dr[3] + dr[4])
+            LOG_I("pacing display: frames on screen for 1 refresh %u, 2 %u, 3 %u, 4 %u, more %u | vblank locked to the display %u of %u ticks",
+                  dr[0], dr[1], dr[2], dr[3], dr[4], g_vblank_lock_ticks.exchange(0), vl[0] + vl[1] + vl[2] + vl[3] + vl[4]);
         iv.clear();
         window = now;
     }
@@ -1190,9 +1216,23 @@ void vblank_thread() {
     u64 next = time_usec();
     // F1CE_60FPS: 119.88 Hz, as the game's limiter waits for two vblanks per frame
     const u64 period = getenv("F1CE_60FPS") ? 8342 : 16683;   // 59.94 Hz
+    static const bool lock = !(getenv("F1CE_VBLANK_LOCK") && atoi(getenv("F1CE_VBLANK_LOCK")) == 0);
+    // F1CE_VBLANK_LOCK_US: where in the display's refresh the vblank goes, microseconds after a frame reached the screen
+    static const long long lock_us = getenv("F1CE_VBLANK_LOCK_US") ? atoll(getenv("F1CE_VBLANK_LOCK_US")) : 1000;
     for (;;) {
         next += period;
         u64 now = time_usec();
+        // phase lock to the display (see g_disp_seen_us): the error of this tick against "lock_us after a refresh",
+        // corrected by a quarter, at most 1 ms per tick (the period stays the game's)
+        const u64 seen = g_disp_seen_us.load(std::memory_order_acquire);
+        const u32 dp = g_disp_period_us.load(std::memory_order_relaxed);
+        if (lock && dp && seen && now - seen < 200000 && next > seen + (u64)lock_us) {
+            long long e = (long long)((next - seen - (u64)lock_us) % dp);
+            if (e > (long long)dp / 2) e -= dp;
+            const long long c = std::max(-1000ll, std::min(1000ll, e / 4));
+            next -= c;
+            g_vblank_lock_ticks.fetch_add(1, std::memory_order_relaxed);
+        }
         // (a plain sleep woke 0.5-2 ms late, 1-3 ms of jitter on each 30 fps flip interval: frames shown for three
         // refreshes instead of two, an uneven frame-time line on the Steam Deck; F1CE_VBLANK_SLEEP=1: the plain sleep)
         static const bool plain = getenv("F1CE_VBLANK_SLEEP") && atoi(getenv("F1CE_VBLANK_SLEEP")) == 1;

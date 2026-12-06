@@ -502,6 +502,10 @@ void* gl_create_shared_context(bool share) {
 bool gl_make_current(void* ctx) { return SDL_GL_MakeCurrent(g_window, (SDL_GLContext)ctx); }
 void gl_swap() { if (g_window) SDL_GL_SwapWindow(g_window); }
 void gl_drawable_size(int* w, int* h) { SDL_GetWindowSizeInPixels(g_window, w, h); }
+float display_refresh_hz() {
+    const SDL_DisplayMode* m = g_window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window)) : nullptr;
+    return m ? m->refresh_rate : 0.0f;
+}
 
 void* vk_begin() {
     std::unique_lock lk(g_win_mutex);
