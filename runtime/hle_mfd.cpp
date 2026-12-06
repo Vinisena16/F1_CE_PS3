@@ -469,7 +469,21 @@ std::string format_fuel_label(u32 phys) {
         const float cap = ldf(phys + 4220);
         if (std::isfinite(cap) && cap > 10.0f && cap < 300.0f) {
             const float target_kg = cap * (float)g_mfd.next_fuel_percent / 100.0f;
-            const float burn = (g_mfd.fuel_kg_per_lap > 0.2f) ? g_mfd.fuel_kg_per_lap : (cap / 45.0f);
+            float burn = g_mfd.fuel_kg_per_lap;
+            if (burn <= 0.2f) {
+                // Estimate scaled fuel burn from race distance (50% races burn ~2x per lap, etc.)
+                float dist_scale = 1.0f;
+                const u32 tl = g_mfd.track_logic;
+                if (tl && mem::readable(tl + 0x1A24, 4) && mem::readable(tl + 0x7FC, 4)) {
+                    const u32 race_laps = ld32(tl + 0x1A24);
+                    const u32 track_len = ld32(tl + 0x7FC);
+                    if (race_laps >= 3 && race_laps <= 100 && track_len >= 1500 && track_len <= 12000) {
+                        const float full_laps = 305000.0f / (float)track_len;
+                        dist_scale = std::clamp(full_laps / (float)race_laps, 1.0f, 5.0f);
+                    }
+                }
+                burn = (cap / 42.0f) * dist_scale;
+            }
             const int laps = std::max(1, (int)std::lround(target_kg / burn));
             char buf[32];
             snprintf(buf, sizeof(buf), "%d%% (~%dL)", g_mfd.next_fuel_percent, laps);
