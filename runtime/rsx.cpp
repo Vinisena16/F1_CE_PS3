@@ -26,16 +26,36 @@ ZpassMode zpass_mode() {
 std::atomic<u64> g_frames_done{0};
 std::atomic<u64> g_report_oldest{~0ull};
 std::atomic<u64> g_report_want{0};
-static std::deque<u64> s_report_frames;   // frames of the pending reports, oldest first (RSX thread only)
-void report_issued() {
+struct PendingReport { u64 frame; u32 ea; };
+static std::deque<PendingReport> s_report_frames;   // the pending reports, oldest first (RSX thread only)
+static u64 s_reports_issued = 0, s_reports_written = 0;
+struct ReportCopy { u64 after; u32 sea, dea, len, lines; s32 pitch_in, pitch_out; };
+static std::deque<ReportCopy> s_report_copies;   // deferred copies, in order: each runs once `after` reports are written
+void report_issued(u32 ea) {
     const u64 f = g_frames_done.load(std::memory_order_relaxed);
     if (s_report_frames.empty()) g_report_oldest.store(f, std::memory_order_release);
-    s_report_frames.push_back(f);
+    s_report_frames.push_back({f, ea});
+    s_reports_issued++;
 }
 void report_written() {
     if (s_report_frames.empty()) return;
     s_report_frames.pop_front();
-    g_report_oldest.store(s_report_frames.empty() ? ~0ull : s_report_frames.front(), std::memory_order_release);
+    s_reports_written++;
+    g_report_oldest.store(s_report_frames.empty() ? ~0ull : s_report_frames.front().frame, std::memory_order_release);
+    while (!s_report_copies.empty() && s_report_copies.front().after <= s_reports_written) {
+        const ReportCopy& c = s_report_copies.front();
+        for (u32 l = 0; l < c.lines; l++) memmove(gmem(c.dea + l * c.pitch_out), gmem(c.sea + l * c.pitch_in), c.len);
+        s_report_copies.pop_front();
+    }
+}
+bool defer_report_copy(u32 sea, u32 dea, u32 len, u32 lines, s32 pitch_in, s32 pitch_out) {
+    const u32 end = sea + (lines ? lines - 1 : 0) * pitch_in + len;
+    bool waits = !s_report_copies.empty();   // (after an earlier deferred copy, to keep their order)
+    for (const PendingReport& r : s_report_frames)
+        if (r.ea + 16 > sea && r.ea < end) { waits = true; break; }
+    if (!waits) return false;
+    s_report_copies.push_back({s_reports_issued, sea, dea, len, lines, pitch_in, pitch_out});
+    return true;
 }
 
 namespace gl { void init(); void method(u32, u32); void flip(u32, u32, u32, u32); bool report(u32, u32); std::string mem_report(); void zpass_service(); }

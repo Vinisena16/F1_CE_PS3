@@ -441,10 +441,14 @@ u32 g_rq_pos = 0, g_rq_commit = 0, g_rq_seen_tail = 0;   // (parser side; commit
 
 // the renderer's part of one command word (the RSX thread, or the parser itself without the queue)
 void render_method(u32 m, u32 arg) {
-    if (m < 0x2000 && rsx::g_plain_on && rsx::g_plain[m >> 2]) { rsx::R[m >> 2] = arg; return; }
+    // (GET_REPORT is not a register write: the renderers' tables leave it out, and taking it as one lost every report,
+    // so the occlusion counts of the sky and the sun the tone mapping measures were always 0)
+    if (m < 0x2000 && m != 0x1800 && rsx::g_plain_on && rsx::g_plain[m >> 2]) { rsx::R[m >> 2] = arg; return; }
     switch (m) {
         case 0x1800: {                                                          // NV4097_GET_REPORT
-            u32 a = mem::RSX_LOCAL + 0x0E000000 + (arg & 0xFFFFFF);
+            // SET_CONTEXT_DMA_REPORT: the report area in video memory, or (CELL_GCM_LOCATION_MAIN, the race's sky and
+            // sun counts) an offset in the IO-mapped main memory
+            u32 a = rsx::R[0x01A8 >> 2] == 0xFEED0001 ? io_to_ea(arg & 0xFFFFFF) : mem::RSX_LOCAL + 0x0E000000 + (arg & 0xFFFFFF);
             st64(a, ppu_timebase() * 1000 / 80);
             if (!rsx::report(arg >> 24, a)) st32(a + 8, 0);
             st32(a + 12, 0);

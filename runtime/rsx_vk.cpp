@@ -2929,7 +2929,7 @@ bool report(u32 type, u32 ea) {
     if (type != 1 || !g_vk_ok) return false;   // CELL_GCM_ZPASS_PIXEL_CNT
     if (g_q.enabled) { q_end(); q_begin(); }    // the report covers everything drawn so far
     g_zpass.pending.push_back({ea, g_zpass.spans, g_serial, g_frame});
-    rsx::report_issued();
+    rsx::report_issued(ea);
     return true;
 }
 

@@ -1328,8 +1328,9 @@ bool nv0039_transfer(u32 sub, u32 mm, Nv0039& x) {
     if (!pitch_in) pitch_in = (s32)len;
     if (!pitch_out) pitch_out = (s32)len;
     u32 sea = location_to_ea(src, src_main), dea = location_to_ea(dst, dst_main);
-    for (u32 l = 0; l < lines; l++)
-        memmove(gmem(dea + l * pitch_out), gmem(sea + l * pitch_in), len);
+    if (!(dst_main && defer_report_copy(sea, dea, len, lines, pitch_in, pitch_out)))   // (main memory: CPU reads)
+        for (u32 l = 0; l < lines; l++)
+            memmove(gmem(dea + l * pitch_out), gmem(sea + l * pitch_in), len);
     x = {src, dst, len, lines, src_main, dst_main};
     return true;
 }

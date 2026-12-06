@@ -2844,9 +2844,13 @@ bool report(u32 type, u32 ea) {
         g_zpass.active = zpass_query();
         glBeginQuery(GL_SAMPLES_PASSED, g_zpass.active);
     }
+    {   // F1CE_TRACE_FRAME: the reports in the draw sequence
+        static const long long tf = getenv("F1CE_TRACE_FRAME") ? atoll(getenv("F1CE_TRACE_FRAME")) : -1;
+        if (trace_on(tf)) LOG_I("trace report %06x counting=%d spans=%zu", ea & 0xFFFFFF, g_zpass.enabled, g_zpass.spans.size());
+    }
     g_zpass.pending.push_back({ea, g_zpass.spans});
     g_zpass.issued++;
-    rsx::report_issued();
+    rsx::report_issued(ea);
     static const bool zlog = getenv("F1CE_ZPASS_LOG") != nullptr;   // debug: the target each report is issued on
     static u64 last_draws = 0;
     if (zlog && g_frame % 300 == 0)
@@ -2902,6 +2906,10 @@ void method(u32 m, u32 arg) {
     if (m == 0x1D7C) { R[m >> 2] = arg; return; }   // ANTI_ALIASING_CONTROL (bit 0: multisampling, bit 4: alpha to coverage)
     // NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE: the game turns counting on once (0x42D8xx) and leaves it on. (It used to be
     // taken from bit 0 of 0x1D7C, the multisampling switch, so reports issued while that was off counted nothing.)
+    if (m == 0x17CC || m == 0x17C8) {   // F1CE_TRACE_FRAME: counting switches and counter clears
+        static const long long tf = getenv("F1CE_TRACE_FRAME") ? atoll(getenv("F1CE_TRACE_FRAME")) : -1;
+        if (trace_on(tf)) LOG_I("trace %s %u", m == 0x17CC ? "zpass enable" : "clear report", arg);
+    }
     if (m == 0x17CC) { R[m >> 2] = arg; if (gl_ok) zpass_enable(arg & 1); return; }
     if (gl_ok && m == 0x17C8 && arg == 1) {                         // NV4097_CLEAR_REPORT_VALUE (ZPASS_PIXEL_CNT)
         bool on = g_zpass.enabled;

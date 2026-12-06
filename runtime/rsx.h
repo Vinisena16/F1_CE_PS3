@@ -42,8 +42,11 @@ bool report(u32 type, u32 ea);   // NV4097_GET_REPORT value for `type` at ea (+8
 enum class ZpassMode { lazy, late, flip };   // F1CE_ZPASS_PRECISE: unset = lazy, 0 = late (never waited for), flip
 ZpassMode zpass_mode();
 extern std::atomic<u64> g_frames_done;   // flips the RSX ran: a report's frame is this count when it is issued
-void report_issued();    // RSX thread, in the order the reports are written later
+void report_issued(u32 ea);   // RSX thread, in the order the reports are written later (ea: the report)
 void report_written();
+// NV0039 copies out of a report area (the game copies the sky and sun counts of the tone mapping to main memory right
+// after their GET_REPORTs): a copy whose source holds a report not written yet runs once it is. True: deferred.
+bool defer_report_copy(u32 sea, u32 dea, u32 len, u32 lines, s32 pitch_in, s32 pitch_out);
 extern std::atomic<u64> g_report_oldest;   // frame of the oldest report not written yet (~0: none)
 extern std::atomic<u64> g_report_want;     // the PPU waits for the reports of frames before this (0: none)
 void zpass_service();   // RSX thread, at its waits and draws: writes the wanted reports (blocking on their queries)
