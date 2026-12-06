@@ -299,6 +299,10 @@ void log_cpu_use() {
     }
 }
 
+// where a late flip comes from (with the pacing line): how late the emulated vblank woke (vblank_thread) and how long
+// after the last vblank the flip ran (the renderer reaches the flip when the frame's draws are done)
+std::atomic<u64> g_last_vblank_us{0};
+std::atomic<u32> g_vblank_late[5], g_flip_after[5];   // < 0.2 / 0.5 / 1 / 2 / more ms; < 2 / 5 / 10 / 16.7 / more ms
 // frame pacing over 5 s: median / 99th percentile / worst flip interval ("1% low" = 1000 / p99), and for each frame over
 // 45 ms what the renderer thread spent it on (semaphore waits = waiting for the game, flip = present + GPU)
 void log_frame_pacing(u64 flip_us) {
@@ -361,6 +365,10 @@ void log_frame_pacing(u64 flip_us) {
         for (u32 d : s) { over40 += d > 40000; over60 += d > 60000; }
         LOG_I("pacing: %zu frames, ms p50 %.1f p90 %.1f p99 %.1f max %.1f | 1%% low %.1f fps | >40 ms %u, >60 ms %u",
               s.size(), pct(0.5), pct(0.9), pct(0.99), s.back() / 1e3, 1000.0 / pct(0.99), over40, over60);
+        u32 vl[5], fa[5];
+        for (int k = 0; k < 5; k++) { vl[k] = g_vblank_late[k].exchange(0); fa[k] = g_flip_after[k].exchange(0); }
+        LOG_I("pacing detail: vblank wake late <0.2 %u <0.5 %u <1 %u <2 %u more %u ms | flip after vblank <2 %u <5 %u <10 %u <16.7 %u more %u ms",
+              vl[0], vl[1], vl[2], vl[3], vl[4], fa[0], fa[1], fa[2], fa[3], fa[4]);
         iv.clear();
         window = now;
     }
@@ -369,6 +377,10 @@ void log_frame_pacing(u64 flip_us) {
 void do_flip(u32 id) {
     const DisplayBuffer& b = g.buffers[id & 7];
     const u64 t0 = time_usec();
+    if (const u64 v = g_last_vblank_us.load(std::memory_order_relaxed)) {
+        const u64 d = t0 - v;
+        g_flip_after[d < 2000 ? 0 : d < 5000 ? 1 : d < 10000 ? 2 : d < 16683 ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
+    }
     rsx::flip(mem::RSX_LOCAL + b.offset, b.pitch, b.width, b.height);
     log_frame_pacing(time_usec() - t0);
     if (g_ticks_per_frame_ea) pace_ticks();
@@ -1181,7 +1193,13 @@ void vblank_thread() {
     for (;;) {
         next += period;
         u64 now = time_usec();
-        if (next > now) sleep_usec(next - now);
+        // (a plain sleep woke 0.5-2 ms late, 1-3 ms of jitter on each 30 fps flip interval: frames shown for three
+        // refreshes instead of two, an uneven frame-time line on the Steam Deck; F1CE_VBLANK_SLEEP=1: the plain sleep)
+        static const bool plain = getenv("F1CE_VBLANK_SLEEP") && atoi(getenv("F1CE_VBLANK_SLEEP")) == 1;
+        if (next > now) { if (plain) sleep_usec(next - now); else sleep_until_precise(next); }
+        const u64 woke = time_usec(), late = woke > next ? woke - next : 0;
+        g_vblank_late[late < 200 ? 0 : late < 500 ? 1 : late < 1000 ? 2 : late < 2000 ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
+        g_last_vblank_us.store(woke, std::memory_order_relaxed);
         g.vblank_count++;
         raise_interrupt(g.vblank_handler, 1);
     }
