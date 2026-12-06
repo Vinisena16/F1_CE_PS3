@@ -994,7 +994,14 @@ void build_pipeline(Program* p, int cls) {
     });
 }
 
+// The cache file (~130 MB after a few races) took ~540 ms to fetch and write: saved on the render thread every 600
+// frames after a new pipeline, it froze the race for half a second (a pit entry at Monza, 2026-12-06). In the game it
+// is saved by a pipeline thread (save_pipeline_cache_async); pipeline creation may go on meanwhile (the cache object
+// is internally synchronized), and the saves themselves are serialized.
 void save_pipeline_cache() {
+    static std::mutex m;
+    std::lock_guard lk(m);
+    g_pcache_dirty = false;   // (a pipeline built while this runs marks it again)
     size_t n = 0;
     if (vkGetPipelineCacheData(g_dev, g_pcache, &n, nullptr) != VK_SUCCESS || !n) return;
     std::vector<u8> d(n);
@@ -1007,7 +1014,11 @@ void save_pipeline_cache() {
         std::filesystem::remove(std::filesystem::u8path(path), ec);
         std::filesystem::rename(std::filesystem::u8path(tmp), std::filesystem::u8path(path), ec);
     }
-    g_pcache_dirty = false;
+}
+void save_pipeline_cache_async() {
+    static std::atomic<bool> saving{false};
+    if (saving.exchange(true)) return;
+    queue_job([] { save_pipeline_cache(); saving = false; });
 }
 
 // (swapchain code below)
@@ -3084,7 +3095,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     if (g_frame % 600 == 1) {
         LOG_I("rsx: frame %llu, %llu draws, %zu programs, %zu textures, %zu surfaces, %zu index buffers", (unsigned long long)g_frame,
               (unsigned long long)g_draws, g_programs.size(), g_textures.size(), g_surfaces.size(), g_idx_cache.size());
-        if (g_pcache_dirty) save_pipeline_cache();
+        if (g_pcache_dirty) save_pipeline_cache_async();
     }
     evict_index_caches(60);
     if (g_frame % 60 == 0) { evict_raw_regions(); evict_textures(); }
