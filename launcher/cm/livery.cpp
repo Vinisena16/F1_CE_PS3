@@ -46,6 +46,10 @@ const std::vector<std::string> BLENDS = {"Normal", "Multiply", "Screen"};
 const char* const BLEND_IDS[] = {"normal", "multiply", "screen"};
 const std::vector<std::string> TARGETS = {"Shell", "Visor", "Shell and visor"};
 const char* const TARGET_IDS[] = {"shell", "visor", "both"};
+// projected: what happens where the surface turns away from the view
+enum Edge { EDGE_FADE, EDGE_SOLID, EDGE_THROUGH };
+const std::vector<std::string> EDGES = {"Fade out", "Solid", "Solid, through"};
+const char* const EDGE_IDS[] = {"fade", "solid", "through"};
 struct Layer {
     std::string name, file;          // file: an image layer's picture in livery/
     int kind = RECT;
@@ -64,6 +68,8 @@ struct Layer {
     bool flip_x = false, flip_y = false;
     int target = 0;                  // TARGETS
     int blend = 0;                   // BLENDS
+    int edge = EDGE_FADE;            // projected: EDGES (solid: full strength up to the outline seen from the view;
+                                     // through: also on the surfaces behind, a band all round the helmet)
 };
 struct Project {
     int size = 512;                  // the texture written (square)
@@ -119,7 +125,10 @@ Json layer_json(const Layer& l) {
     if (l.kind == RECT) j["radius"] = Json::number(l.radius);
     if (l.kind == RECT || l.kind == ELLIPSE) j["outline"] = Json::number(l.outline);
     if (l.kind == LINE) j["round_ends"] = Json::boolean(l.round_ends);
-    if (!l.flat) j["mirror"] = Json::boolean(l.mirror);
+    if (!l.flat) {
+        j["mirror"] = Json::boolean(l.mirror);
+        j["edge"] = Json::string(EDGE_IDS[l.edge]);
+    }
     if (l.kind == IMAGE) {
         j["flip_x"] = Json::boolean(l.flip_x);
         j["flip_y"] = Json::boolean(l.flip_y);
@@ -152,6 +161,7 @@ Layer layer_of(const Json& j) {
     l.flip_y = flag(j, "flip_y", false);
     l.target = index_of(TARGET_IDS, j.str("target"), 0);
     l.blend = index_of(BLEND_IDS, j.str("blend"), 0);
+    l.edge = index_of(EDGE_IDS, j.str("edge"), EDGE_FADE);
     if (l.name.empty()) l.name = KIND_NAMES[l.kind];
     return l;
 }
@@ -530,14 +540,20 @@ inline float cover(const Inst& in, const Geo& g, int x, int y, size_t i, float a
         if (t < in.b0[1] || t > in.b1[1]) return 0;
         const float* n = &g.nrm[i * 3];
         const float nd = -(n[0] * in.f[0] + n[1] * in.f[1] + n[2] * in.f[2]);   // the surface facing the view
-        if (nd <= 0.05f) return 0;
-        facing = std::min(1.0f, (nd - 0.05f) / 0.15f);
-        const float z = d[0] * in.f[0] + d[1] * in.f[1] + d[2] * in.f[2];
-        const int ci = std::clamp((int)((s - in.d0[0]) * in.dk[0]), 0, in.dm - 1), cj = std::clamp((int)((t - in.d0[1]) * in.dk[1]), 0, in.dm - 1);
-        const float zd = in.depth[(size_t)cj * in.dm + ci];
-        // behind the nearest surface? (the bias grows on slopes: the depth is the cell centre's)
-        const float slope = std::sqrt(std::max(0.0f, 1 - nd * nd)) / nd;
-        if (zd < 1e8f && z > zd + g.extent * 0.02f + in.cell * slope) return 0;
+        if (l.edge == EDGE_FADE) {
+            if (nd <= 0.05f) return 0;
+            facing = std::min(1.0f, (nd - 0.05f) / 0.15f);
+        } else if (l.edge == EDGE_SOLID && nd <= 0.0f) {
+            return 0;
+        }
+        if (l.edge != EDGE_THROUGH) {
+            const float z = d[0] * in.f[0] + d[1] * in.f[1] + d[2] * in.f[2];
+            const int ci = std::clamp((int)((s - in.d0[0]) * in.dk[0]), 0, in.dm - 1), cj = std::clamp((int)((t - in.d0[1]) * in.dk[1]), 0, in.dm - 1);
+            const float zd = in.depth[(size_t)cj * in.dm + ci];
+            // behind the nearest surface? (the bias grows on slopes: the depth is the cell centre's)
+            const float an = std::max(nd, 0.02f), slope = std::sqrt(std::max(0.0f, 1 - an * an)) / an;
+            if (zd < 1e8f && z > zd + g.extent * 0.02f + in.cell * slope) return 0;
+        }
         aa = g.fp[i] * aa_texels;
     }
     const float dx = s - l.x, dy = t - l.y;
@@ -1296,6 +1312,7 @@ void layer_rows(float w) {
         text(dl, F.xbold, 14.5f, ImVec2(p.x + 80 * S, p.y + 5 * S), fg, upper(l.name));
         std::string sub = std::string(KIND_NAMES[l.kind]) + "  ·  " + (l.flat ? "flat (2D)" : "projected (3D)");
         if (l.mirror && !l.flat) sub += "  ·  mirrored";
+        if (l.edge && !l.flat) sub += "  ·  " + lower(EDGES[l.edge]);
         if (l.target) sub += "  ·  " + lower(TARGETS[l.target]);
         if (l.blend) sub += "  ·  " + lower(BLENDS[l.blend]);
         text(dl, F.medium, 12, ImVec2(p.x + 80 * S, p.y + 25 * S), on ? IM_COL32(190, 190, 190, 255) : HELP, sub);
@@ -1439,6 +1456,10 @@ void selected_box(float w) {
             l.round_ends = e == 0;
             ch = done = true;
         }
+    }
+    if (!l.flat) {
+        grid_cell(g2);
+        if (field_combo("##edge", "Edges", EDGES, l.edge)) ch = done = true;
     }
     grid_end(g2);
     const float bw = (w - 2 * 6 * S) / 3;
@@ -1825,7 +1846,7 @@ void livery_page(float x0, float y0, float x1, float y1) {
         g_comp_dirty = true;
     }
     // F1CE_CM_LIVERY (tests): "demo" (sample layers in place of the design's), a view (front, left, back, right, top,
-    // 2d), "sel=<n>" (the selected layer), "details" / "nodetails", "save", space separated; once the helmet is in
+    // 2d), "sel=<n>" (the selected layer), "edge=<n>" (every layer's EDGES), "details" / "nodetails", "save", space separated; once the helmet is in
     if (static const char* t = SDL_getenv("F1CE_CM_LIVERY"); t && g_geo.ok) {
         static bool done = false;
         if (!done) {
@@ -1870,6 +1891,11 @@ void livery_page(float x0, float y0, float x1, float y1) {
                 if (has(views[k][0])) set_view(yaws[k], k == 4 ? 1.5705f : 0);
             if (has("2d")) g_v.two_d = true;
             if (const size_t at = s.find(" sel="); at != std::string::npos) g_sel = std::min((int)g_prj.layers.size() - 1, atoi(s.c_str() + at + 5));
+            if (const size_t at = s.find(" edge="); at != std::string::npos) {
+                for (Layer& l : g_prj.layers) l.edge = std::clamp(atoi(s.c_str() + at + 6), 0, (int)EDGES.size() - 1);
+                changed();
+                commit();
+            }
             if (has("nodetails") || has("details")) {
                 g_prj.details = has("details");
                 changed();
