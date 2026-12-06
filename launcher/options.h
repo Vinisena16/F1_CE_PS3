@@ -9,7 +9,8 @@
 class Ini;
 
 namespace opts {
-enum Page { GENERAL, VIDEO, QUICK_RACE, KEYBOARD, GAMEPAD, WHEEL, MULTIPLAYER, DEVELOPER, PAGES };
+// TOP_BAND: in no section, set from the launcher's top band (the theme)
+enum Page { GENERAL, VIDEO, MODS, AI, QUICK_RACE, KEYBOARD, GAMEPAD, WHEEL, MULTIPLAYER, DEVELOPER, PAGES, TOP_BAND = PAGES };
 enum Kind { CHOICE, TOGGLE, TEXT, HEADER };   // HEADER: a group title in a page's list
 
 struct Choice { std::string label; const char* value; };   // value nullptr: the variable stays unset
@@ -36,7 +37,8 @@ struct Option {
 std::vector<Option>& all();
 Option* find(const char* key);
 bool disabled(const Option& o);
-bool dark_theme();   // General > Theme (the launcher's own: "theme" in [options])
+bool dark_theme();   // the theme button of the top band (the launcher's own: "theme" in [options])
+void set_dark_theme(bool dark);
 
 // at start: the launcher's folder (the game's executable is there), the season packs and GPUs found
 void init(const std::string& exe_dir);

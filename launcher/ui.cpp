@@ -186,6 +186,32 @@ void chrome(ImDrawList* dl, float y, float w, bool top) {
     dl->AddRectFilledMultiColor(ImVec2(0, y + h * 0.75f), ImVec2(w, y + h), c, c, d, d);
 }
 
+// a quad q (top left, top right, bottom right, bottom left) shaded from top to bottom
+void gradient_quad(ImDrawList* dl, const ImVec2 q[4], ImU32 top, ImU32 bottom) {
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    const ImU32 col[4] = {top, top, bottom, bottom};
+    dl->PrimReserve(6, 4);
+    const ImDrawIdx i = (ImDrawIdx)dl->_VtxCurrentIdx;
+    dl->PrimWriteIdx(i); dl->PrimWriteIdx(i + 1); dl->PrimWriteIdx(i + 2);
+    dl->PrimWriteIdx(i); dl->PrimWriteIdx(i + 2); dl->PrimWriteIdx(i + 3);
+    for (int k = 0; k < 4; k++) dl->PrimWriteVtx(q[k], uv, col[k]);
+}
+
+// a glossy slanted red button face (Start Game): a red gradient, a white sheen on its top half, a thin white outline
+void glossy_red(ImDrawList* dl, float x0, float y0, float x1, float y1, float sl, bool hv, bool act) {
+    const float ym = (y0 + y1) / 2, slm = sl / 2;   // (the slant's x at the middle)
+    const ImVec2 q[4] = {ImVec2(x0 + sl, y0), ImVec2(x1, y0), ImVec2(x1 - sl, y1), ImVec2(x0, y1)};
+    const int lift = act ? -30 : hv ? 18 : 0;
+    auto rgb = [lift](int r, int g, int b) {
+        return IM_COL32(std::clamp(r + lift, 0, 255), std::clamp(g + lift, 0, 255), std::clamp(b + lift, 0, 255), 255);
+    };
+    gradient_quad(dl, q, rgb(232, 62, 58), rgb(160, 20, 20));
+    const ImVec2 sheen[4] = {ImVec2(x0 + sl, y0), ImVec2(x1, y0), ImVec2(x1 - slm, ym), ImVec2(x0 + slm, ym)};
+    gradient_quad(dl, sheen, IM_COL32(255, 255, 255, act ? 40 : 95), IM_COL32(255, 255, 255, act ? 6 : 18));
+    dl->AddLine(ImVec2(x0 + sl + 2 * S, y0 + 1.5f * S), ImVec2(x1 - 2 * S, y0 + 1.5f * S), IM_COL32(255, 255, 255, 110), 1.0f * S);
+    dl->AddPolyline(q, 4, IM_COL32(255, 255, 255, hv ? 235 : 200), ImDrawFlags_Closed, 1.2f * S);
+}
+
 // a chevron (two arms), pointing right
 void chevron(ImDrawList* dl, ImVec2 o, float w, float h, ImU32 col) {
     const ImVec2 up[4] = {o, ImVec2(o.x + w * 0.45f, o.y), ImVec2(o.x + w, o.y + h / 2), ImVec2(o.x + w * 0.55f, o.y + h / 2)};
@@ -695,8 +721,8 @@ void profile_dialog() {
 }
 
 // ---------------------------------------------------------------- the frame
-const char* const SECTION_NAMES[opts::PAGES] = {"GENERAL",  "VIDEO",          "QUICK RACE",  "KEYBOARD",
-                                                "GAMEPAD", "STEERING WHEEL", "MULTIPLAYER", "DEVELOPER"};
+const char* const SECTION_NAMES[opts::PAGES] = {"GENERAL", "VIDEO",          "MODS",        "AI",       "QUICK RACE",
+                                                "KEYBOARD", "GAMEPAD", "STEERING WHEEL", "MULTIPLAYER", "DEVELOPER"};
 std::vector<int> sections() {
     std::vector<int> v;
     for (int i = 0; i < opts::PAGES; i++)
@@ -714,7 +740,7 @@ void frame() {
     const ImGuiIO& io = ImGui::GetIO();
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
     S = std::max(std::min(W / 1280.0f, H / 760.0f), 0.3f);
-    if (opts::dark_theme() != g_dark) set_theme(opts::dark_theme());   // (General > Theme changed)
+    if (opts::dark_theme() != g_dark) set_theme(opts::dark_theme());   // (the theme button)
     const bool modal = g_list_on || g_edit_on || g_pd.on || g_modal_last || g_cap.on || g_pad_quiet;
 
     ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -766,40 +792,56 @@ void frame() {
             SDL_PathInfo info;
             return SDL_GetPathInfo(p.c_str(), &info) ? p : std::string();
         }();
-        if (!cm.empty()) {
-            const char* label = "CONTENT MANAGER";
-            const float right = W - 44 * S - std::max(text_w(F.xbold, 13, ver), text_w(F.semi, 15, status)) - 36 * S;
-            const float bw = text_w(F.xbold, 15, label) + 40 * S + text_w(F.semi, 11, "F3") + 20 * S, bh = 38 * S;
+        // a slanted button of the band from its right edge (key: the keyboard key shown in it, or nullptr); right
+        // moves to its left
+        float right = W - 44 * S - std::max(text_w(F.xbold, 13, ver), text_w(F.semi, 15, status)) - 36 * S;
+        auto band_button = [&](const char* id, const char* label, const char* key, const char* help) {
+            const float bw = text_w(F.xbold, 15, label) + 40 * S + (key ? text_w(F.semi, 11, key) + 20 * S : 0), bh = 38 * S;
             const float bx = right - bw, by = (top_h - bh) / 2, sl = 10 * S;
-            if (bx > x + 60 * S) {
-                ImGui::SetCursorScreenPos(ImVec2(bx, by));
-                ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-                const bool clicked = ImGui::InvisibleButton("cm", ImVec2(bw, bh));
-                ImGui::PopItemFlag();
-                const bool hv = ImGui::IsItemHovered();
-                if (hv) g_help_hover = "Opens the Content Manager: season packs (teams, drivers, liveries, pictures) and player helmet packs.";
-                const ImVec2 q[4] = {ImVec2(bx + sl, by), ImVec2(bx + bw, by), ImVec2(bx + bw - sl, by + bh), ImVec2(bx, by + bh)};
-                dl->AddConvexPolyFilled(q, 4, IM_COL32(255, 255, 255, hv ? 34 : 12));
-                dl->AddPolyline(q, 4, IM_COL32(255, 255, 255, 100), ImDrawFlags_Closed, 1.5f * S);
-                text(dl, F.xbold, 15, ImVec2(bx + 20 * S, by + 9 * S), WHITE, label);
-                const float kx = bx + 20 * S + text_w(F.xbold, 15, label) + 10 * S, kw = text_w(F.semi, 11, "F3") + 12 * S;
+            if (bx <= x + 60 * S) return false;
+            right = bx - 12 * S;
+            ImGui::SetCursorScreenPos(ImVec2(bx, by));
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            const bool clicked = ImGui::InvisibleButton(id, ImVec2(bw, bh));
+            ImGui::PopItemFlag();
+            const bool hv = ImGui::IsItemHovered();
+            if (hv) g_help_hover = help;
+            const ImVec2 q[4] = {ImVec2(bx + sl, by), ImVec2(bx + bw, by), ImVec2(bx + bw - sl, by + bh), ImVec2(bx, by + bh)};
+            dl->AddConvexPolyFilled(q, 4, IM_COL32(255, 255, 255, hv ? 34 : 12));
+            dl->AddPolyline(q, 4, IM_COL32(255, 255, 255, 100), ImDrawFlags_Closed, 1.5f * S);
+            text(dl, F.xbold, 15, ImVec2(bx + 20 * S, by + 9 * S), WHITE, label);
+            if (key) {
+                const float kx = bx + 20 * S + text_w(F.xbold, 15, label) + 10 * S, kw = text_w(F.semi, 11, key) + 12 * S;
                 dl->AddRect(ImVec2(kx, by + 10 * S), ImVec2(kx + kw, by + 28 * S), IM_COL32(158, 158, 158, 255), 3 * S, 0, 1.2f * S);
-                text(dl, F.semi, 11, ImVec2(kx + 6 * S, by + 11.5f * S), WHITE, "F3");
-                if (clicked || (!modal && ImGui::IsKeyPressed(ImGuiKey_F3, false))) {
-                    save_all();   // (the game folder it reads from f1ce_launcher.ini)
-                    const char* b = SDL_GetBasePath();
-                    std::string dir = b ? b : ".";
-                    while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
-                    const char* args[] = {cm.c_str(), dir.c_str(), nullptr};
-                    const SDL_PropertiesID p = SDL_CreateProperties();
-                    SDL_SetPointerProperty(p, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void*)args);
-                    SDL_SetBooleanProperty(p, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
-                    SDL_Process* proc = SDL_CreateProcessWithProperties(p);
-                    SDL_DestroyProperties(p);
-                    if (proc) SDL_DestroyProcess(proc);   // (it runs on its own)
-                    else SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "F1 CE", SDL_GetError(), g_window);
-                }
+                text(dl, F.semi, 11, ImVec2(kx + 6 * S, by + 11.5f * S), WHITE, key);
             }
+            return clicked;
+        };
+        if (!cm.empty()) {
+            const float r0 = right;
+            const bool clicked = band_button("cm", "CONTENT MANAGER", "F3",
+                                             "Opens the Content Manager: season packs (teams, drivers, liveries, pictures) and player helmet packs.");
+            if (clicked || (right != r0 && !modal && ImGui::IsKeyPressed(ImGuiKey_F3, false))) {   // (F3: when shown)
+                save_all();   // (the game folder it reads from f1ce_launcher.ini)
+                const char* b = SDL_GetBasePath();
+                std::string dir = b ? b : ".";
+                while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+                const char* args[] = {cm.c_str(), dir.c_str(), nullptr};
+                const SDL_PropertiesID p = SDL_CreateProperties();
+                SDL_SetPointerProperty(p, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void*)args);
+                SDL_SetBooleanProperty(p, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+                SDL_Process* proc = SDL_CreateProcessWithProperties(p);
+                SDL_DestroyProperties(p);
+                if (proc) SDL_DestroyProcess(proc);   // (it runs on its own)
+                else SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "F1 CE", SDL_GetError(), g_window);
+            }
+        }
+        // the theme (Dark / Light), as in the Content Manager: saved at once, the Content Manager starts with it
+        if (band_button("theme", opts::dark_theme() ? "LIGHT" : "DARK", nullptr,
+                        opts::dark_theme() ? "Switches the launcher to the light theme (white body)."
+                                           : "Switches the launcher to the dark theme (dark grey body).")) {
+            opts::set_dark_theme(!opts::dark_theme());
+            save_all();
         }
     }
 
@@ -821,8 +863,9 @@ void frame() {
             }
             const bool sel = i == g_page, hv = ImGui::IsItemHovered();
             ImGui::PopID();
-            const float size = sel ? 40 : 32;
-            if (sel) chevron(dl, ImVec2(70 * S, y + 14 * S), 18 * S, 26 * S, RED);
+            const float k = std::min(item_h / (54 * S), 1.0f);   // (smaller in a short window)
+            const float size = (sel ? 40 : 32) * k;
+            if (sel) chevron(dl, ImVec2(70 * S, y + (item_h - 26 * S * k) / 2), 18 * S * k, 26 * S * k, RED);
             const float ty = y + (item_h - size * S) / 2 - 2 * S;
             text(dl, F.black, size, ImVec2(114 * S + 2 * S, ty + 2 * S), IM_COL32(0, 0, 0, 30), SECTION_NAMES[i]);
             text(dl, F.black, size, ImVec2(114 * S, ty), sel ? G(17) : hv ? G(110) : GREY,
@@ -926,21 +969,33 @@ void frame() {
         const float left_end = bx;
         // right: start, quit (clickable)
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-        auto button = [&](Action a, const char* label, float right) {   // returns its left edge; sets clicked
+        // returns its left edge; sets clicked. red: a slanted red fill (Start Game, as the Content Manager's Build)
+        auto button = [&](Action a, const char* label, float right, bool red = false) {
             const float pw = prompt_width(dl, a);
             const float w = pw + 10 * S + text_w(F.xbold, 19, label);
-            const float l = right - w;
-            ImGui::SetCursorScreenPos(ImVec2(l - 8 * S, cy - 22 * S));
+            const float pad = red ? 22 * S : 8 * S, l = right - w - (red ? pad - 8 * S : 0);
+            ImGui::SetCursorScreenPos(ImVec2(l - pad, cy - 22 * S));
             ImGui::PushID(label);
-            const bool clicked = ImGui::InvisibleButton("b", ImVec2(w + 16 * S, 44 * S));
-            if (ImGui::IsItemHovered()) dl->AddRectFilled(ImVec2(l - 8 * S, cy - 22 * S), ImVec2(right + 8 * S, cy + 22 * S), IM_COL32(255, 255, 255, 28), 4 * S);
+            const bool clicked = ImGui::InvisibleButton("b", ImVec2(w + 2 * pad, 44 * S));
+            const bool hv = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+            if (red) {
+                glossy_red(dl, l - pad, cy - 22 * S, l + w + pad, cy + 22 * S, 12 * S, hv, act);
+            } else if (hv) {
+                dl->AddRectFilled(ImVec2(l - 8 * S, cy - 22 * S), ImVec2(right + 8 * S, cy + 22 * S), IM_COL32(255, 255, 255, 28), 4 * S);
+            }
             ImGui::PopID();
             prompt(dl, a, ImVec2(l, cy));
-            text(dl, F.xbold, 19, ImVec2(l + pw + 10 * S, cy - 12 * S), WHITE, label);
+            const ImVec2 tp(l + pw + 10 * S, cy - 12 * S);
+            if (red)   // (a thin black outline: the label drawn black around itself)
+                for (int k = 0; k < 8; k++) {
+                    const float a = k * 3.14159265f / 4, o = 1.3f * S;
+                    text(dl, F.xbold, 19, ImVec2(tp.x + o * std::cos(a), tp.y + o * std::sin(a)), IM_COL32(0, 0, 0, 255), label);
+                }
+            text(dl, F.xbold, 19, tp, WHITE, label);
             return std::make_pair(l, clicked);
         };
-        auto [start_l, start_clicked] = button(A_START, "START GAME", W - 44 * S);
-        auto [quit_l, quit_clicked] = button(A_QUIT, "QUIT", start_l - 34 * S);
+        auto [start_l, start_clicked] = button(A_START, "START GAME", W - 44 * S, true);
+        auto [quit_l, quit_clicked] = button(A_QUIT, "QUIT", start_l - 48 * S);
         if (start_clicked) start_game();
         if (quit_clicked) g_quit = true;
         // the game folder, between them: △ or a click picks it

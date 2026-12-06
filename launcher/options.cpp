@@ -96,25 +96,108 @@ std::vector<Option> make_options() {
                        "Gamepad motors: update 02.00's DualShock 3 vibration, ported to this version of the game."));
     v.push_back(choice(GAMEPAD, "Chase cam look-around", "F1CE_CAM_ORBIT", {{"On", nullptr}, {"Off", "0"}}, 0,
                        "The right stick turns the chase cameras around the car."));
-    v.push_back(header(GENERAL, "Handling"));
-    v.push_back(choice(GENERAL, "Pad steering response", "F1CE_STEER_RESPONSE",
+    v.push_back(choice(GAMEPAD, "Pad steering response", "F1CE_STEER_RESPONSE",
                        {{"Responsive", nullptr}, {"Direct", "2"}, {"Original", "0"}}, 0,
                        "How fast the front wheels follow the stick (and the keyboard). The game turns them slowly on a "
                        "gamepad: almost a second to full lock at speed. Responsive: about three times faster. Direct: as "
                        "fast as on a steering wheel. Original: the game's own. Steering wheels are not affected."));
-    v.push_back(choice(GENERAL, "Kerb handling", "F1CE_KERBS",
+    v.push_back(header(GENERAL, "Discord"));
+    v.push_back(toggle(GENERAL, "Discord Rich Presence", "F1CE_DISCORD_RPC",
+                       "Shows your current circuit, team and lap on Discord via local IPC (requires a numeric "
+                       "Application ID below from https://discord.com/developers/applications)."));
+    v.push_back(greyed(text(GENERAL, "Discord App ID", "F1CE_DISCORD_APP_ID",
+                            "Numeric Application ID from the Discord Developer Portal (optional asset key: f1ce)."),
+                       "F1CE_DISCORD_RPC", nullptr));
+    v.push_back(header(GENERAL, "Intro"));
+    v.push_back(toggle(GENERAL, "Skip intro", "F1CE_SKIP_INTRO",
+                       "Skips the language menu and the intro movies: the game starts at Press Start."));
+    v.push_back(greyed(choice(GENERAL, "Language", "F1CE_LANGUAGE",
+                              {{"English", nullptr}, {"Français", "french"}, {"Deutsch", "german"}, {"Italiano", "italian"},
+                               {"Español", "spanish"}, {"Português", "portuguese"}, {"Suomi", "finnish"}},
+                              0, "With Skip intro: the game's language, in place of its language menu."),
+                       "F1CE_SKIP_INTRO", nullptr));
+    v.push_back(header(GENERAL, "Debug"));
+    v.push_back(toggle(GENERAL, "No log file", "F1CE_NO_LOG",
+                       "No f1ce_recomp.log. Keep it off when reporting a bug: the log is what tells what went wrong."));
+
+    // ---------------------------------------------------------------- Mods
+    v.push_back(header(MODS, "Mods"));
+    v.push_back(choice(MODS, "Season pack", "F1CE_MOD_PACK", {{"None (original game)", nullptr}}, 0,
+                       "The folders of MODS next to the launcher: a pack replaces the game's files with its own."));
+    v.push_back(choice(MODS, "Player helmets", "F1CE_HELMET_PACK", {{"Original", nullptr}}, 0,
+                       "The folders of PLAYER_HELMETS next to the launcher: your own helmet designs for the profile, "
+                       "used with every season pack."));
+    v.push_back(header(MODS, "TV overlay"));
+    v.push_back(choice(MODS, "TV logo", "F1CE_TV_LOGO", {{"Off", nullptr}}, 0,
+                       "A broadcaster's logo in the race, beside the game's interface. The PNG files of TV_LOGOS next "
+                       "to the launcher: add your own there (PNG, up to 512x512 pixels and 1 MB; bigger files are not "
+                       "listed). The name shown is the file's name."));
+    v.push_back(greyed(choice(MODS, "TV logo position", "F1CE_TV_LOGO_POS",
+                              {{"Top right", nullptr}, {"Bottom right", "bottom"}}, 0,
+                              "Top right: under the lap timer. Bottom right: above the rev counter."),
+                       "F1CE_TV_LOGO", nullptr));
+    v.push_back(header(MODS, "Unlockable"));
+    v.push_back(toggle(MODS, "Unlock classic cars and Jerez", "F1CE_UNLOCK_ALL",
+                       "All the classic cars and the Jerez circuit in Time Trial, without winning the races, "
+                       "championships and medals that unlock them. Your save keeps its real progress: turn it off and "
+                       "they are locked again until won."));
+    {
+        Option o = toggle(MODS, "Races with classic cars", "F1CE_CLASSIC_RACES",
+                          "The classic cars in Quick Race (the ones you have unlocked, or all of them with the option "
+                          "above). With a classic car, every car of the race is that car: cars of different eras are "
+                          "too different to race each other. Experimental: with a classic car the driving aids stay "
+                          "on whatever your settings, and the Honda RA272's drivers can disappear.");
+        o.experimental = true;
+        v.push_back(o);
+    }
+    v.push_back(header(MODS, "Environment"));
+    v.push_back(choice(MODS, "Race environment", "F1CE_RACE_ENV",
+                       {{"Early afternoon (original)", nullptr}, {"Sunset", "sunset"}}, 0,
+                       "The light of races, Grands Prix and practice: sun, sky, fog and post effects. The folders of "
+                       "ENVIRONMENTS next to the launcher are your own presets (see ENVIRONMENTS/README.txt)."));
+    v.push_back(choice(MODS, "Time Trial environment", "F1CE_TT_ENV",
+                       {{"Sunset (original)", nullptr}, {"Early afternoon", "afternoon"}}, 0,
+                       "The light of Time Trial and tests. The folders of ENVIRONMENTS next to the launcher are your "
+                       "own presets (see ENVIRONMENTS/README.txt)."));
+    v.push_back(header(MODS, "Custom camera"));
+    v.push_back(choice(MODS, "Onboard TV camera", "F1CE_TVCAM",
+                       {{"On", nullptr}, {"On, tune with the numpad", "tune"}, {"Off (original camera)", "0"}}, 0,
+                       "The second TV pod view of the camera cycle as a broadcast T-cam. Off: the game's own TV pod "
+                       "offset camera. Tune: the numpad moves it, values on the console, saved in tvcam_tune.ini."));
+    v.push_back(choice(MODS, "TV pod camera shake", "F1CE_TVPOD_SHAKE", {{"On (original)", nullptr}, {"Off", "0"}}, 0,
+                       "The speed shake of both TV pod views of the camera cycle (also the onboard TV camera)."));
+    v.push_back(header(MODS, "Kerb handling"));
+    v.push_back(choice(MODS, "Kerb handling", "F1CE_KERBS",
                        {{"Improved low", nullptr}, {"Improved high", "2"}, {"Original", "0"}}, 0,
                        "Improved low: the suspension absorbs kerb hits (a damper limit), so an aggressive kerb no longer "
                        "throws the car in the air and spins it. Improved high: also no tyre grip while a wheel is off "
                        "the ground, so a car that jumps a kerb no longer twists in the air and spins on landing. "
                        "Original: the game's own suspension."));
-    v.push_back(header(GENERAL, "AI"));
-    v.push_back(choice(GENERAL, "AI pace", "F1CE_AI_PACE",
+    v.push_back(header(MODS, "HUD elements"));
+    v.push_back(toggle(MODS, "Show FPS counter", "F1CE_SHOW_FPS",
+                       "Shows a live FPS and frame-time overlay in the bottom-left corner. Press F3 in-game to toggle it."));
+    v.push_back(toggle(MODS, "Show fastest lap", "F1CE_SHOW_LAPTIMES",
+                       "Shows live AI Fastest Lap vs your best lap and delta during sessions (also logs improvements "
+                       "to f1ce_recomp.log). Press F4 in-game to toggle it."));
+    v.push_back(header(MODS, "Replay"));
+    {
+        Option o = choice(MODS, "Advanced replay mode", "F1CE_REPLAY_DIRECTOR", {{"Off (original)", nullptr}, {"On", "1"}}, 0,
+                          "Replay controls over the game's replay: square play / pause, L2 / R2 slower / faster (1/4x "
+                          "to 8x), L1 / R1 the car watched, with a time bar: click or drag its timeline with the mouse to "
+                          "jump there. Circle the standard cameras (chase, TV pod, cockpit, nose...) on that car. Sound off "
+                          "while paused. Triangle (replay camera) and select (TV mode) stay the game's. "
+                          "Off: the original replay.");
+        o.experimental = true;
+        v.push_back(o);
+    }
+
+    // ---------------------------------------------------------------- AI
+    v.push_back(choice(AI, "AI pace", "F1CE_AI_PACE",
                        {{"Original", nullptr}, {"Balanced (Melbourne/Suzuka)", "balanced"}, {"Fast", "fast"}}, 0,
                        "Balances weak AI circuits (Magny-Cours, Bahrain, Hungary, Nürburgring, etc.) up to the Melbourne "
                        "and Suzuka Hard-AI benchmark by lifting under-baked corner speeds in each track's speed table. "
                        "Fast: raises AI cornering pace across every track."));
-    v.push_back(choice(GENERAL, "AI wet pace", "F1CE_AI_WET_DROP",
+    v.push_back(choice(AI, "AI wet pace", "F1CE_AI_WET_DROP",
                        {{"Original (PS3, -17%)", nullptr},
                         {"Realistic (-20%)", "0.20"},
                         {"Balanced (-22%)", "0.22"},
@@ -122,12 +205,12 @@ std::vector<Option> make_options() {
                        "In the original game AI only slows by 17% in full heavy rain, ignores puddles/aquaplaning, and "
                        "skips rain slowdown above 288 km/h. Realistic (-20%) matches human wet pace; Balanced (-22%) "
                        "and Cautious (-25%) give extra margin in heavy rain."));
-    v.push_back(choice(GENERAL, "AI pit strategies", "F1CE_AI_STRATEGIES",
+    v.push_back(choice(AI, "AI pit strategies", "F1CE_AI_STRATEGIES",
                        {{"Original", nullptr}, {"Realistic variety (1/2/3-stop)", "1"}}, 0,
                        "In 100% races the original game assigns the same pit stop count to every AI team. Realistic "
                        "variety mixes 1-stop, 2-stop and 3-stop strategies across the grid (50%/75%/100% races), "
                        "staggering teammates and recalculating stint fuel automatically."));
-    v.push_back(choice(GENERAL, "Tyre wear", "F1CE_TYRE_WEAR",
+    v.push_back(choice(AI, "Tyre wear", "F1CE_TYRE_WEAR",
                        {{"Original", nullptr},
                         {"Mild (1.5x + grip drop)", "1.5"},
                         {"Medium (2.0x + grip drop)", "2.0"},
@@ -136,12 +219,12 @@ std::vector<Option> make_options() {
                        "In the original game dry tyres wear very slowly and lose only 6.5-7.5% grip at 100% wear. "
                        "1.5x is ideal for 50% scaled races; 2.0x-2.5x suits 100% realistic races. Lowers the grip-drop "
                        "threshold, raises end-of-stint grip loss (soft wears faster than hard), and degrades AI tyres fairly."));
-    v.push_back(choice(GENERAL, "Soft tyre grip", "F1CE_SOFT_GRIP",
+    v.push_back(choice(AI, "Soft tyre grip", "F1CE_SOFT_GRIP",
                        {{"Off (original PS3)", nullptr},
                         {"On (balanced Soft pace)", "1"}}, 0,
                        "Adds 2.1% to Dry Soft peak grip (about 4.4% above Hard in total) across practice, qualifying "
                        "and races. The bonus fades on wet surfaces. AI fresh Soft target cornering speed gains 0.8%."));
-    v.push_back(choice(GENERAL, "Tyre compound rule", "F1CE_TYRE_RULE",
+    v.push_back(choice(AI, "Tyre compound rule", "F1CE_TYRE_RULE",
                        {{"Original (2006)", nullptr},
                         {"2007+ (Soft + Hard mandatory)", "2007"},
                         {"2006 Realistic (AI uses Soft & Hard)", "2006"}}, 0,
@@ -150,7 +233,7 @@ std::vector<Option> make_options() {
                        "2007+ splits the AI grid across Soft and Hard with realistic Soft cornering pace/degradation and "
                        "requires both player and AI to use at least one Soft and one Hard compound in dry races (waived if "
                        "Intermediate or Wet tyres are used or the track gets wet)."));
-    v.push_back(choice(GENERAL, "Dynamic weather", "F1CE_WEATHER_DYN",
+    v.push_back(choice(AI, "Dynamic weather", "F1CE_WEATHER_DYN",
                        {{"Original (PS3)", nullptr},
                         {"Realistic (more showers)", "realistic"},
                         {"Dramatic (frequent changes)", "dramatic"}}, 0,
@@ -158,7 +241,7 @@ std::vector<Option> make_options() {
                        "750-second weather phases to transition from dry to rain. Realistic (~25-35% showers) and Dramatic "
                        "(~50-60% changeable races) raise dynamic transition frequency while preserving track climates "
                        "(e.g. Bahrain stays dry) and respecting fixed weather selections."));
-    v.push_back(choice(GENERAL, "Penalty system", "F1CE_PENALTY_MODE",
+    v.push_back(choice(AI, "Penalty system", "F1CE_PENALTY_MODE",
                        {{"Original (PS3, rev limiter)", nullptr},
                         {"Drive-Through (2 warnings)", "drivethrough"},
                         {"Strict Drive-Through (0 warnings)", "strict"},
@@ -168,13 +251,13 @@ std::vector<Option> make_options() {
                        "offence (pass through pit lane within 3 laps without stopping, or get Black Flagged). Blatant "
                        "shortcuts (>= 0.45 s gained or overtaking off-track) open a 5 s Give Back Time window or issue "
                        "an immediate Drive-Through. In Practice/Qualifying, cuts simply invalidate the lap time."));
-    v.push_back(choice(GENERAL, "Mechanical failures", "F1CE_RELIABILITY",
+    v.push_back(choice(AI, "Mechanical failures", "F1CE_RELIABILITY",
                        {{"Original (PS3)", nullptr},
                         {"Realistic (2006 teams)", "realistic"},
                         {"High (dramatic)", "high"}}, 0,
                        "Realistic gives player and AI one team-based failure draw per race, after two protected laps. "
                        "High increases native component failure rates."));
-    v.push_back(choice(GENERAL, "On-track MFD", "F1CE_ONTRACK_MFD",
+    v.push_back(choice(AI, "On-track MFD", "F1CE_ONTRACK_MFD",
                        {{"Off (original)", nullptr},
                         {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", "1"},
                         {"Quick D-Pad (Tyres only)", "quick"},
@@ -184,80 +267,9 @@ std::vector<Option> make_options() {
                        "Up/Down selects the row, Left/Right adjusts live, auto-hides after 5 s. "
                        "Quick D-Pad: 1-tap pit tyres (Up=SOFT, Down=HARD, Left=INTER, Right=WET). "
                        "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));
-    v.push_back(header(GENERAL, "Discord"));
-    v.push_back(toggle(GENERAL, "Discord Rich Presence", "F1CE_DISCORD_RPC",
-                       "Shows your current circuit, team and lap on Discord via local IPC (requires a numeric "
-                       "Application ID below from https://discord.com/developers/applications)."));
-    v.push_back(greyed(text(GENERAL, "Discord App ID", "F1CE_DISCORD_APP_ID",
-                            "Numeric Application ID from the Discord Developer Portal (optional asset key: f1ce)."),
-                       "F1CE_DISCORD_RPC", nullptr));
-    v.push_back(header(GENERAL, "Custom camera"));
-    v.push_back(choice(GENERAL, "Onboard TV camera", "F1CE_TVCAM",
-                       {{"On", nullptr}, {"On, tune with the numpad", "tune"}, {"Off (original camera)", "0"}}, 0,
-                       "The second TV pod view of the camera cycle as a broadcast T-cam. Off: the game's own TV pod "
-                       "offset camera. Tune: the numpad moves it, values on the console, saved in tvcam_tune.ini."));
-    v.push_back(choice(GENERAL, "TV pod camera shake", "F1CE_TVPOD_SHAKE", {{"On (original)", nullptr}, {"Off", "0"}}, 0,
-                       "The speed shake of both TV pod views of the camera cycle (also the onboard TV camera)."));
-    v.push_back(header(GENERAL, "Replay"));
-    {
-        Option o = choice(GENERAL, "Advanced replay mode", "F1CE_REPLAY_DIRECTOR", {{"Off (original)", nullptr}, {"On", "1"}}, 0,
-                          "Replay controls over the game's replay: square play / pause, L2 / R2 slower / faster (1/4x "
-                          "to 8x), L1 / R1 the car watched, with a time bar: click or drag its timeline with the mouse to "
-                          "jump there. Circle the standard cameras (chase, TV pod, cockpit, nose...) on that car. Sound off "
-                          "while paused. Triangle (replay camera) and select (TV mode) stay the game's. "
-                          "Off: the original replay.");
-        o.experimental = true;
-        v.push_back(o);
-    }
-    v.push_back(header(GENERAL, "Environment"));
-    v.push_back(choice(GENERAL, "Race environment", "F1CE_RACE_ENV",
-                       {{"Early afternoon (original)", nullptr}, {"Sunset", "sunset"}}, 0,
-                       "The light of races, Grands Prix and practice: sun, sky, fog and post effects. The folders of "
-                       "ENVIRONMENTS next to the launcher are your own presets (see ENVIRONMENTS/README.txt)."));
-    v.push_back(choice(GENERAL, "Time Trial environment", "F1CE_TT_ENV",
-                       {{"Sunset (original)", nullptr}, {"Early afternoon", "afternoon"}}, 0,
-                       "The light of Time Trial and tests. The folders of ENVIRONMENTS next to the launcher are your "
-                       "own presets (see ENVIRONMENTS/README.txt)."));
-    v.push_back(header(GENERAL, "Intro"));
-    v.push_back(toggle(GENERAL, "Skip intro", "F1CE_SKIP_INTRO",
-                       "Skips the language menu and the intro movies: the game starts at Press Start."));
-    v.push_back(greyed(choice(GENERAL, "Language", "F1CE_LANGUAGE",
-                              {{"English", nullptr}, {"Français", "french"}, {"Deutsch", "german"}, {"Italiano", "italian"},
-                               {"Español", "spanish"}, {"Português", "portuguese"}, {"Suomi", "finnish"}},
-                              0, "With Skip intro: the game's language, in place of its language menu."),
-                       "F1CE_SKIP_INTRO", nullptr));
-    v.push_back(header(GENERAL, "Mods"));
-    v.push_back(choice(GENERAL, "Season pack", "F1CE_MOD_PACK", {{"None (original game)", nullptr}}, 0,
-                       "The folders of MODS next to the launcher: a pack replaces the game's files with its own."));
-    v.push_back(choice(GENERAL, "Player helmets", "F1CE_HELMET_PACK", {{"Original", nullptr}}, 0,
-                       "The folders of PLAYER_HELMETS next to the launcher: your own helmet designs for the profile, "
-                       "used with every season pack."));
-    v.push_back(choice(GENERAL, "TV logo", "F1CE_TV_LOGO", {{"Off", nullptr}}, 0,
-                       "A broadcaster's logo in the race, beside the game's interface. The PNG files of TV_LOGOS next "
-                       "to the launcher: add your own there (PNG, up to 512x512 pixels and 1 MB; bigger files are not "
-                       "listed). The name shown is the file's name."));
-    v.push_back(greyed(choice(GENERAL, "TV logo position", "F1CE_TV_LOGO_POS",
-                              {{"Top right", nullptr}, {"Bottom right", "bottom"}}, 0,
-                              "Top right: under the lap timer. Bottom right: above the rev counter."),
-                       "F1CE_TV_LOGO", nullptr));
-    v.push_back(toggle(GENERAL, "Unlock classic cars and Jerez", "F1CE_UNLOCK_ALL",
-                       "All the classic cars and the Jerez circuit in Time Trial, without winning the races, "
-                       "championships and medals that unlock them. Your save keeps its real progress: turn it off and "
-                       "they are locked again until won."));
-    {
-        Option o = toggle(GENERAL, "Races with classic cars", "F1CE_CLASSIC_RACES",
-                          "The classic cars in Quick Race (the ones you have unlocked, or all of them with the option "
-                          "above). With a classic car, every car of the race is that car: cars of different eras are "
-                          "too different to race each other. Experimental: with a classic car the driving aids stay "
-                          "on whatever your settings, and the Honda RA272's drivers can disappear.");
-        o.experimental = true;
-        v.push_back(o);
-    }
-    v.push_back(header(GENERAL, "Debug"));
-    v.push_back(toggle(GENERAL, "No log file", "F1CE_NO_LOG",
-                       "No f1ce_recomp.log. Keep it off when reporting a bug: the log is what tells what went wrong."));
-    v.push_back(header(GENERAL, "Launcher"));
-    v.push_back(choice(GENERAL, "Theme", "theme", {{"Light", nullptr}, {"Dark", "dark"}}, 0,
+
+    // ---------------------------------------------------------------- Launcher (the theme button of the top band)
+    v.push_back(choice(TOP_BAND, "Theme", "theme", {{"Light", nullptr}, {"Dark", "dark"}}, 0,
                        "The launcher's look: a white body, or a dark grey one. The carbon bands stay. The Content "
                        "Manager starts with the same theme until it is changed there (top right)."));
 
@@ -328,11 +340,6 @@ std::vector<Option> make_options() {
                               "With Up to 60 fps: a steady 30 or 45 fps on machines that cannot hold 60 (Steam Deck), "
                               "with that mode's frame pacing."),
                        "F1CE_60FPS", nullptr));
-    v.push_back(toggle(VIDEO, "Show FPS counter", "F1CE_SHOW_FPS",
-                       "Shows a live FPS and frame-time overlay in the bottom-left corner. Press F3 in-game to toggle it."));
-    v.push_back(toggle(VIDEO, "Show fastest lap", "F1CE_SHOW_LAPTIMES",
-                       "Shows live AI Fastest Lap vs your best lap and delta during sessions (also logs improvements "
-                       "to f1ce_recomp.log). Press F4 in-game to toggle it."));
     v.push_back(header(VIDEO, "Anti-aliasing"));
     v.push_back(choice(VIDEO, "MSAA", "F1CE_MSAA",
                        {{"Off", "1"}, {"2x", "2"}, {"4x (original)", nullptr}, {"8x", "8"}}, 2,
@@ -869,6 +876,9 @@ Option* find(const char* key) {
 bool dark_theme() {
     const Option* t = find("theme");
     return t && value(*t) && !strcmp(value(*t), "dark");
+}
+void set_dark_theme(bool dark) {
+    if (Option* t = find("theme")) t->sel = dark ? 1 : 0;
 }
 
 void init(const std::string& exe_dir) {
