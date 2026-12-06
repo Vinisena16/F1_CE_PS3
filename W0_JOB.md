@@ -68,6 +68,8 @@ was a miss whose source the game rewrote between the two runs).
 
 Speed (carbench, 60 fps, 4 CPUs, 3 alternating pairs `F1CE_W0_CMD=0` / 1): 41.6 / 41.4 / 41.5 -> 43.0 / 42.7 / 43.2 fps
 (+3.4%), SPU workers -0.05 cores.
+With the renderer's direct index lists (29a0cb7, `F1CE_IDX_DIRECT`): heavy rain, Silverstone, 60 fps, 4 CPUs, both off /
+both on: 32.0 / 32.1 / 32.4 -> 34.7 / 34.8 / 34.7 fps (+7.9%), frames unchanged.
 
 ## Tools
 
