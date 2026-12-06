@@ -226,6 +226,11 @@ def cmd_open(a):
         n = season_pack.write_new_reflection_masks(season_pack.Game(usr), pack, manifest)
         (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
         log.append(f'{pack.name}: {n} reflection masks added (cars that had one reflectivity all over)')
+    if roles and usr and not any(i.get('map_icon') for i in manifest.get('files', {}).values()):
+        # packs made before 2026-12-06: the teams' track map dots
+        n = season_pack.write_map_icons(season_pack.Game(usr), pack, manifest)
+        (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
+        log.append(f'{pack.name}: {n} track map dots added (CARS/<team>/ui/MapIcon.png)')
     roles = roles or {}
     ROLES[str(pack)] = roles
     dyn = load_json(pack / 'DATABASE' / 'dynamics.json')
@@ -257,6 +262,8 @@ def cmd_open(a):
             files[rel]['mask'] = True
         if info.get('garage'):      # a team's part of a pit garage sheet (season_pack.GARAGE_PARTS)
             files[rel] = {'used': ['pit garages'], 'title': info['garage'].get('title', '')}
+        if info.get('map_icon'):    # a team's dot of the map dot sheet (season_pack.MAP_ICON_SHEET)
+            files[rel] = {'used': ['track maps']}
     # the garage / podium figure textures of each driver: the overalls (body model) and the face (eyes model)
     figures = {}
     for rel, info in sorted(manifest.get('files', {}).items()):

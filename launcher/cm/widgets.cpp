@@ -366,6 +366,41 @@ bool field_combo(const char* id, const std::string& label, const std::vector<std
     return changed;
 }
 
+bool colour_edit(const char* id, unsigned char c[3], float w, float h, const std::function<void()>& on_edit) {
+    static std::string open_id;
+    static bool edited = false;
+    static float buf[3];
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(id);
+    if (ImGui::InvisibleButton("sw", ImVec2(w, h))) {
+        for (int k = 0; k < 3; k++) buf[k] = c[k] / 255.0f;
+        open_id = id;
+        edited = false;
+        ImGui::OpenPopup("pick");
+    }
+    const bool hv = ImGui::IsItemHovered();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(c[0], c[1], c[2], 255), 3 * S);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), hv ? RED : G(150), 3 * S, 0, (hv ? 2.0f : 1.0f) * S);
+    bool done = false;
+    ImGui::SetNextWindowSize(ImVec2(300 * S, 0));
+    if (ImGui::BeginPopup("pick")) {
+        ImGui::SetNextItemWidth(280 * S);
+        if (ImGui::ColorPicker3("##pick", buf, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_DisplayHex | ImGuiColorEditFlags_DisplayRGB)) {
+            for (int k = 0; k < 3; k++) c[k] = (unsigned char)std::lround(std::clamp(buf[k], 0.0f, 1.0f) * 255);
+            edited = true;
+            if (on_edit) on_edit();
+        }
+        ImGui::EndPopup();
+    } else if (open_id == id) {
+        done = edited;
+        open_id.clear();
+        edited = false;
+    }
+    ImGui::PopID();
+    return done;
+}
+
 int list_rows(const char* id, const std::vector<ListRow>& rows, int sel, bool scroll_to_sel) {
     int clicked = -1;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -627,6 +662,9 @@ void card_grid_end() {
     ImGui::SetCursorScreenPos(ImVec2(g_cg.x0, y));
     ImGui::Dummy(ImVec2(1, 6 * S));
 }
+
+void replace_picture(const std::string& path, const std::string& src) { replace_file(path, src); }
+void ask_replace_picture(const std::string& path) { ask_replace(path); }
 
 // ---------------------------------------------------------------- the full picture
 void open_viewer(const std::string& path, const std::string& title) { g_view = {true, path, title, 0, {0, 0}, false}; }

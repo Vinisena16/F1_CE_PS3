@@ -70,8 +70,15 @@ TEAM_FIELDS = {
     15: 'wins', 16: 'races', 17: 'points', 18: 'note', 19: 'folder', 20: 'key',
     23: ('i', 'order'),
     24: ('tyre', 'tyre_supplier'),  # 0 = bridgestone, 1 = michelin
+    # not the track map dots, whatever the names say (2026-12-06: changing them leaves the dots as they are); use not
+    # traced
     25: ('f', 'minimap_dot_u'), 26: ('f', 'minimap_dot_v'),
     27: ('f', 'minimap_dot_small_u'), 28: ('f', 'minimap_dot_small_v'),
+    # the team's dot on the track maps: the 16 x 16 cell at (u, v) of HUD/Textures/MapTeamIcon06.gtf, in pixels of the
+    # upright picture (measured 2026-12-06 with a coordinate-coloured sheet; the HUD map, 0x240978, reads them at +152 /
+    # +156 of the car's team record in memory). 31 / 32 hold the same values in every team (a copy, use not traced)
+    29: ('f', 'map_icon_u'), 30: ('f', 'map_icon_v'),
+    31: ('f', 'map_icon2_u'), 32: ('f', 'map_icon2_v'),
 }
 
 CAR_FIELDS = {

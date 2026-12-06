@@ -65,6 +65,9 @@ void grid_end(Grid& g);
 bool field_text(const char* id, const std::string& label, std::string& buf, bool invalid, const std::string& err = {});
 bool field_combo(const char* id, const std::string& label, const std::vector<std::string>& items, int& sel,
                  const std::string& shown = {});
+// a colour swatch that opens a picker; on_edit after each change while it is open; true when a change is finished
+// (the picker closed after edits)
+bool colour_edit(const char* id, unsigned char c[3], float w, float h, const std::function<void()>& on_edit = {});
 // a list of rows on the left; returns the clicked row (or -1)
 struct ListRow { std::string text, sub, badge; bool dim = false; };
 int list_rows(const char* id, const std::vector<ListRow>& rows, int sel, bool scroll_to_sel);
@@ -77,6 +80,8 @@ struct Card {
 void card_grid_begin(float card_w, int multiple = 1);   // multiple: columns in multiples of it
 void card(const Card& c);
 void card_grid_end();
+void replace_picture(const std::string& path, const std::string& src);   // a pack picture by another file (PNG / DDS)
+void ask_replace_picture(const std::string& path);                        // the same, the file picked in a dialog
 void viewer();            // the full picture over the window (opened by a click on a card)
 // the 3D model viewer (model3d.cpp): a team's car or tyres, a driver's helmet, from the pack's model files
 enum class Model3D { CAR, HELMET, TYRES };

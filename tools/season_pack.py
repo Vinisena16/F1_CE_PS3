@@ -44,6 +44,9 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     car's own LOD livery, sg.add_reflection_map) in the race and garage models
   CARS/<team>/driver/*.png          the drivers' overalls and arms seen in the car
   CARS/<team>/ui/*.png              team logo, driver select picture
+  CARS/<team>/ui/MapIcon.png        the team's dot on the track maps (16 x 16, the season's 11 teams): build pastes
+                                    it into UI/hud/textures/MapTeamIcon06.png's place for the team (map_icon_u / _v
+                                    in entities.json); older packs get them on their next build
   CARS/<team>/model/<team>.obj      with --models: the car (lod0) for Blender, with its textures as DDS; edit it
                                     (any vertex / triangle count, new UVs) and build imports the changed parts into
                                     the race model and the garage model (sg.py objimport; object names must stay;
@@ -283,6 +286,16 @@ GARAGE_PARTS = {
     'CREW/Shared/Garage_Monitors': ('ol_canopy_monitors_cs', (0, 0, 1, 1), 'Pit canopy monitors'),
 }
 GARAGE_SHEETS = sorted({s for s, _, _ in GARAGE_PARTS.values()})
+
+
+# the team dots of the track maps: one sheet (64 x 128, upright), each race team's dot the 16 x 16 cell at its
+# map_icon_u / map_icon_v (entities.py); a pack has each dot as CARS/<team>/ui/MapIcon.png, pasted back by Build
+MAP_ICON_SHEET = ('offline.wad', 'HUD/Textures/MapTeamIcon06.gtf', 'UI/hud/textures/MapTeamIcon06.png')
+MAP_ICON_SIZE = 16
+
+
+def map_icon_rel(team):
+    return f'CARS/{team}/ui/MapIcon.png'
 
 
 def garage_colour_only(sheet):
@@ -983,6 +996,7 @@ def cmd_template(usrdir, pack, models):
     manifest = {'files': {}, 'built': [], 'teams': team_roles, 'specular_maps': True}
     write_images(pack, sources, game, manifest)
     log(f'{write_garage(game, pack, manifest)} pit garage pictures (team parts of the shared garage sheets)')
+    log(f'{write_map_icons(game, pack, manifest)} track map dots (team parts of the HUD map dot sheet)')
     if gltf_jobs:
         log('Exporting glTF models (both UV sets, for Blender)')
     # the glTF files use the pack's PNGs themselves: written after them
@@ -1481,6 +1495,91 @@ def build_garage(game, pack, manifest, outputs):
     outputs['PATCHES/patches.txt'] = ('\n'.join(lines) + '\n').encode()
 
 
+def bleed_rgba(w, h, px):
+    """The transparent pixels given the colour of the nearest visible one (DXT fits a block's two colours to all its
+    pixels: black around a dot pulls a ring of another colour towards the fill's)."""
+    seen = [(i % w, i // w, px[i * 4:i * 4 + 3]) for i in range(w * h) if px[i * 4 + 3]]
+    if not seen:
+        return px
+    out = bytearray(px)
+    for i in range(w * h):
+        if not px[i * 4 + 3]:
+            x, y = i % w, i // w
+            out[i * 4:i * 4 + 3] = min(seen, key=lambda s: (s[0] - x) ** 2 + (s[1] - y) ** 2)[2]
+    return bytes(out)
+
+
+def map_icon_cells(game, pack):
+    """{team id: (x, y)} of the race teams' dots on the map dot sheet: the pack's map_icon_u / _v, else the game's."""
+    original = entities.export(entities.parse(game.get('offline.wad', 'entities.bin')))
+    db = Path(pack) / 'DATABASE' / 'entities.json'
+    rows = {t['id']: t for t in read_entities(db).get('teams', [])} if db.exists() else {}
+    out = {}
+    for t in original['teams'][:entities.RACE_TEAMS]:
+        r = rows.get(t['id'], {})
+        out[t['id']] = (int(r.get('map_icon_u', t['map_icon_u'])), int(r.get('map_icon_v', t['map_icon_v'])))
+    return out
+
+
+def map_icon_sheet(game, pack):
+    """(w, h, upright RGBA) of the map dot sheet: the pack's PNG (it may be edited), else the game's."""
+    png = Path(pack) / MAP_ICON_SHEET[2]
+    return gtf.read_png(str(png)) if png.exists() else upright_rgba(game.get(*MAP_ICON_SHEET[:2]))
+
+
+def write_map_icons(game, pack, manifest):
+    """Writes the race teams' map dots (CARS/<team>/ui/MapIcon.png) a pack lacks, cut from the dot sheet; returns how
+    many were written."""
+    cells = {t: c for t, c in map_icon_cells(game, pack).items() if map_icon_rel(t) not in manifest['files']}
+    if not cells:
+        return 0
+    w, h, px = map_icon_sheet(game, pack)
+    n = MAP_ICON_SIZE
+    for team, (x, y) in sorted(cells.items()):
+        png = pack / map_icon_rel(team)
+        png.parent.mkdir(parents=True, exist_ok=True)
+        gtf.write_png(str(png), n, n, crop_rgba(w, px, x, y, x + n, y + n))
+        manifest['files'][map_icon_rel(team)] = {'sha1': sha1(png), 'targets': [], 'used_in': ['race'], 'map_icon': True}
+    return len(cells)
+
+
+def build_map_icons(game, pack, manifest, outputs):
+    """The map dot sheet: the pack's sheet PNG (edited or not) with the edited team dots pasted in, encoded like the
+    game's; nothing when neither changed. Returns the sheet's output path (built here, not as a picture of its own),
+    or None when the sheet is a DDS (used as it is, without the dots)."""
+    rel = MAP_ICON_SHEET[2]
+    out = f'{group_of(rel)}/{MAP_ICON_SHEET[0]}/{MAP_ICON_SHEET[1]}'
+    if (pack / rel).with_suffix('.dds').exists():
+        print(f'WARNING: {rel}: the sheet is a DDS, used as it is: the edited track map dots are not pasted into it')
+        return None
+    info = manifest['files'].get(rel)
+    sheet_changed = info is not None and (pack / rel).exists() and sha1(pack / rel) != info['sha1']
+    edited = []
+    for r, i in manifest['files'].items():
+        if i.get('map_icon') and (pack / r).exists() and sha1(pack / r) != i['sha1']:
+            edited.append(r)
+            print(f'{r}: changed (the track map dot)')
+    if sheet_changed:
+        print(f'{rel}: changed')
+    if not edited and not sheet_changed:
+        return out
+    w, h, px = map_icon_sheet(game, pack)
+    px = bytearray(px)
+    cells, n = map_icon_cells(game, pack), MAP_ICON_SIZE
+    for r in edited:
+        team = Path(r).parts[1]
+        if team not in cells:
+            print(f'WARNING: {r}: {team} is not a race team (no dot on the track maps), skipped')
+            continue
+        x0, y0 = cells[team]
+        pw, ph, ppx = gtf.read_png(str(pack / r))
+        dot = bleed_rgba(n, n, resize_rgba(pw, ph, ppx, n, n))
+        for y in range(n):
+            px[((y0 + y) * w + x0) * 4:((y0 + y) * w + x0 + n) * 4] = dot[y * n * 4:(y + 1) * n * 4]
+    outputs[out] = gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, bytes(px)), gtf.Gtf(game.get(*MAP_ICON_SHEET[:2])))
+    return out
+
+
 def finish_template(pack, manifest):
     if not (pack / 'pack.ini').exists():
         (pack / 'pack.ini').write_text(f'[pack]\nname={pack.name}\ndescription=\n', newline='\n')
@@ -1526,14 +1625,21 @@ def cmd_build(usrdir, pack, only=None):
     if 'teams' in manifest and not manifest.get('new_reflection_masks'):
         print(f'{write_new_reflection_masks(game, pack, manifest)} reflection masks added for the liveries without '
               f'a reflection map (white = as before)')
+    if 'teams' in manifest and not any(i.get('map_icon') for i in manifest['files'].values()):
+        print(f'{write_map_icons(game, pack, manifest)} track map dots added to this older pack (CARS/<team>/ui/MapIcon.png)')
     masks = {info['alpha_of']: rel for rel, info in manifest['files'].items() if info.get('alpha_of')}
     sg_changes = {}         # (group, archive, wad path) -> [(texture key, GTF bytes)]
     outputs = {}            # pack-relative output path -> bytes
+    # the map dot sheet is built with the team dots whenever it or a dot is selected
+    sheet_out = None
+    if selected(MAP_ICON_SHEET[2]) or any(i.get('map_icon') and selected(r) for r, i in manifest['files'].items()):
+        sheet_out = build_map_icons(game, pack, manifest, outputs)
     jobs = {}               # (pack path, format) -> encode_texture job
     placed = []             # (job key, group, archive, wad path, texture key or None for a standalone GTF)
     for rel, info in manifest['files'].items():
-        if info.get('alpha_of') or info.get('new_mask') or info.get('garage') or not selected(rel):
-            continue        # merged into the map it was taken from / added to its material / the garage sheets, below
+        if (info.get('alpha_of') or info.get('new_mask') or info.get('garage') or info.get('map_icon') or
+                (sheet_out and rel == MAP_ICON_SHEET[2]) or not selected(rel)):
+            continue        # merged into the map it was taken from / added to its material / the garage sheets / the dots
         src = pack / rel
         dds = src.with_suffix('.dds')
         mrel = masks.get(rel)
@@ -1666,7 +1772,7 @@ def cmd_build(usrdir, pack, only=None):
     if database and db.exists():
         write_grid(pack, read_entities(db))
     for rel in manifest.get('built', []):
-        if selected(rel) and rel not in outputs and (pack / rel).exists():
+        if (selected(rel) or rel == sheet_out) and rel not in outputs and (pack / rel).exists():
             (pack / rel).unlink()
             print(f'{rel}: removed (back to the original)')
     for rel, data in outputs.items():

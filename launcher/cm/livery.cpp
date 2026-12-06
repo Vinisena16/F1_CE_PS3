@@ -1191,42 +1191,6 @@ bool chip(const char* id, const std::string& label, bool on, const char* tip = n
     return c && enabled;
 }
 
-// a colour swatch that opens a picker; true when a change is finished (the picker closed after edits)
-bool colour_edit(const char* id, unsigned char c[3], float w, float h) {
-    static std::string open_id;
-    static bool edited = false;
-    static float buf[3];
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::PushID(id);
-    if (ImGui::InvisibleButton("sw", ImVec2(w, h))) {
-        for (int k = 0; k < 3; k++) buf[k] = c[k] / 255.0f;
-        open_id = id;
-        edited = false;
-        ImGui::OpenPopup("pick");
-    }
-    const bool hv = ImGui::IsItemHovered();
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(c[0], c[1], c[2], 255), 3 * S);
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), hv ? RED : G(150), 3 * S, 0, (hv ? 2.0f : 1.0f) * S);
-    bool done = false;
-    ImGui::SetNextWindowSize(ImVec2(300 * S, 0));
-    if (ImGui::BeginPopup("pick")) {
-        ImGui::SetNextItemWidth(280 * S);
-        if (ImGui::ColorPicker3("##pick", buf, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_DisplayHex | ImGuiColorEditFlags_DisplayRGB)) {
-            for (int k = 0; k < 3; k++) c[k] = (unsigned char)std::lround(std::clamp(buf[k], 0.0f, 1.0f) * 255);
-            edited = true;
-            changed();
-        }
-        ImGui::EndPopup();
-    } else if (open_id == id) {
-        done = edited;
-        open_id.clear();
-        edited = false;
-    }
-    ImGui::PopID();
-    return done;
-}
-
 // numbers in the selected layer's fields: shown from the layer unless typed in
 std::map<std::string, std::string> g_bufs;
 std::string g_active_field, g_active_now;
@@ -1364,7 +1328,7 @@ void base_box(float w) {
                         "either way (its tint and strip) unless a layer paints it. Over every layer: the helmet details (vents, screws), "
                         "unless switched off (a design painted elsewhere keeps its own).");
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    if (colour_edit("basecol", g_prj.base, 44 * S, 32 * S)) {
+    if (colour_edit("basecol", g_prj.base, 44 * S, 32 * S, changed)) {
         if (g_prj.original) g_prj.details = true;
         g_prj.original = false;
         changed();
@@ -1428,7 +1392,7 @@ void selected_box(float w) {
         const ImVec2 p = ImGui::GetCursorScreenPos();
         text(ImGui::GetWindowDrawList(), F.xbold, 11.5f, ImVec2(p.x + 2 * S, p.y + 1 * S), G(120), "COLOUR");
         ImGui::Dummy(ImVec2(0, 18 * S));
-        if (colour_edit("lcol", l.col, 64 * S, 30 * S)) done = true;
+        if (colour_edit("lcol", l.col, 64 * S, 30 * S, changed)) done = true;
         ImGui::SameLine(0, 10 * S);
         // a few quick colours
         static const unsigned char QUICK[][3] = {{255, 255, 255}, {20, 20, 20}, {211, 47, 47}, {255, 196, 0}, {0, 102, 204},

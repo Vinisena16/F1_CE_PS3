@@ -11,6 +11,7 @@
 #include "backend.h"
 #include "cm.h"
 #include "fs.h"
+#include "images.h"
 #include "mtl.h"
 
 namespace cm {
@@ -491,6 +492,147 @@ void material_cards(const Json& t) {
     card_grid_end();
 }
 
+// ---------------------------------------------------------------- the team's dot on the track maps
+// CARS/<team>/ui/MapIcon.png (season_pack.py MAP_ICON_SHEET, Build pastes it into the game's sheet of dots): 16 x 16,
+// drawn like the game's dots from three colours (a ring from radius 8 to 6, the fill to 3, a centre disc), or any
+// picture dropped on it
+constexpr int DOT = 16;
+
+float dot_dist(float x, float y) { return std::sqrt((x - 8) * (x - 8) + (y - 8) * (y - 8)); }
+
+Pixels draw_dot(const unsigned char c[3][3]) {
+    Pixels p;
+    p.w = p.h = DOT;
+    p.px.assign(DOT * DOT * 4, 0);
+    for (int y = 0; y < DOT; y++)
+        for (int x = 0; x < DOT; x++) {
+            int acc[3] = {0, 0, 0}, n = 0;   // 4 x 4 samples per pixel
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    const float d = dot_dist(x + (sx + 0.5f) / 4, y + (sy + 0.5f) / 4);
+                    if (d > 8) continue;
+                    const unsigned char* col = c[d > 6 ? 0 : d > 3 ? 1 : 2];
+                    for (int k = 0; k < 3; k++) acc[k] += col[k];
+                    n++;
+                }
+            unsigned char* o = &p.px[(y * DOT + x) * 4];
+            for (int k = 0; k < 3; k++) o[k] = (unsigned char)(n ? (acc[k] + n / 2) / n : c[0][k]);   // (outside: the ring's)
+            o[3] = (unsigned char)((n * 255 + 8) / 16);
+        }
+    return p;
+}
+
+// the ring / fill / centre colours of a dot picture: the mean of its opaque pixels in each band; false when it is
+// not a 16 x 16 dot
+bool dot_colours(const Pixels& p, unsigned char c[3][3]) {
+    if (p.w != DOT || p.h != DOT) return false;
+    const float band[3][2] = {{6.3f, 7.6f}, {3.6f, 5.4f}, {0, 2.4f}};
+    for (int b = 0; b < 3; b++) {
+        int acc[3] = {0, 0, 0}, n = 0;
+        for (int y = 0; y < DOT; y++)
+            for (int x = 0; x < DOT; x++) {
+                const float d = dot_dist(x + 0.5f, y + 0.5f);
+                const unsigned char* q = &p.px[(y * DOT + x) * 4];
+                if (d < band[b][0] || d > band[b][1] || q[3] < 250) continue;
+                for (int k = 0; k < 3; k++) acc[k] += q[k];
+                n++;
+            }
+        if (!n) return false;
+        for (int k = 0; k < 3; k++) c[b][k] = (unsigned char)((acc[k] + n / 2) / n);
+    }
+    // the game's two-colour dots have a shade between fill and centre (ffae21 / ffac20): one colour
+    bool near = true;
+    for (int k = 0; k < 3; k++) near &= std::abs(c[1][k] - c[2][k]) <= 8;
+    if (near) std::copy(c[1], c[1] + 3, c[2]);
+    return true;
+}
+
+bool save_png(const std::string& path, const Pixels& p) {
+    SDL_Surface* s = SDL_CreateSurfaceFrom(p.w, p.h, SDL_PIXELFORMAT_RGBA32, (void*)p.px.data(), p.w * 4);
+    const bool ok = s && SDL_SavePNG(s, path.c_str());
+    SDL_DestroySurface(s);
+    return ok;
+}
+
+struct DotEdit {
+    std::string path;
+    std::shared_ptr<const Pixels> src;   // the picture the colours were read from
+    unsigned char c[3][3] = {{40, 40, 40}, {255, 255, 255}, {255, 255, 255}};
+    bool touched = false;                // colours picked, not saved yet
+};
+DotEdit g_dot;
+
+void map_dot(const Json& t) {
+    const std::string path = pack_path("CARS/" + t.str("id") + "/ui/MapIcon.png");
+    ImGui::Dummy(ImVec2(0, 6 * S));
+    group_title("Track map dot", "The team's dot on the track maps (race HUD; the player's car always has the green one): pick "
+                                 "its ring, fill and centre colours (fill and centre alike = a two-colour dot), or drop a "
+                                 "16 x 16 PNG of your own on it. Build pastes it into the game's sheet of dots.");
+    if (!exists(path)) {
+        note("This pack has no track map dots yet: they are added when it is opened with the game folder set, or by its next Build.");
+        return;
+    }
+    const std::shared_ptr<const Pixels> px = images::pixels(path);
+    if (g_dot.path != path || (px != g_dot.src && !g_dot.touched)) {
+        g_dot = DotEdit{path, px};
+        if (px) dot_colours(*px, g_dot.c);   // (a picture of another kind keeps the defaults until a colour is picked)
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float cell = 7 * S, box = DOT * cell;
+    // the dot, pixel by pixel: the picked colours while they are not saved, else the file
+    checker(dl, p, ImVec2(p.x + box, p.y + box), 8 * S);
+    const Pixels shown = g_dot.touched || !px ? draw_dot(g_dot.c) : *px;
+    if (shown.w == DOT && shown.h == DOT)
+        for (int y = 0; y < DOT; y++)
+            for (int x = 0; x < DOT; x++) {
+                const unsigned char* q = &shown.px[(y * DOT + x) * 4];
+                if (q[3])
+                    dl->AddRectFilled(ImVec2(p.x + x * cell, p.y + y * cell), ImVec2(p.x + (x + 1) * cell, p.y + (y + 1) * cell),
+                                      IM_COL32(q[0], q[1], q[2], q[3]));
+            }
+    else
+        text(dl, F.black, 13, ImVec2(p.x + 8 * S, p.y + box / 2 - 8 * S), HELP, "NOT 16 x 16");
+    dl->AddRect(p, ImVec2(p.x + box, p.y + box), G(200), 0, 0, 1.0f * S);
+    ImGui::SetCursorScreenPos(p);
+    if (ImGui::InvisibleButton("dotpic", ImVec2(box, box))) open_viewer(path, "Track map dot");
+    drop_target(p, ImVec2(p.x + box, p.y + box), [path](const std::string& src) {
+        confirm("Replace picture", "Replace " + file_name(path) + " with " + file_name(src) + "?", "REPLACE",
+                [path, src] { replace_picture(path, src); });
+    });
+    if (drop_hover(p, ImVec2(p.x + box, p.y + box))) dl->AddRect(p, ImVec2(p.x + box, p.y + box), RED, 0, 0, 3 * S);
+    // the colours
+    const float x0 = p.x + box + 22 * S, sw = 64 * S, sh = 30 * S, step = sw + 18 * S;
+    const char* names[3] = {"RING", "FILL", "CENTRE"};
+    const bool linked = std::equal(g_dot.c[1], g_dot.c[1] + 3, g_dot.c[2]);   // a two-colour dot stays one
+    bool done = false;
+    for (int b = 0; b < 3; b++) {
+        const float x = x0 + b * step;
+        text(dl, F.xbold, 11.5f, ImVec2(x + 2 * S, p.y + 1 * S), G(120), names[b]);
+        ImGui::SetCursorScreenPos(ImVec2(x, p.y + 19 * S));
+        done |= colour_edit(names[b], g_dot.c[b], sw, sh, [b, linked] {
+            if (b == 1 && linked) std::copy(g_dot.c[1], g_dot.c[1] + 3, g_dot.c[2]);
+            g_dot.touched = true;
+        });
+    }
+    ImGui::SetCursorScreenPos(ImVec2(x0, p.y + 19 * S + sh + 14 * S));
+    Row row;
+    if (row("dotrep", "Replace", Btn::LIGHT, "A 16 x 16 PNG (transparent around the dot)")) ask_replace_picture(path);
+    if (row("dotopen", "Open", Btn::LIGHT)) open_in_shell(path);
+    if (done) {
+        if (save_png(path, draw_dot(g_dot.c))) {
+            images::forget(path);
+            g_dot.touched = false;
+            log(pack_rel(path) + ": new colours (Build to apply)");
+            toast("Track map dot saved: Build to apply");
+        } else {
+            message("Track map dot", "Cannot write " + path + ": " + SDL_GetError());
+        }
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + box));
+    ImGui::Dummy(ImVec2(0, 8 * S));
+}
+
 void team_detail(int s, Json& t) {
     const std::string id = t.str("id"), prefix = std::to_string(s) + "|" + id + "|";
     std::string sub = id;
@@ -538,6 +680,7 @@ void team_detail(int s, Json& t) {
     ImGui::Dummy(ImVec2(0, 8 * S));
     team_cards(t);
     material_cards(t);
+    if (s == TEAMS) map_dot(t);
 }
 
 // ---------------------------------------------------------------- drivers and extra drivers

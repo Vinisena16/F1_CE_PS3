@@ -404,7 +404,10 @@ def _encode_colour_block(px, punch):
         axis = [sum(cov[i][j] * axis[j] for j in range(3)) for i in range(3)]
         m = max(abs(a) for a in axis)
         if m < 1e-9:
-            axis = [1.0, 1.0, 1.0]
+            # (1, 1, 1) has no part along the colours' axis (magenta against cyan: red and green cancel out): the
+            # covariance column of the channel that varies most (all equal for a flat block)
+            k = max(range(3), key=lambda i: cov[i][i])
+            axis = [cov[i][k] for i in range(3)] if cov[k][k] > 1e-9 else [1.0, 1.0, 1.0]
             break
         axis = [a / m for a in axis]
     proj = [sum((p[i] - mean[i]) * axis[i] for i in range(3)) for p in use]
