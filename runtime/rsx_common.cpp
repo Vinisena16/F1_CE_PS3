@@ -668,10 +668,15 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
            " int r = int(u_remap[u]), c = " << (aniso_forced() ? "(r >> 16) & 31" : "r >> 16") << "; r &= 0xFFFF;\n"
            " if (c != 0) {\n"
            "  vec4 m = vec4(ivec4(c, c >> 1, c >> 2, c >> 3) & 1);\n"
-           // the exact sRGB curve: the output encode is exact, and a cubic fit without the linear toe lost dark
+           // the sRGB curve with its linear toe: the output encode is exact, and a cubic fit without the toe lost dark
            // values on every pass that reads an sRGB target and writes one (Time Trial's post chain crushed asphalt
-           // 25 -> 1 and the car shadows to black)
-           "  v = mix(v, mix(v / 12.92, pow((max(v, 0.0) + 0.055) / 1.055, vec4(2.4)), step(vec4(0.04045), v)), m);\n"
+           // 25 -> 1 and the car shadows to black). Above the toe a degree-6 fit of ((v + 0.055) / 1.055)^2.4 in
+           // t = (v - 0.04045) / 0.95955 instead of pow(): error 7.4e-6, 0.024 / 255 after the encode, all 256 8-bit
+           // values round-trip as with the exact curve; pow() on four channels per fetch made the post passes 2-4x
+           // slower on the Steam Deck (the 10-tap blur pass 1.2 -> 4.4 ms)
+           "  vec4 t = (v - 0.04045) * 1.042155177;\n"
+           "  vec4 hi = 0.003138215506 + t * (0.07469878924 + t * (0.5482224538 + t * (0.5700690654 + t * (-0.3217380153 + t * (0.165532912 + t * -0.03992739061)))));\n"
+           "  v = mix(v, mix(v / 12.92, hi, step(vec4(0.04045), v)), m);\n"
            "  if ((c & 16) != 0) v = v * 2.0 - 1.0;\n"
            " }\n"
            " if (r == 0xaae4) return v;\n"
