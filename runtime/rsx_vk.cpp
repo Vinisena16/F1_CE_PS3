@@ -1145,6 +1145,7 @@ ptrdiff_t idx_stream(const u32* data, u32 n) {
     heap_free(g_iheap, block, n * 4);
     return block;
 }
+u32* idx_stream_space(u32 n, ptrdiff_t* off) { return (u32*)ring_take(g_iring, n * 4, 16, off); }
 bool idx_store(const u32* data, u32 n, u32& off, u32& bytes) {
     heap_free(g_iheap, off, bytes);
     bytes = n * 4;

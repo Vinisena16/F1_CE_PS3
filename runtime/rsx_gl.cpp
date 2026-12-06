@@ -1630,6 +1630,8 @@ ptrdiff_t idx_stream(const u32* data, u32 n) {
     return 0;
 }
 
+u32* idx_stream_space(u32 n, ptrdiff_t* off) { return (u32*)iring_alloc(n * 4, off); }
+
 // a cached list: a new heap block with the data (the old block freed), false when the arena is full
 bool idx_store(const u32* data, u32 n, u32& off, u32& bytes) {
     heap_free(g_iheap, off, bytes);

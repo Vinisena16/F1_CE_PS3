@@ -2,6 +2,7 @@
 // namespace, after these are defined:
 //   u8* ring_alloc(u32 bytes, ptrdiff_t* off)                  space in the stream ring
 //   ptrdiff_t idx_stream(const u32* data, u32 n)               a list used by this draw only
+//   u32* idx_stream_space(u32 n, ptrdiff_t* off)                space for such a list, written in place (or nullptr)
 //   bool idx_store(const u32* data, u32 n, u32& off, u32& bytes)   a cached list in the index arena
 //   void heap_copy_begin(), void heap_copy(ptrdiff_t ring_off, u32 heap_off, u32 n)   stream ring -> vertex heap
 //   BlockHeap g_heap, g_iheap; constexpr bool LINE_LOOP_AS_STRIP; constexpr u32 RING_SEG (stream ring segment size)
@@ -309,16 +310,22 @@ bool gather_indices(bool indexed, DrawGeom& out) {
         u64 h = 0;
         static const bool idx_nocache = getenv("F1CE_IDX_NOCACHE") != nullptr;   // debug
         static const bool no_idx_region = getenv("F1CE_IDX_NOREGION") != nullptr;   // debug
-        bool region = false;
+        bool region = false, rewritten = false;
         // regions are per 16K-index chunk of the buffer, so draws far apart in one buffer don't fight over a region
         u32 chunk = first >> 14;
-        if (indexed && contiguous && g_prim != 8 && g_prim != 9 && !(LINE_LOOP_AS_STRIP && g_prim == 3) && !idx_nocache && !no_idx_region && count &&
+        // 64 KB pages of index buffers found rewritten between draws, stamped with the frame (a region with 3 changes):
+        // their draws skip the region map (a miss per draw: ~1700 ring lists at new places every frame) for 600 frames
+        static u32 rewritten_page[1 << 16];
+        static const bool idx_direct = !(getenv("F1CE_IDX_DIRECT") && atoi(getenv("F1CE_IDX_DIRECT")) == 0);
+        u32& page = rewritten_page[ea >> 16];
+        if (indexed && idx_direct && page && (u32)g_frame - page < 600) rewritten = true;
+        else if (indexed && contiguous && g_prim != 8 && g_prim != 9 && !(LINE_LOOP_AS_STRIP && g_prim == 3) && !idx_nocache && !no_idx_region && count &&
             ((first + count - 1) >> 14) == chunk) {
             u32 flags = (u16idx ? 1u : 0u) | (restart ? 2u | (rv << 8) : 0u) | (chunk << 24);
             IdxRegion& ir = g_idx_regions_ptr.get(g_idx_regions, mix64(((u64)ea << 32) ^ flags) ^ 0x2545F491ull);
             if (ir.ea != ea || ir.flags != flags) { heap_free(g_iheap, ir.off, ir.bytes); ir = IdxRegion{}; ir.ea = ea; ir.flags = flags; }
             ir.last_frame = g_frame;
-            if (ir.changes >= 3) goto idx_per_draw;
+            if (ir.changes >= 3) { rewritten = true; page = (u32)g_frame | 1; goto idx_per_draw; }
             auto build = [&](u32 f, u32 n) {   // convert raw indices f .. f+n-1 into the region
                 ir.first = f; ir.count = n;
                 ir.cpu.resize(n);
@@ -338,7 +345,7 @@ bool gather_indices(bool indexed, DrawGeom& out) {
                     u64 hh = hash_range(gmem(ea + ir.first * isz), ir.count * isz, 8);
                     g_prof.hashed += ir.count * isz;
                     if (hh != ir.hash) {
-                        if (++ir.changes >= 3) goto idx_per_draw;
+                        if (++ir.changes >= 3) { rewritten = true; page = (u32)g_frame | 1; goto idx_per_draw; }
                         build(ir.first, ir.count);
                         g_prof.ir_changed += ir.count;
                     }
@@ -371,6 +378,19 @@ bool gather_indices(bool indexed, DrawGeom& out) {
             need = false;
         }
     idx_per_draw:
+        // A buffer rewritten between draws (the geometry jobs' index ring: new lists every frame, ~1700 draws) gets no
+        // cache lookups: its list is converted straight into the stream ring (F1CE_IDX_DIRECT=0: the old path).
+        if (rewritten && idx_direct && g_prim != 8 && g_prim != 9 && !(LINE_LOOP_AS_STRIP && g_prim == 3)) {
+            ptrdiff_t off;
+            if (u32* o = idx_stream_space(count, &off)) {
+                for (auto& r : ranges) { convert_indices(gmem(ea + r.first * isz), r.count, u16idx, restart, rv, o, min_v, max_v); o += r.count; }
+                if (min_v > max_v) return false;
+                if (max_v - min_v > 1000000) { LOG_W("rsx: absurd vertex range %u..%u", min_v, max_v); return false; }
+                g_prof.idx_built += count; g_prof.idx_old += count;
+                out = {min_v, max_v, count, off};
+                return true;
+            }
+        }
         if (!region && contiguous && !idx_nocache) {
             u32 id_src = indexed ? ea + first * isz : first;
             u32 id_flags = g_prim | (indexed ? 0x100 : 0) | (u16idx ? 0x200 : 0) | (restart ? 0x400 | (rv << 16) : 0);
