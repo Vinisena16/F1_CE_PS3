@@ -66,7 +66,9 @@ GEOM = Image(
 # through a table of 10 offsets from the table itself (0x52A0, base r105 = 0x12A0 + the job's address).
 W0 = Image("w0", 0x10094700, 0x4000, 0xA040, 0xE000, {0x04030: "job entry", 0x041D8: "constructor"},
            ila_targets=False, entries=True, jump_tables={0x05298: (0x052A0, 10)}, nest=False,
-           native_at={0x05DB8: ("spu_skip_w0_cmd2", [0x063E8]), 0x05940: ("spu_skip_w0_cmd0", [0x05B64])})
+           native_at={0x05DB8: ("spu_skip_w0_cmd2", [0x063E8]), 0x05940: ("spu_skip_w0_cmd0", [0x05B64]),
+                      0x0524C: ("spu_skip_w0_loop", [0x05468]), 0x04120: ("spu_skip_w0_bss", [0x04120]),
+                      0x05158: ("spu_skip_w0_tags", [0x05158])})
 
 # The job manager (SPURS policy module, runtime/spu_pm.cpp): entry 0xA00 (main loop at 0x2A10), the event handler 0x21C0
 # (called by the interrupt entry), the job services (table at 0x1340). Its native functions are entered at their heads.
@@ -437,9 +439,9 @@ def generate(img):
         out.append(f"static const u32 k_header[] = {{{', '.join(f'0x{v:08X}' for v in hw)}}};   // LS 0x{hls:05X}: the image's id")
         out.append(f"extern const SpuNativeImage g_spu_native_{p} = {{\"{p}\", 0x{hls:05X}, k_header, {hn}, k_entries, "
                    f"{len(resume)}, 0x{LS_BASE:05X}, 0x{CODE_END:05X}}};")
-        if p == "pm":
+        if p in ("pm", "w0"):   # (w0: native code calling the job's functions, w0_loop.cpp)
             out.append("// an indirect call from another image's generated code: true when it returned to ret")
-            out.append("bool spu_native_call_pm(SPUThread& s, u32 ret) { return pm_call(s, ret); }")
+            out.append(f"bool spu_native_call_{p}(SPUThread& s, u32 ret) {{ return {p}_call(s, ret); }}")
     out_path = ROOT / "generated" / "spu_geom" / f"{p}_native.cpp"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(out) + "\n", newline="\n")

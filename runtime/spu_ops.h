@@ -1348,5 +1348,8 @@ template <class S> bool spu_skip_pm_job_done(S& s) {
 template <class S> bool spu_skip_pm_grab(S& s) { return spu_pm_call(s, spu_pm_grab); }
 bool spu_skip_w0_cmd2(SPUThread& s);   // w0_cmd.cpp: workload w0's job, command types
 bool spu_skip_w0_cmd0(SPUThread& s);
+bool spu_skip_w0_loop(SPUThread& s);   // w0_loop.cpp: the command loop from its head
+bool spu_skip_w0_bss(SPUThread& s);    // w0_loop.cpp: the job's clearing loops
+bool spu_skip_w0_tags(SPUThread& s);
 template <class S> bool spu_skip_pm_irq_enter(S& s) { return spu_pm_call(s, spu_pm_irq_enter); }
 template <class S> bool spu_skip_pm_irq_leave(S& s) { return spu_pm_call(s, spu_pm_irq_leave); }

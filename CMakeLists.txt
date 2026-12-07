@@ -98,6 +98,7 @@ set(RUNTIME_SOURCES
   runtime/geom_skin_job.cpp
   runtime/geom_op0.cpp
   runtime/w0_cmd.cpp
+  runtime/w0_loop.cpp
 )
 if(F1CE_HOST STREQUAL "SDL")
   list(APPEND RUNTIME_SOURCES runtime/host_sdl.cpp runtime/wheel_sdl.cpp runtime/rsx.cpp runtime/rsx_common.cpp runtime/rsx_gl.cpp)

@@ -83,8 +83,11 @@ def regs_rw(w):
         return {ra}, {rt}, "bisl", ra
     if m == "iret":
         return set(), set(), "stop", None
-    if m in ("addx", "sfx", "cgx", "bgx", "mpyhha", "mpyhhau", "fesd", "frds"):
+    if m in ("addx", "sfx", "cgx", "bgx", "mpyhha", "mpyhhau"):
         return {ra, rb, rt}, {rt}, None, None
+    if m in ("frest", "frsqest", "xsbh", "xshw", "xswd", "fsm", "fsmh", "fsmb", "gb", "gbh", "gbb", "clz", "cntb",
+             "fesd", "frds", "orx"):   # (one source: the rb field is unused)
+        return {ra}, {rt}, None, None
     return {ra, rb}, {rt}, None, None
 
 

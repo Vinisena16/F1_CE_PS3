@@ -862,6 +862,13 @@ bool check_interpret(SPUThread& t, u32 from, u32 to) {
 
 // the interpreter alone (no blocks, no native entries) from t.pc to `to`: the checks of w0_cmd.cpp
 bool spu_interpret_until(SPUThread& t, u32 to) { return check_interpret(t, t.pc, to); }
+// the same after one instruction at least (a check from a loop head back to it, w0_loop.cpp)
+bool spu_interpret_after(SPUThread& t, u32 to) {
+    const u32 w = t.ls32(t.pc), idx = w >> 21;
+    g_table[idx](t, w);
+    if (!g_control[idx]) t.pc += 4;
+    return t.halted ? false : check_interpret(t, t.pc, to);
+}
 
 void spu_cull_check(const v128* gpr, const u8* ls) {
     static CheckCounts c;

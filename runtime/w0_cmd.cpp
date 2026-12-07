@@ -16,6 +16,7 @@
 
 extern thread_local bool t_geom_exact;
 bool spu_interpret_until(SPUThread& t, u32 to);   // spu.cpp
+bool spu_interpret_after(SPUThread& t, u32 to);
 
 namespace {
 inline u32 ls_rd32(const SPUThread& s, u32 a) { u32 v; memcpy(&v, s.ls + (a & 0x3FFFC), 4); return __builtin_bswap32(v); }
@@ -78,7 +79,8 @@ struct W0Cache {
 };
 }  // namespace
 
-std::atomic<u64> g_w0_native[16], g_w0_declined[16], g_w0_same, g_w0_differ;
+// per command type: [type] the pieces at the handlers' heads (this file), [16 + type] the native loop (w0_loop.cpp)
+std::atomic<u64> g_w0_native[32], g_w0_declined[32], g_w0_same, g_w0_differ;
 
 // F1CE_W0_CHECK=<n>: every n-th call of a native piece runs twice from the same state, both with dry DMA: the native
 // piece, then the SPU code from where it left up to `stop`; and the SPU code alone up to `stop`. Registers, local store
@@ -92,8 +94,11 @@ struct MfcRec {
 const u32 g_check_every = getenv("F1CE_W0_CHECK") ? (u32)std::max(1, atoi(getenv("F1CE_W0_CHECK"))) : 0;
 thread_local u32 t_check_n = 0;
 thread_local bool t_checking = false;
+}  // namespace
 
-void w0_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 dead) {
+// stop 0: where the native piece stopped; step: the SPU code alone runs one instruction before it looks for stop (a
+// check from the loop head back to it); dead / dead_hi: registers 0-63 / 64-127 left out of the comparison
+void w0_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 dead, u64 dead_hi = 0, bool step = false) {
     struct Saved {
         v128 gpr[128];
         u32 lsa, eah, eal, size, tag, tag_mask, atomic_stat, res_addr, res_gen, polls, dry_ea, pc;
@@ -120,7 +125,8 @@ void w0_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 
     };
     std::vector<MfcRec> rec[2];
     v128 regs[2][128];
-    bool ok[2] = {};
+    bool ok[2] = {}, ints[2] = {};
+    u32 tags[2] = {};
     std::vector<SpuDmaRec> log;
     t_checking = true;
     for (int r = 0; r < 2; r++) {
@@ -134,15 +140,19 @@ void w0_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 
         s.dma_log = &log;
         s.dry_line_ea = ~0u;
         if (r == 0) {
-            ok[0] = native(s) && spu_interpret_until(s, stop);
+            ok[0] = native(s);
+            if (ok[0] && !stop) stop = s.pc;
+            ok[0] = ok[0] && spu_interpret_until(s, stop);
         } else if (ok[0]) {   // (a declined call may never reach stop: the SPU code is not run alone then)
-            ok[1] = spu_interpret_until(s, stop);
+            ok[1] = step ? spu_interpret_after(s, stop) : spu_interpret_until(s, stop);
         }
         ok[r] = ok[r] && !s.halted && s.pc == stop;
         s.on_dma = nullptr;
         s.dma_log = nullptr;
         memcpy(regs[r], s.gpr, sizeof(s.gpr));
         lsr[r].assign(s.ls, s.ls + 0x40000);
+        tags[r] = s.tag_mask;
+        ints[r] = s.interrupts;
         restore();
     }
     t_checking = false;
@@ -150,8 +160,15 @@ void w0_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 
     std::string why;
     if (!ok[1]) why += " spu-stopped";
     for (int i = 0; i < 128; i++)
-        if (!(i < 64 && (dead >> i & 1)) && memcmp(&regs[0][i], &regs[1][i], 16)) { char b[64]; snprintf(b, sizeof(b), " r%d %08x/%08x", i, regs[0][i].w[3], regs[1][i].w[3]); why += b; }
-    if (rec[0].size() != rec[1].size()) why += " mfc-count";
+        if (!((i < 64 ? dead >> i : dead_hi >> (i - 64)) & 1) && memcmp(&regs[0][i], &regs[1][i], 16)) {
+            char b[96];
+            snprintf(b, sizeof(b), " r%d %08x %08x %08x %08x/%08x %08x %08x %08x", i, regs[0][i].w[3], regs[0][i].w[2], regs[0][i].w[1],
+                     regs[0][i].w[0], regs[1][i].w[3], regs[1][i].w[2], regs[1][i].w[1], regs[1][i].w[0]);
+            why += b;
+        }
+    if (tags[0] != tags[1]) { char b[48]; snprintf(b, sizeof(b), " tag-mask %08x/%08x", tags[0], tags[1]); why += b; }
+    if (ints[0] != ints[1]) why += " interrupts";
+    if (rec[0].size() != rec[1].size()) why += " mfc-count " + std::to_string(rec[0].size()) + "/" + std::to_string(rec[1].size());
     else for (size_t i = 0; i < rec[0].size(); i++) if (!(rec[0][i] == rec[1][i])) { why += " mfc"; break; }
     for (u32 a = 0; a < 0x40000; a += 16)
         if (memcmp(lsr[0].data() + a, lsr[1].data() + a, 16)) {
@@ -163,22 +180,22 @@ void w0_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 
     if (why.empty()) { g_w0_same.fetch_add(1, std::memory_order_relaxed); return; }
     g_w0_differ.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<int> n{0};
-    if (n++ < 20) LOG_W("w0 check type %d (pc %05x, %zu mfc):%s", type, sv->pc, rec[1].size(), why.c_str());
+    if (n++ < 20) LOG_W("w0 check type %d (pc %05x, stop %05x, %zu mfc):%s", type, sv->pc, stop, rec[1].size(), why.c_str());
 }
-}  // namespace
 
 // called at the head of each native piece: true when this call is the check's own run (or no check is due)
 // dead: registers (< 64) the SPU code leaves different at stop that no path reads before writing (tools/spu_live.py)
-static bool w0_maybe_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 dead = 0) {
+bool w0_maybe_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 dead = 0, u64 dead_hi = 0, bool step = false) {
     if (!g_check_every || t_checking || ++t_check_n % g_check_every) return false;
-    w0_check(s, type, native, stop, dead);
+    w0_check(s, type, native, stop, dead, dead_hi, step);
     return false;
 }
 
 void w0_report() {
     std::string t;
-    for (int i = 0; i < 16; i++)
-        if (const u64 n = g_w0_native[i].load(), d = g_w0_declined[i].load(); n || d) t += " type" + std::to_string(i) + " " + std::to_string(n) + " (declined " + std::to_string(d) + ")";
+    for (int i = 0; i < 32; i++)
+        if (const u64 n = g_w0_native[i].load(), d = g_w0_declined[i].load(); n || d)
+            t += (i < 16 ? " type" : " loop") + std::to_string(i & 15) + " " + std::to_string(n) + " (declined " + std::to_string(d) + ")";
     if (t.empty()) return;
     LOG_I("w0 native:%s%s", t.c_str(),
           g_check_every ? (" | check: same " + std::to_string(g_w0_same.load()) + " differ " + std::to_string(g_w0_differ.load())).c_str() : "");

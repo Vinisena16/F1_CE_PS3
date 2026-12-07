@@ -652,6 +652,7 @@ L_04094:
 L_0411c:
     s.instructions++; op_il(s, 0x40800005u);   // 0411c il r5,0x0
 L_04120:
+    s.pc = 0x04120; if (!t_geom_exact && spu_skip_w0_bss(s)) { to = s.pc; goto jump; }
     s.instructions++; op_stqx(s, 0x289F8185u);   // 04120 stqx r5,r3,r126
     s.instructions++; op_ai(s, 0x1C040183u);   // 04124 ai r3,r3,16
     s.instructions++; op_clgt(s, 0x5800C206u);   // 04128 clgt r6,r4,r3
@@ -2016,6 +2017,7 @@ L_05018:
     s.instructions++; op_shufb(s, 0xB0408619u);   // 05150 shufb r2,r12,r2,r25
     s.instructions++; op_stqx(s, 0x28862802u);   // 05154 stqx r2,r80,r24
 L_05158:
+    s.pc = 0x05158; if (!t_geom_exact && spu_skip_w0_tags(s)) { to = s.pc; goto jump; }
     s.instructions++; op_a(s, 0x1801E804u);   // 05158 a r4,r80,r7
     s.instructions++; op_il(s, 0x40800006u);   // 05160 il r6,0x0
 L_05168:
@@ -2102,6 +2104,7 @@ L_05214:
     s.instructions++; op_rotqbyi(s, 0x3F810102u);   // 05244 rotqbyi r2,r2,4
     s.instructions++; if (s.pref(2) == 0) { goto L_05468; }   // 05248 brz r2,0x5468
 L_0524c:
+    s.pc = 0x0524C; if (!t_geom_exact && spu_skip_w0_loop(s)) { to = s.pc; goto jump; }
     s.instructions++; op_clgt(s, 0x58172B02u);   // 0524c clgt r2,r86,r92
     s.instructions++; if (s.pref(2) == 0) { goto L_09e04; }   // 05250 brz r2,0x9e04
     s.instructions++; op_sf(s, 0x08172B82u);   // 05254 sf r2,r87,r92
@@ -12409,3 +12412,5 @@ static const SpuNativeEntry k_entries[] = {
 };
 static const u32 k_header[] = {0x424D5802, 0x43BE2082, 0x428B2902, 0x42BA6F82};   // LS 0x04000: the image's id
 extern const SpuNativeImage g_spu_native_w0 = {"w0", 0x04000, k_header, 4, k_entries, 395, 0x04000, 0x0E000};
+// an indirect call from another image's generated code: true when it returned to ret
+bool spu_native_call_w0(SPUThread& s, u32 ret) { return w0_call(s, ret); }
