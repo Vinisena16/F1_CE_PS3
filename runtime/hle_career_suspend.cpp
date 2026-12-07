@@ -78,7 +78,7 @@ bool career_suspend_enabled() {
 }
 
 constexpr u32 kSidecarMagic = 0x46314353u; // "F1CS"
-constexpr u32 kSidecarVersion = 2;
+constexpr u32 kSidecarVersion = 3;
 constexpr u32 kCareerBlobSize = 0x6800u;
 
 struct SuspendSidecarFile {
@@ -91,6 +91,7 @@ struct SuspendSidecarFile {
     u8 has_career_blob = 0;
     u8 pad[3] = {};
     u8 career_blob[kCareerBlobSize] = {};
+    SuspendWeatherSnapshot weather{};
 };
 
 bool g_loaded_career_blob_valid = false;
@@ -161,6 +162,7 @@ void save_host_sidecar(PPUContext& c, u32 profile_id, u32 game_mode) {
     data.game_mode = game_mode;
     hle_penalties_export_suspend(data.pen);
     hle_mfd_export_suspend(data.mfd);
+    hle_weather_export_suspend(data.weather);
     if (game_mode == 10u) {
         data.has_career_blob = capture_live_career_blob(c, data.career_blob) ? 1 : 0;
     }
@@ -186,7 +188,9 @@ void load_host_sidecar(u32 expected_profile_id, u32 expected_save_type) {
     if (!in) return;
     SuspendSidecarFile data{};
     in.read(reinterpret_cast<char*>(&data), sizeof(data));
-    if (!in || data.magic != kSidecarMagic || data.version != kSidecarVersion) {
+    const std::streamsize got = in.gcount();
+    const std::streamsize v2_size = (std::streamsize)offsetof(SuspendSidecarFile, weather);
+    if (got < v2_size || data.magic != kSidecarMagic || (data.version != 2 && data.version != kSidecarVersion)) {
         LOG_W("career_suspend: ignoring invalid/old host sidecar");
         return;
     }
@@ -197,6 +201,9 @@ void load_host_sidecar(u32 expected_profile_id, u32 expected_save_type) {
     }
     hle_penalties_import_suspend(data.pen);
     hle_mfd_import_suspend(data.mfd);
+    if (data.version >= 3 && got >= (std::streamsize)sizeof(data) && data.weather.valid) {
+        hle_weather_import_suspend(data.weather);
+    }
     if (data.has_career_blob) {
         std::memcpy(g_loaded_career_blob, data.career_blob, kCareerBlobSize);
         g_loaded_career_blob_valid = true;
@@ -432,6 +439,7 @@ bool career_resume_dispatch_hook(PPUContext& c) {
     //     only allowed mid-race suspend in standalone GP (no season object). Restore +5136=1
     //     (and +5140=1) whenever season_obj (+5156) is valid so sub_00606538 commits all 22
     //     car results, fastest lap, and finish status to Career on chequered flag.
+    hle_weather_apply_pending_resume();
     if (mem::readable(0x100DE2A0, 4)) {
         const u32 mgr = ld32(0x100DE2A0);
         if (mgr && mem::readable(mgr + 5136, 24)) {

@@ -54,7 +54,17 @@ struct SuspendMfdSnapshot {
     int32_t ai_start_hard_cnt = 0;
 };
 
+struct SuspendWeatherSnapshot {
+    uint8_t valid = 0;
+    uint8_t pad[3] = {};
+    float wetness = 0.0f;
+    uint8_t race_slot[752] = {};
+};
+
 void hle_penalties_export_suspend(SuspendPenaltySnapshot& out);
 void hle_penalties_import_suspend(const SuspendPenaltySnapshot& in);
 void hle_mfd_export_suspend(SuspendMfdSnapshot& out);
 void hle_mfd_import_suspend(const SuspendMfdSnapshot& in);
+void hle_weather_export_suspend(SuspendWeatherSnapshot& out);
+void hle_weather_import_suspend(const SuspendWeatherSnapshot& in);
+void hle_weather_apply_pending_resume();

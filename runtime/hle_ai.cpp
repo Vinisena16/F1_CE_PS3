@@ -42,6 +42,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "hle_career_suspend.h"
 #include "kernel.h"
 
 // (weak: the multiplayer executable f1ce_online is translated from ONLINE.BIN without these functions; it also has none
@@ -1011,13 +1012,69 @@ const char* weather_state_name(s32 st) {
 // Sunny -> Overcast -> Rain). When F1CE_WEATHER_DYN is enabled, lift rainChance / volatility realistically (preserving
 // desert tracks like Bahrain and leaving fixed weather overrides untouched) and compress multi-phase forecasts to fit
 // 20%-50% races cleanly using the game's own native phase generator.
+static SuspendWeatherSnapshot g_suspended_weather{};
+static bool g_weather_pending_restore = false;
+
+static void apply_weather_snapshot(u32 weather, const SuspendWeatherSnapshot& snap) {
+    if (!weather || !snap.valid) return;
+    const u32 slot_base = weather + 5u * 752u + 0x68u;
+    if (!mem::readable(slot_base, 752)) return;
+    for (u32 i = 0; i < 752u; ++i) st8(slot_base + i, snap.race_slot[i]);
+    if (mem::readable(weather + 0x24u, 4) && std::isfinite(snap.wetness)) {
+        stf(weather + 0x24u, std::clamp(snap.wetness, 0.0f, 1.0f));
+    }
+    const u32 slot_hdr = weather + 5u * 752u + 0x340u;
+    const s32 num_phases = std::clamp((s32)ld32(slot_hdr + 8), 1, 6);
+    std::string seq;
+    for (s32 k = 0; k < num_phases; k++) {
+        const u32 pslot = weather + 5u * 752u + 0x68u + (u32)(k * 92);
+        const s32 wst = (s32)ld32(pslot + 80);
+        if (k > 0) seq += " -> ";
+        seq += weather_state_name(wst);
+    }
+    LOG_I("weather_dyn: restored suspended race weather (%d phases [%s], wetness=%.2f)",
+          num_phases, seq.c_str(), snap.wetness);
+}
+
+void hle_weather_export_suspend(SuspendWeatherSnapshot& out) {
+    out = {};
+    if (!mem::readable(0x100DB3B8, 4)) return;
+    const u32 tl = ld32(0x100DB3B8);
+    if (!tl || !mem::readable(tl + 0x80C, 4)) return;
+    const u32 weather = ld32(tl + 0x80C);
+    const u32 slot_base = weather ? (weather + 5u * 752u + 0x68u) : 0;
+    if (!weather || !mem::readable(weather + 0x24u, 4) || !mem::readable(slot_base, 752)) return;
+    out.valid = 1;
+    out.wetness = std::clamp(ldf(weather + 0x24u), 0.0f, 1.0f);
+    for (u32 i = 0; i < 752u; ++i) out.race_slot[i] = ld8(slot_base + i);
+}
+
+void hle_weather_import_suspend(const SuspendWeatherSnapshot& in) {
+    g_suspended_weather = in;
+    g_weather_pending_restore = (in.valid != 0);
+}
+
+void hle_weather_apply_pending_resume() {
+    if (!g_weather_pending_restore) return;
+    g_weather_pending_restore = false;
+    if (!mem::readable(0x100DB3B8, 4)) return;
+    const u32 tl = ld32(0x100DB3B8);
+    if (!tl || !mem::readable(tl + 0x80C, 4)) return;
+    const u32 weather = ld32(tl + 0x80C);
+    if (weather) apply_weather_snapshot(weather, g_suspended_weather);
+}
+
 bool weather_forecast_hook(PPUContext& c) {
     static thread_local bool inside = false;
+    const u32 weather = (u32)c.r[3];
+    const s32 sess = (s32)c.r[4];
+    if (!inside && sess == 5 && g_weather_pending_restore && weather) {
+        apply_weather_snapshot(weather, g_suspended_weather);
+        return true;
+    }
     const WeatherDynMode mode = weather_dyn_mode();
     if (inside || mode == WeatherDynMode::original) return false;
 
-    const u32 weather = (u32)c.r[3];
-    const s32 sess = (s32)c.r[4];
     if (!weather || sess < 0 || sess > 5 || !mem::readable(weather + 4640, 4)) return false;
 
     // Respect explicit fixed weather choices (1=Sunny, 2=Overcast, 3=LightRain, 4=HeavyRain).
