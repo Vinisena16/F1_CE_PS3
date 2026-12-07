@@ -212,20 +212,23 @@ Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, bool 
 }
 
 // Segmented ring as in rsx_gl.cpp, a segment being reusable when the serial that used it has finished.
+// The segment being filled is kept (cur), not taken from pos: with pos / seg, an allocation that ended exactly on a
+// segment boundary sent the next one into the following segment without waiting for the GPU to finish that segment's
+// previous contents, and its own segment was never marked with a serial, so the next turn did not wait for it either.
 struct Ring {
     Buffer b;
     u32 base = 0, seg = 0, nseg = 0, pos = 0;   // base: start of the ring in the buffer
+    u32 cur = 0;                                // the segment being filled
     u64 serial[16] = {};
     u64 frame_bytes = 0, peak_bytes = 0, waits = 0;   // usage for "rsx mem:" (peak = one frame's bytes)
 };
 u8* ring_take(Ring& r, u32 bytes, u32 align, ptrdiff_t* off) {
     if (bytes > r.seg) return nullptr;
     u32 pos = (r.pos + align - 1) & ~(align - 1);
-    u32 s = pos / r.seg;
     r.frame_bytes += bytes;
-    if (s >= r.nseg || (pos + bytes - 1) / r.seg != s) {
-        u32 cur = std::min(s, r.nseg - 1), next = (cur + 1) % r.nseg;
-        r.serial[cur] = g_serial;
+    if (pos + bytes > (r.cur + 1) * r.seg) {   // not in the rest of this segment: the start of the next one
+        const u32 next = (r.cur + 1) % r.nseg;
+        r.serial[r.cur] = g_serial;
         if (r.serial[next] > g_completed) r.waits++;   // the GPU still reads the next segment: the ring is too small
         if (r.serial[next]) {
             u64 tw = time_usec();
@@ -234,6 +237,7 @@ u8* ring_take(Ring& r, u32 bytes, u32 align, ptrdiff_t* off) {
             g_prof.ring_segs++;
         }
         r.serial[next] = 0;
+        r.cur = next;
         pos = next * r.seg;
     }
     r.pos = pos + bytes;
@@ -1131,13 +1135,53 @@ BlockHeap g_heap, g_iheap;
 constexpr u32 IDX_SIZE = 96u << 20, IDX_RING = 16u << 20;
 std::deque<std::pair<u64, u64>> g_frame_serials;   // frame -> serial of its last commands
 
-// blocks freed by frames the GPU has finished
+// debug (F1CE_HEAP_CHECK=1): the index bytes and vertex heap bytes each recorded draw reads, with its serial; a heap
+// block handed out while a draw that reads its bytes has not completed is logged (an index block is written by the CPU
+// at once, a vertex block by a copy in a later submission). "heap check:" every 5 s.
+const bool g_heap_check = getenv("F1CE_HEAP_CHECK") != nullptr;
+struct DrawRead { u64 serial; u32 off, len; };
+std::deque<DrawRead> g_draw_reads[2];   // vertex heap, index buffer
+u64 g_hc_bad[2] = {}, g_hc_allocs[2] = {};
+void heap_check_alloc(BlockHeap& h, u32 off, u32 bytes) {
+    const int idx = &h == &g_iheap;
+    if (!idx && &h != &g_heap) return;   // (image memory)
+    g_hc_allocs[idx]++;
+    completed();
+    for (const DrawRead& d : g_draw_reads[idx]) {
+        if (d.serial <= g_completed || off >= d.off + d.len || d.off >= off + bytes) continue;
+        static int logged[2] = {};
+        if (logged[idx]++ < 20)
+            LOG_W("heap check: %s block %08x+%u handed out at frame %llu while a draw of serial %llu reads %08x+%u (GPU done up to %llu, recording %llu)",
+                  idx ? "index" : "vertex", off, bytes, (unsigned long long)g_frame, (unsigned long long)d.serial, d.off, d.len,
+                  (unsigned long long)g_completed, (unsigned long long)g_serial);
+        g_hc_bad[idx]++;
+        return;
+    }
+}
+void heap_check_frame() {   // at each flip: completed draws are forgotten
+    g_heap_alloc_hook = heap_check_alloc;
+    for (auto& q : g_draw_reads) while (!q.empty() && q.front().serial <= g_completed) q.pop_front();
+    static u64 window = 0;
+    const u64 now = time_usec();
+    if (!window) window = now;
+    if (now - window < 5000000) return;
+    window = now;
+    LOG_I("heap check: blocks handed out while a pending draw reads them: index %llu of %llu, vertex %llu of %llu",
+          (unsigned long long)g_hc_bad[1], (unsigned long long)g_hc_allocs[1], (unsigned long long)g_hc_bad[0], (unsigned long long)g_hc_allocs[0]);
+}
+
+// blocks freed by frames the GPU has finished. flip() has already counted the next frame (g_frame++), so the serial
+// being recorded ends frame g_frame - 1. (It was taken for frame g_frame: blocks freed during a frame - index regions
+// that grew, vertex regions that changed after earlier draws of the frame used them - came back when the frame before
+// it finished, and the next frame wrote other data into them while this frame's draws, submitted at the flip, still had
+// to read theirs: index lists through the arena's mapping at once, ~440 blocks in a 150 s race at San Marino, in bursts
+// where new parts of the track came into view; one frame drew triangles between the wrong vertices.)
 void heaps_end_frame() {
     for (Ring* r : {&g_ring, &g_uring, &g_sring, &g_iring}) {
         r->peak_bytes = std::max(r->peak_bytes, r->frame_bytes);
         r->frame_bytes = 0;
     }
-    g_frame_serials.push_back({g_frame, g_serial});
+    g_frame_serials.push_back({g_frame - 1, g_serial});
     while (!g_frame_serials.empty() && g_frame_serials.front().second <= g_completed) {
         g_heap.done_frame = g_iheap.done_frame = g_frame_serials.front().first;
         g_frame_serials.pop_front();
@@ -1147,6 +1191,7 @@ void heaps_end_frame() {
             heap_insert_free(*h, h->pending.front().off, h->pending.front().size);
             h->pending.pop_front();
         }
+    if (g_heap_check) heap_check_frame();
 }
 
 u8* ring_alloc(u32 bytes, ptrdiff_t* off) { return ring_take(g_ring, bytes, 16, off); }
@@ -1176,6 +1221,18 @@ void heap_copy(ptrdiff_t ring_off, u32 heap_off, u32 n) {
 constexpr bool LINE_LOOP_AS_STRIP = true;
 constexpr u32 RING_SEG = 8u << 20;
 #include "rsx_draw_shared.inl"
+
+// F1CE_HEAP_CHECK: what a draw reads from the index buffer and (attributes not in the stream ring) the vertex heap
+void heap_check_draw(const DrawGeom& g, const VkDrawParams& dp) {
+    g_draw_reads[1].push_back({g_serial, (u32)g.idx_offset, g.idx_count * 4});
+    for (u32 i = 0; i < 16; i++) {
+        const int z = dp.va[i * 4 + 2], type = z & 15, size = std::min((z >> 4) & 15, 4);
+        if (!type || (z & 512)) continue;   // disabled, or in the stream ring
+        const u32 stride = (u32)dp.va[i * 4 + 1], elem = type == 6 ? 4 : size * (type == 2 ? 4 : type == 4 || type == 7 ? 1 : 2);
+        const long long first = (long long)dp.va[i * 4] + (long long)g.min_v * stride;   // (heap attributes: frequency <= 1)
+        g_draw_reads[0].push_back({g_serial, (u32)first, (g.max_v - g.min_v) * stride + elem});
+    }
+}
 
 // ------------------------------------------------------------------ textures
 struct TexEntry { Img* tex = nullptr; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; };
@@ -1278,7 +1335,13 @@ Img* upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     u64 key = ((u64)ea << 32) ^ ((u64)fmt << 24) ^ ((u64)w << 12) ^ h;
     if (auto it = g_textures.find(key); it != g_textures.end() && it->second.tex) {
         TexEntry& e = it->second;
-        if (e.checked_frame == g_frame) return e.tex;
+        auto kept = [&](const char* why) {   // used without a full hash (F1CE_STALE_CHECK: compared)
+            if (stale_check() && hash_range(gmem(ea), size, size > 65536 ? 64 : 8) != e.hash && stale_log())
+                LOG_W("stale check: texture %08x %ux%u fmt %02x (%u bytes) changed, not seen (%s, frame %llu)", ea, w, h, fmt, size, why,
+                      (unsigned long long)g_frame);
+            return e.tex;
+        };
+        if (e.checked_frame == g_frame) return kept("checked earlier in the frame");
         // Textures that have not changed for 60 frames are not read in full every frame (~60 MB of track textures at the
         // grid): over 64 KB a full check every 32 frames (staggered), a word per KB every 4 frames in between and nothing
         // on the others; 16-64 KB a word per 256 bytes on 7 frames of 8. A texture streamed into the same memory rewrites
@@ -1287,12 +1350,12 @@ Img* upload_texture(u32 unit, bool* is_surface, int* depth_func) {
             const bool big = size > 65536;
             const u64 phase = (g_frame + key) % (big ? 32 : 8);
             if (phase != 0) {
-                if (big && phase % 4 != 0) { e.checked_frame = g_frame; return e.tex; }
+                if (big && phase % 4 != 0) { e.checked_frame = g_frame; return kept("not checked on this frame"); }
                 if (e.sentinel) {
                     u64 tth = prof_usec();
                     bool same = (hash_range(gmem(ea), size, big ? 1024 : 256) | 1) == e.sentinel;
                     g_prof.t_texhash += prof_usec() - tth;
-                    if (same) { e.checked_frame = g_frame; return e.tex; }
+                    if (same) { e.checked_frame = g_frame; return kept("sparse check"); }
                 }
             }
         }
@@ -1840,24 +1903,24 @@ void draw(bool indexed) {
     static u32 fc_seg = ~0u;
     static std::vector<float> last_fc;
     u8* q;
-    if (fc_seg != g_uring.pos / g_uring.seg || last_fc != fp_consts) {
+    if (fc_seg != g_uring.cur || last_fc != fp_consts) {
         const u32 fc_bytes = (u32)fp_consts.size() * 4;
         q = ring_take(g_uring, fc_bytes, ua, &fc_off);
         memcpy(q, fp_consts.data(), fc_bytes);
         last_fc = fp_consts;
-        fc_seg = (u32)(fc_off / g_uring.seg);
+        fc_seg = g_uring.cur;
     }
-    if (g_vc_ver != vp_ver || g_vc_seg != g_uring.pos / g_uring.seg) {
+    if (g_vc_ver != vp_ver || g_vc_seg != g_uring.cur) {
         q = ring_take(g_uring, sizeof(vp_consts), ua, &g_vc_off);
         memcpy(q, vp_consts, sizeof(vp_consts));
         g_vc_ver = vp_ver;
-        g_vc_seg = (u32)(g_vc_off / g_uring.seg);
+        g_vc_seg = g_uring.cur;
     }
-    if (g_params_seg != g_uring.pos / g_uring.seg || memcmp(&g_last_params, &dp, sizeof(dp))) {
+    if (g_params_seg != g_uring.cur || memcmp(&g_last_params, &dp, sizeof(dp))) {
         q = ring_take(g_uring, sizeof(dp), ua, &g_params_off);
         memcpy(q, &dp, sizeof(dp));
         memcpy(&g_last_params, &dp, sizeof(dp));
-        g_params_seg = (u32)(g_params_off / g_uring.seg);
+        g_params_seg = g_uring.cur;
     }
     begin_pass(target);
     u64 ta0 = prof_usec();
@@ -1885,6 +1948,7 @@ void draw(bool indexed) {
         }
     }
     u64 tdr = prof_usec();
+    if (g_heap_check) heap_check_draw(geom, dp);
     vkCmdDrawIndexed(g_cb, geom.idx_count, 1, (u32)(geom.idx_offset / 4), 0, 0);
     g_prof.t_draw += prof_usec() - tdr;
     g_prof.vertices += prof_usec() - t2;

@@ -270,13 +270,28 @@ std::string vp_fetch_glsl(const std::string& body) {
     return s;
 }
 
+// Jumps (scalar ops BRI 9, CAL 10, RET 12): two skinning programs loop over a vertex's bones with BRI, a conditional
+// jump to the address in the instruction (D2 bits 0-5 and D3 bits 29-31). Dropping it ran the loop once: only the
+// first bone moved those vertices. A program with jumps runs as a loop over a switch on the instruction address: each
+// instruction is a case that falls through to the next one, a jump sets the address and starts the loop again.
+// Programs without jumps are emitted as before.
 VPInfo translate_vp(u32 start) {
     VPInfo info;
     std::ostringstream body;
+    u32 end = start;
+    bool flow = false;
     for (u32 slot = start; slot < 512; slot++) {
+        const u32 sca = (vp_words[slot * 4 + 1] >> 27) & 0x1F;
+        flow |= sca == 9 || sca == 10 || sca == 12;
+        end = slot;
+        if (vp_words[slot * 4 + 3] & 1) break;
+    }
+    if (flow) body << "int pc = " << start << ", rsp = 0;\nint rs[4];\nfor (int guard = 0; guard < 65536 && pc >= 0; guard++) {\nswitch (pc) {\n";
+    for (u32 slot = start; slot <= end; slot++) {
         const u32* w = &vp_words[slot * 4];
         u32 d0 = w[0], d1 = w[1], d2 = w[2], d3 = w[3];
         u32 vec_op = (d1 >> 22) & 0x1F, sca_op = (d1 >> 27) & 0x1F;
+        if (flow) body << "case " << slot << ":\n";
         u32 src0 = ((d1 & 0xFF) << 9) | (d2 >> 23);
         u32 src1 = (d2 >> 6) & 0x1FFFF;
         u32 src2 = ((d2 & 0x3F) << 11) | (d3 >> 21);
@@ -331,6 +346,7 @@ VPInfo translate_vp(u32 start) {
             case 14: se = "vec4(exp2(" + cx + "))"; break;
             case 15: se = "vec4(sin(" + cx + "))"; break;
             case 16: se = "vec4(cos(" + cx + "))"; break;
+            case 9: case 10: case 12: break;   // jumps: after the vector op's result, below
             default: LOG_W("rsx vp: unsupported scalar op %u", sca_op);
         }
         // condition codes: D0 bits 10-12 condition (1 lt, 2 eq, 4 gt), 13 test enable, 14 + 29 update enable,
@@ -354,7 +370,8 @@ VPInfo translate_vp(u32 start) {
             body << "{ vec4 v = " << (sat ? "clamp(" + ve + ", 0.0, 1.0)" : ve) << ";\n";
             if (cond_test) body << " vec4 m = " << cmask << ";\n";
             if (vec_tmp != 0x3F && !vmask.empty()) body << put("R[" + std::to_string(vec_tmp) + "]", vmask, "v");
-            if ((vec_result || sca_op == 0) && dst != 0x1F && !vmask.empty()) {   // no scalar op: the vector unit owns the output
+            const bool jump = sca_op == 9 || sca_op == 10 || sca_op == 12;
+            if ((vec_result || sca_op == 0 || jump) && dst != 0x1F && !vmask.empty()) {   // no scalar result: the vector unit owns the output
                 body << put("O[" + std::to_string(dst) + "]", vmask, "v");
                 info.outputs_used |= 1u << dst;
             }
@@ -372,8 +389,18 @@ VPInfo translate_vp(u32 start) {
             if (cond_update && ve.empty() && !smask.empty()) body << put(ccreg, smask, "s");
             body << "}\n";
         }
+        if (flow && (sca_op == 9 || sca_op == 10 || sca_op == 12)) {
+            // taken when the condition holds for any component of the swizzled register (the programs use .xxxx; a
+            // jump tests its condition without the test enable bit)
+            const std::string jc = cond == 7 ? "true" : cond == 0 ? "false" : "dot(" + cmask + ", vec4(1.0)) > 0.0";
+            const u32 target = ((d2 & 0x3F) << 3) | (d3 >> 29);
+            if (sca_op == 9) body << "if (" << jc << ") { pc = " << target << "; continue; }\n";
+            else if (sca_op == 10) body << "if (" << jc << ") { if (rsp < 4) rs[rsp++] = " << slot + 1 << "; pc = " << target << "; continue; }\n";
+            else body << "if (" << jc << ") { pc = rsp > 0 ? rs[--rsp] : -1; continue; }\n";
+        }
         if (d3 & 1) break;   // last instruction
     }
+    if (flow) body << "pc = -1; break;\ndefault: pc = -1; break;\n}\n}\n";
     std::ostringstream src;
     src << (g_shader_vk ? vk_header() : "#version 420 core\n");
     if (g_vtx_gpu) src << vp_fetch_glsl(body.str());
@@ -1069,8 +1096,11 @@ void heap_insert_free(BlockHeap& h, u32 off, u32 size) {   // with coalescing of
     h.free_size.emplace(size, off);
 }
 
-// a block of `bytes` in the heap (offset), ~0u when full
+// a block of `bytes` in the heap (offset), ~0u when full or for 0 bytes (that "block" was the start of a free one, and
+// freeing it later put an empty free entry wherever that memory had gone by then, inside other blocks)
+void (*g_heap_alloc_hook)(BlockHeap&, u32, u32) = nullptr;
 u32 heap_alloc(BlockHeap& h, u32 bytes) {
+    if (!bytes) return ~0u;
     bytes = (bytes + BlockHeap::ALIGN - 1) & ~(BlockHeap::ALIGN - 1);
     auto it = h.free_size.lower_bound({bytes, 0u});
     if (it == h.free_size.end()) { h.failed++; return ~0u; }
@@ -1079,6 +1109,7 @@ u32 heap_alloc(BlockHeap& h, u32 bytes) {
     h.free_off.erase(off);
     if (size > bytes) heap_insert_free(h, off + bytes, size - bytes);
     h.used += bytes;
+    if (g_heap_alloc_hook) g_heap_alloc_hook(h, off, bytes);
     return off;
 }
 

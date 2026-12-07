@@ -171,6 +171,7 @@ struct BlockHeap {
     u32 used = 0, failed = 0;
 };
 void heap_insert_free(BlockHeap& h, u32 off, u32 size);
+extern void (*g_heap_alloc_hook)(BlockHeap& h, u32 off, u32 bytes);   // told of every block handed out (F1CE_HEAP_CHECK)
 u32 heap_alloc(BlockHeap& h, u32 bytes);
 void heap_free(BlockHeap& h, u32 off, u32 bytes);
 

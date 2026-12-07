@@ -1035,10 +1035,13 @@ std::unordered_map<u64, VtxEntry> g_vtx_cache;   // converted vertex attribute b
 BlockHeap g_heap;    // vertex heap (video memory)
 BlockHeap g_iheap;   // index arena (mapped, see iarena_init)
 
-// at each flip: fence the frame, return the blocks freed by frames the GPU has finished
+// at each flip: fence the frame, return the blocks freed by frames the GPU has finished. flip() has already counted
+// the next frame (g_frame++), so this fence ends frame g_frame - 1. (It was taken for frame g_frame: blocks freed
+// during a frame came back when the frame before it finished, and the next frame wrote other indices into them through
+// the arena's mapping while this frame's draws still had to read theirs.)
 void heap_end_frame(BlockHeap& h) {
     if (!h.buf) return;
-    h.fences.push_back({g_frame, (void*)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)});
+    h.fences.push_back({g_frame - 1, (void*)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)});
     while (!h.fences.empty()) {
         GLenum r = glClientWaitSync((GLsync)h.fences.front().second, 0, 0);
         if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED && h.fences.size() < 8) break;
@@ -1499,12 +1502,14 @@ GLuint g_vao = 0, g_vbo[16], g_ibo = 0;
 // Stream ring: one persistently mapped buffer for data used by a single frame (vertices and index lists the game
 // writes anew every frame: ~140k vertices and ~550k indices). Converting straight into mapped memory and drawing at
 // an offset replaces a glBufferData per draw (expensive in the AMD driver). Eight segments, each fenced when left
-// and waited for before it is reused.
+// and waited for before it is reused. The segment being filled is kept (cur): taken from pos, an allocation that
+// ended exactly on a segment boundary sent the next one into the following segment without the wait, and left its
+// own segment without a fence.
 struct StreamRing {
     static constexpr u32 SEGS = 8, SEG = 8u << 20;
     GLuint buf = 0;
     u8* ptr = nullptr;
-    u32 pos = 0;
+    u32 pos = 0, cur = 0;
     GLsync fence[SEGS] = {};
 } g_ring;
 
@@ -1524,10 +1529,8 @@ void ring_init() {
 u8* ring_alloc(u32 bytes, ptrdiff_t* off) {
     if (!g_ring.ptr || bytes > StreamRing::SEG) return nullptr;
     u32 pos = (g_ring.pos + 15) & ~15u;
-    u32 seg = pos / StreamRing::SEG;
-    if (seg >= StreamRing::SEGS || (pos + bytes - 1) / StreamRing::SEG != seg) {   // into the next segment
-        u32 cur = std::min(seg, StreamRing::SEGS - 1);
-        u32 next = (cur + 1) % StreamRing::SEGS;
+    if (pos + bytes > (g_ring.cur + 1) * StreamRing::SEG) {   // into the next segment
+        const u32 cur = g_ring.cur, next = (cur + 1) % StreamRing::SEGS;
         if (g_ring.fence[cur]) glDeleteSync(g_ring.fence[cur]);
         g_ring.fence[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (g_ring.fence[next]) {   // the GPU must be done with the segment's previous contents
@@ -1538,6 +1541,7 @@ u8* ring_alloc(u32 bytes, ptrdiff_t* off) {
             glDeleteSync(g_ring.fence[next]);
             g_ring.fence[next] = nullptr;
         }
+        g_ring.cur = next;
         pos = next * StreamRing::SEG;
     }
     g_ring.pos = pos + bytes;
@@ -1580,7 +1584,7 @@ void heap_init() {
 // cached ones (written through the mapping). A buffer per list cost a glBindBuffer per draw and a glBufferData per
 // rebuild (~1.2 ms per frame in the race). Indices are small enough to be read from system memory.
 constexpr u32 IDX_SIZE = 96u << 20, IDX_RING = 16u << 20, IDX_SEGS = 4, IDX_SEG = IDX_RING / IDX_SEGS;
-struct IdxRing { u32 pos = 0; GLsync fence[IDX_SEGS] = {}; } g_iring;
+struct IdxRing { u32 pos = 0, cur = 0; GLsync fence[IDX_SEGS] = {}; } g_iring;   // (cur: as StreamRing)
 bool g_idx_rebind = false;   // a draw used a buffer of its own: the arena goes back to the element binding after it
 
 void iarena_init() {
@@ -1600,9 +1604,8 @@ void iarena_init() {
 u8* iring_alloc(u32 bytes, ptrdiff_t* off) {
     if (!g_iheap.ptr || bytes > IDX_SEG) return nullptr;
     u32 pos = (g_iring.pos + 15) & ~15u;
-    u32 seg = pos / IDX_SEG;
-    if (seg >= IDX_SEGS || (pos + bytes - 1) / IDX_SEG != seg) {   // into the next segment
-        u32 cur = std::min(seg, IDX_SEGS - 1), next = (cur + 1) % IDX_SEGS;
+    if (pos + bytes > (g_iring.cur + 1) * IDX_SEG) {   // into the next segment
+        const u32 cur = g_iring.cur, next = (cur + 1) % IDX_SEGS;
         if (g_iring.fence[cur]) glDeleteSync(g_iring.fence[cur]);
         g_iring.fence[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (g_iring.fence[next]) {   // the GPU must be done with the segment's previous lists
@@ -1613,6 +1616,7 @@ u8* iring_alloc(u32 bytes, ptrdiff_t* off) {
             glDeleteSync(g_iring.fence[next]);
             g_iring.fence[next] = nullptr;
         }
+        g_iring.cur = next;
         pos = next * IDX_SEG;
     }
     g_iring.pos = pos + bytes;

@@ -6,6 +6,13 @@
 //   bool idx_store(const u32* data, u32 n, u32& off, u32& bytes)   a cached list in the index arena
 //   void heap_copy_begin(), void heap_copy(ptrdiff_t ring_off, u32 heap_off, u32 n)   stream ring -> vertex heap
 //   BlockHeap g_heap, g_iheap; constexpr bool LINE_LOOP_AS_STRIP; constexpr u32 RING_SEG (stream ring segment size)
+
+// debug (F1CE_STALE_CHECK=1): a draw whose vertex region, index region or list (or texture) is not hashed again - checked
+// earlier in the frame, or a sparse check - compares the guest memory with the data it uses and logs a difference: a
+// draw with old data (at most 100 lines)
+inline bool stale_check() { static const bool v = getenv("F1CE_STALE_CHECK") != nullptr; return v; }
+inline bool stale_log() { static u32 n = 0; return n++ < 100; }
+
 struct IdxEntry {
     u32 off = ~0u, bytes = 0;   // block in the index arena (~0u: none)
     u64 hash = 0; u32 count = 0, min_v = 0, max_v = 0; u64 last_change = 0, last_frame = 0;
@@ -235,10 +242,7 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                         sparse_ok = (hash_range(gmem(ea), n, 256) | 1) == re.sentinel;
                         g_prof.t_hash += prof_usec() - th;
                         g_prof.hashed += n / 32;
-                        // debug (F1CE_STALE_CHECK=1): logs the changes the sparse words did not see (draws with old vertices)
-                        static const bool stale_check = getenv("F1CE_STALE_CHECK") != nullptr;
-                        static u32 stale_n = 0;
-                        if (stale_check && sparse_ok && hash_of(ea, n) != re.hash && stale_n++ < 100)
+                        if (stale_check() && sparse_ok && hash_of(ea, n) != re.hash && stale_log())
                             LOG_W("stale check: vertex region %08x (%u bytes) changed, the sparse check missed it (frame %llu, last change %llu)",
                                   ea, n, (unsigned long long)g_frame, (unsigned long long)re.last_change);
                     }
@@ -252,6 +256,10 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                         re.sentinel = sentinel;
                     }
                     re.checked_frame = g_frame;
+                } else if (stale_check()) {   // hashed by an earlier draw of this frame
+                    const u32 n = region_bytes(re.count), ea = base_ea + re.first * stride;
+                    if (hash_of(ea, n) != re.hash && stale_log())
+                        LOG_W("stale check: vertex region %08x (%u bytes) changed since its check earlier in frame %llu", ea, n, (unsigned long long)g_frame);
                 }
             } else if (re.off == ~0u && re.seen_frame && re.seen_frame != g_frame) {
                 // seen in an earlier frame: give the region its own block
@@ -350,6 +358,9 @@ bool gather_indices(bool indexed, DrawGeom& out) {
                         g_prof.ir_changed += ir.count;
                     }
                     ir.checked_frame = g_frame;
+                } else if (stale_check() && hash_range(gmem(ea + ir.first * isz), ir.count * isz, 8) != ir.hash && stale_log()) {
+                    LOG_W("stale check: index region %08x (%u indices) changed since its check earlier in frame %llu", ea + ir.first * isz,
+                          ir.count, (unsigned long long)g_frame);
                 }
             } else {
                 u32 nf = first, ne = first + count;
@@ -414,6 +425,9 @@ bool gather_indices(bool indexed, DrawGeom& out) {
                 else if (!indexed) h = 1;
                 else if (cached && count * isz > 16384 && ie->checked_frame == g_frame) {
                     need = false;   // large index lists are checked once per frame (the same mesh is drawn in several passes)
+                    if (stale_check() && hash_range(gmem(ea + first * isz), count * isz, 8) != ie->hash && stale_log())
+                        LOG_W("stale check: index list %08x (%u indices) changed since its check earlier in frame %llu", ea + first * isz, count,
+                              (unsigned long long)g_frame);
                 } else {
                     h = hash_range(gmem(ea + first * isz), count * isz, 8);
                     g_prof.hashed += count * isz;
@@ -475,6 +489,7 @@ bool gather_indices(bool indexed, DrawGeom& out) {
                 indices.swap(loop);
             }
             idx_count = (u32)indices.size();
+            if (!idx_count) return false;   // (quads with fewer than four indices: no triangle, and no empty block cached)
             g_prof.idx_built += idx_count; g_prof.idx_old += idx_count;
             // first sightings are streamed, as for vertex data
             if (ie && ie->off == ~0u && !(ie->seen_frame && ie->seen_frame != g_frame && ie->hash == h)) {

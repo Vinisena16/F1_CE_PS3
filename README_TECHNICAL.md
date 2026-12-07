@@ -420,6 +420,8 @@ are kept on a Deck too.
 | `F1CE_TEXEL_NEAREST`, `F1CE_SHADOW_CULL_FLIP` | old experiments, for comparison (crowd table filter, inverted shadow-map winding) |
 | `F1CE_WATCH_LINE=<ea>` + `F1CE_LS_WRITERS=<ls>` + `F1CE_WATCH_SRC=<prog offset>` | follows a fragment-program constant from the SPU put back to its main-memory source and watches that line |
 | `F1CE_TEX_NOSKIP`, `F1CE_TEX_NOSTATIC`, `F1CE_VTX_NOCACHE`, `F1CE_VTX_NOSTATIC`, `F1CE_VTX_NOSUBDATA`, `F1CE_IDX_NOCACHE` | switch off parts of the renderer caches (to bisect rendering bugs) |
+| `F1CE_STALE_CHECK=1` | every draw whose vertex region, index region or list, or (Vulkan) texture is used without being hashed again - checked earlier in the frame, sparse checks of unchanged data - compares the guest memory with the data it uses and logs a difference (`stale check:`, at most 100 lines; ~5% slower) |
+| `F1CE_HEAP_CHECK=1` | Vulkan: logs vertex heap and index arena blocks handed out while a draw that reads them has not finished on the GPU (`heap check:` every 5 s; 0 of each expected) |
 | watchdog (always on) | every 20 s logs where each guest thread is, its current HLE call and backtrace |
 
 ## Status
