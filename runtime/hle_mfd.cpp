@@ -212,6 +212,10 @@ struct MfdStateLocal {
     bool bias_logged = false;
     NextTyre next_tyre = NextTyre::Auto;
     int next_fuel_percent = 0; // 0=AUTO, otherwise target total tank level after service.
+    bool interactive_fuel_active = false;
+    float fuel_ref_kg = 0.0f;
+    float fuel_ref_odo = 0.0f;
+    float fuel_kg_per_lap = 0.0f;
     overlay::MfdState ov;
 };
 
@@ -346,6 +350,10 @@ void reset_mfd_session(u32 tl, u32 car) {
     g_mfd.bias_logged = false;
     g_mfd.next_tyre = NextTyre::Auto;
     g_mfd.next_fuel_percent = 0;
+    g_mfd.interactive_fuel_active = false;
+    g_mfd.fuel_ref_kg = 0.0f;
+    g_mfd.fuel_ref_odo = 0.0f;
+    g_mfd.fuel_kg_per_lap = 0.0f;
     g_mfd.ov = {};
     g_driven_in_session.store(false);
     g_user_tc_override.store(false);
@@ -403,17 +411,100 @@ void sync_mfd_live_values(u32 car, u32 phys) {
     }
 }
 
+// Optional engine telemetry in MFD footer (F1CE_ENGINE_HUD):
+//   0 / unset = off
+//   1 / status = live health status (OK / WARN 75% / BLOWN) without spoiling rolled failure distance
+//   2 / debug  = exact % remaining to rolled engine failure distance + odometer (for reliability testing)
+int engine_hud_mode() {
+    static const int mode = [] {
+        const char* e = getenv("F1CE_ENGINE_HUD");
+        if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) return 0;
+        if (strcmp(e, "2") == 0 || strcmp(e, "debug") == 0 || strcmp(e, "pct") == 0) {
+            LOG_I("mfd: engine telemetry = debug (%% to failure)");
+            return 2;
+        }
+        if (strcmp(e, "1") == 0 || strcmp(e, "status") == 0 || strcmp(e, "health") == 0) {
+            LOG_I("mfd: engine telemetry = status (health)");
+            return 1;
+        }
+        return 0;
+    }();
+    return mode;
+}
+
+std::string format_engine_telemetry(u32 phys) {
+    const int mode = engine_hud_mode();
+    if (mode == 0 || !phys || !mem::readable(phys + 4064, 4)) return {};
+    const float health = ldf(phys + 2384);  // 1.0 = healthy, 0.75 = gradual warning, 0.0 = blown
+    const char* state = (!std::isfinite(health) || health <= 0.01f) ? "BLOWN"
+                      : (health < 0.90f)                            ? "WARN 75%"
+                                                                    : "OK";
+    if (mode == 1) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "ENG: %s", state);
+        return buf;
+    }
+    // Debug mode: odometer (+4032) vs earliest rolled engine failure distance (min(+4056 gradual, +4060 sudden))
+    const float odo = ldf(phys + 4032);
+    const float d_grad = ldf(phys + 4056);
+    const float d_sud = ldf(phys + 4060);
+    float limit = 0.0f;
+    if (std::isfinite(d_grad) && d_grad > 100.0f) limit = d_grad;
+    if (std::isfinite(d_sud) && d_sud > 100.0f && (limit <= 0.0f || d_sud < limit)) limit = d_sud;
+    char buf[64];
+    if (limit > 100.0f && limit < 5000000.0f && std::isfinite(odo) && odo >= 0.0f) {
+        const float pct = std::clamp((1.0f - odo / limit) * 100.0f, 0.0f, 100.0f);
+        snprintf(buf, sizeof(buf), "ENG %s %.0f%% (%.1f/%.1fkm)", state, pct, odo / 1000.0f, limit / 1000.0f);
+    } else {
+        snprintf(buf, sizeof(buf), "ENG %s 100%% (%.1fkm)", state, std::max(0.0f, odo) / 1000.0f);
+    }
+    return buf;
+}
+
+std::string format_fuel_label(u32 phys) {
+    if (g_mfd.next_fuel_percent <= 0) return "AUTO";
+    if (phys && mem::readable(phys + 4220, 4)) {
+        const float cap = ldf(phys + 4220);
+        if (std::isfinite(cap) && cap > 10.0f && cap < 300.0f) {
+            const float target_kg = cap * (float)g_mfd.next_fuel_percent / 100.0f;
+            float burn = g_mfd.fuel_kg_per_lap;
+            if (burn <= 0.2f) {
+                // Estimate scaled fuel burn from race distance (50% races burn ~2x per lap, etc.)
+                float dist_scale = 1.0f;
+                const u32 tl = g_mfd.track_logic;
+                if (tl && mem::readable(tl + 0x1A24, 4) && mem::readable(tl + 0x7FC, 4)) {
+                    const u32 race_laps = ld32(tl + 0x1A24);
+                    const u32 track_len = ld32(tl + 0x7FC);
+                    if (race_laps >= 3 && race_laps <= 100 && track_len >= 1500 && track_len <= 12000) {
+                        const float full_laps = 305000.0f / (float)track_len;
+                        dist_scale = std::clamp(full_laps / (float)race_laps, 1.0f, 5.0f);
+                    }
+                }
+                burn = (cap / 42.0f) * dist_scale;
+            }
+            const int laps = std::max(1, (int)std::lround(target_kg / burn));
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%d%% (~%dL)", g_mfd.next_fuel_percent, laps);
+            return buf;
+        }
+    }
+    return std::to_string(g_mfd.next_fuel_percent) + "% TANK";
+}
+
 void push_menu_overlay(u32 car, u32 phys, const char* custom_note, u64 popup_ms) {
     sync_mfd_live_values(car, phys);
     g_mfd.ov.visible = true;
     g_mfd.ov.menu_mode = true;
     g_mfd.ov.cursor = g_mfd.cursor;
-    g_mfd.ov.fuel_label = g_mfd.next_fuel_percent ? std::to_string(g_mfd.next_fuel_percent) + "% TANK" : "AUTO";
+    g_mfd.ov.fuel_label = format_fuel_label(phys);
     if (custom_note && *custom_note) {
         g_mfd.ov.note = custom_note;
     } else {
+        const std::string eng = format_engine_telemetry(phys);
         const char* need = (hle_tyre_rule_enabled() && g_rule.pit_stops_active) ? missing_compound_label() : nullptr;
-        if (need) {
+        if (!eng.empty()) {
+            g_mfd.ov.note = eng;
+        } else if (need) {
             char buf[64];
             snprintf(buf, sizeof(buf), "2007 Rule: need %s", need);
             g_mfd.ov.note = buf;
@@ -644,30 +735,106 @@ void mfd_pad_filter(host::PadState& s) {
     const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
     const bool finished_or_dnf = ((c104 & 0x0C000000u) != 0) || ((f0 & 0x8000u) != 0);
 
-    // 2007+ Two-Compound Rule monitoring during Races (even if MFD mode is off)
-    if (hle_tyre_rule_enabled() && g_rule.pit_stops_active && !g_rule.wet_waived) {
-        if (track_wetness_mfd() >= 0.25f) {
-            g_rule.wet_waived = true;
-            LOG_I("tyre_rule: track wetness >= 25%% -> mandatory dry two-compound rule waived");
-        } else {
-            const char* need = missing_compound_label();
-            const u32 total_laps = race_total_laps_mfd();
-            const int cur_lap = mem::readable(car + 0x5C, 2) ? (int)(s16)ld16(car + 0x5C) : 0;
-            const bool race_finished = ((c104 & 0x08000000u) != 0) || (total_laps >= 2 && cur_lap > (int)total_laps);
-            if (need && !g_rule.late_warn_shown && total_laps >= 3 && cur_lap >= (int)total_laps - 1 && !race_finished) {
-                g_rule.late_warn_shown = true;
-                char msg[80];
-                snprintf(msg, sizeof(msg), "Fit %s tyres before the finish or face DSQ", need);
-                LOG_I("tyre_rule: penultimate lap warning - player still needs %s", need);
-                push_rule_banner(overlay::PenaltySeverity::Warning, "2007 TYRE RULE", msg, 6000);
+    // Reset interactive pit-fuel state on pit-box exit (keep whatever the hose actually pumped)
+    // and track live fuel burn per lap on track.
+    if (phys && mem::readable(phys + 4220, 4)) {
+        const float cur_fuel = ldf(phys + 2408);
+        const float cap_fuel = ldf(phys + 4220);
+        if (g_mfd.interactive_fuel_active && (pit_state == 5 || pit_state == 0)) {
+            LOG_I("mfd: interactive pit fuel finalized -> %.2f / %.2f kg (target %d%%)",
+                  cur_fuel, cap_fuel, g_mfd.next_fuel_percent);
+            g_mfd.interactive_fuel_active = false;
+            g_mfd.fuel_ref_kg = 0.0f;
+        }
+        if (pit_state == 0 && !finished_or_dnf && std::isfinite(cur_fuel) && cur_fuel > 0.0f &&
+            mem::readable(phys + 4032, 4)) {
+            const float odo = ldf(phys + 4032);
+            if (std::isfinite(odo) && odo >= 0.0f) {
+                if (g_mfd.fuel_ref_kg <= 0.0f || cur_fuel > g_mfd.fuel_ref_kg + 0.5f || odo < g_mfd.fuel_ref_odo) {
+                    g_mfd.fuel_ref_kg = cur_fuel;
+                    g_mfd.fuel_ref_odo = odo;
+                } else if (odo - g_mfd.fuel_ref_odo >= 800.0f && g_mfd.fuel_ref_kg - cur_fuel > 0.1f) {
+                    u32 track_len = 5000;
+                    if (tl && mem::readable(tl + 0x7FC, 4)) {
+                        const u32 l = ld32(tl + 0x7FC);
+                        if (l >= 1500 && l <= 12000) track_len = l;
+                    }
+                    const float burn_per_m = (g_mfd.fuel_ref_kg - cur_fuel) / (odo - g_mfd.fuel_ref_odo);
+                    const float per_lap = burn_per_m * (float)track_len;
+                    if (std::isfinite(per_lap) && per_lap > 0.3f && per_lap < 25.0f) {
+                        g_mfd.fuel_kg_per_lap = per_lap;
+                    }
+                }
             }
-            if (race_finished && !g_rule.finish_checked) {
-                g_rule.finish_checked = true;
-                if (need) {
+        }
+    }
+
+    // 2007+ Two-Compound Rule monitoring during Races (even if MFD mode is off)
+    if (hle_tyre_rule_enabled() && is_race_session_mfd(car)) {
+        // Activate pit-stop tracking immediately on lap 1 whenever native tyre wear (phys+0x1148 bit 1)
+        // or planned stops (car+0x9F) is active, without waiting for an AI car to pit first.
+        if (!g_rule.pit_stops_active) {
+            const bool wear_on = phys && mem::readable(phys + 0x1148, 4) && ((ld32(phys + 0x1148) & 0x2u) != 0);
+            const bool has_stops = mem::readable(car + 0x9F, 1) && (ld8(car + 0x9F) > 0);
+            if (wear_on || has_stops) g_rule.pit_stops_active = true;
+        }
+        if (g_rule.pit_stops_active && !g_rule.wet_waived) {
+            // Observe the player's live mounted tyre directly from physics wear-rate (phys + 0x37C:
+            // Hard ~0.070, Soft ~0.085, Inter ~0.35, Wet ~0.7875), which is always populated on track
+            // even when starting tyres were set in garage/quali without going through 0x10D3E8.
+            if (pit_state == 0 && !finished_or_dnf && phys && mem::readable(phys + 0x37C, 4)) {
+                const float orig_hi = ldf(phys + 0x37C);
+                if (std::isfinite(orig_hi) && orig_hi > 0.001f) {
+                    if (orig_hi >= 0.20f) {
+                        g_rule.wet_waived = true;
+                        LOG_I("tyre_rule: detected player on-track WET/INTER (hi=%.3f) -> dry two-compound rule waived",
+                              orig_hi);
+                    } else {
+                        const bool is_soft = (orig_hi >= 0.080f);
+                        bool changed = false;
+                        if (is_soft && !g_rule.human_used_soft) {
+                            g_rule.human_used_soft = true;
+                            changed = true;
+                        } else if (!is_soft && !g_rule.human_used_hard) {
+                            g_rule.human_used_hard = true;
+                            changed = true;
+                        }
+                        if (changed) {
+                            LOG_I("tyre_rule: detected player on-track %s (hi=%.3f, used S=%d H=%d)",
+                                  is_soft ? "SOFT" : "HARD", orig_hi,
+                                  g_rule.human_used_soft ? 1 : 0, g_rule.human_used_hard ? 1 : 0);
+                            if (g_rule.human_used_soft && g_rule.human_used_hard && !g_rule.satisfied_toast) {
+                                g_rule.satisfied_toast = true;
+                                push_rule_banner(overlay::PenaltySeverity::Info, "2007 TYRE RULE SATISFIED",
+                                                 "Both Soft & Hard compounds used", 4500);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!g_rule.wet_waived && track_wetness_mfd() >= 0.25f) {
+                g_rule.wet_waived = true;
+                LOG_I("tyre_rule: track wetness >= 25%% -> mandatory dry two-compound rule waived");
+            } else if (!g_rule.wet_waived) {
+                const char* need = missing_compound_label();
+                const u32 total_laps = race_total_laps_mfd();
+                const int cur_lap = mem::readable(car + 0x5C, 2) ? (int)(s16)ld16(car + 0x5C) : 0;
+                const bool race_finished = ((c104 & 0x08000000u) != 0) || (total_laps >= 2 && cur_lap > (int)total_laps);
+                if (need && !g_rule.late_warn_shown && total_laps >= 3 && cur_lap >= (int)total_laps - 1 && !race_finished) {
+                    g_rule.late_warn_shown = true;
                     char msg[80];
-                    snprintf(msg, sizeof(msg), "Finished dry race without using %s tyres", need);
-                    LOG_W("tyre_rule: VIOLATION - player finished dry race without %s compound!", need);
-                    push_rule_banner(overlay::PenaltySeverity::BlackFlag, "TYRE RULE BREACH (DSQ)", msg, 10000);
+                    snprintf(msg, sizeof(msg), "Fit %s tyres before the finish or face DSQ", need);
+                    LOG_I("tyre_rule: penultimate lap warning - player still needs %s", need);
+                    push_rule_banner(overlay::PenaltySeverity::Warning, "2007 TYRE RULE", msg, 6000);
+                }
+                if (race_finished && !g_rule.finish_checked) {
+                    g_rule.finish_checked = true;
+                    if (need) {
+                        char msg[80];
+                        snprintf(msg, sizeof(msg), "Finished dry race without using %s tyres", need);
+                        LOG_W("tyre_rule: VIOLATION - player finished dry race without %s compound!", need);
+                        push_rule_banner(overlay::PenaltySeverity::BlackFlag, "TYRE RULE BREACH (DSQ)", msg, 10000);
+                    }
                 }
             }
         }
@@ -809,11 +976,13 @@ void mfd_pad_filter(host::PadState& s) {
     }
 }
 
-// 0x109BF4(physics, f1=target fuel mass). Limit this override to automatic
-// race pit service. Grid fuel, consumption and interactive service keep native timing.
+// 0x109BF4(physics, f1=target fuel mass): overrides pit fuel target for both
+// automatic (0x121AF0 / 0x121B58) and interactive (0x5F8578) race pit stops.
 bool pit_fuel_hook(PPUContext& c) {
     const u32 lr = (u32)c.lr;
-    if (mfd_mode() == MfdMode::off || (lr != 0x121AF0u && lr != 0x121B58u)) return false;
+    const bool is_auto = (lr == 0x121AF0u || lr == 0x121B58u);
+    const bool is_interactive = (lr == 0x5F8578u);
+    if (mfd_mode() == MfdMode::off || (!is_auto && !is_interactive)) return false;
     const u32 phys = (u32)c.r[3];
     if (!phys || !mem::readable(phys + 4444, 4)) return false;
     const u32 car = ld32(phys + 4444);
@@ -822,6 +991,22 @@ bool pit_fuel_hook(PPUContext& c) {
     const float current = ldf(phys + 2408);
     if (!std::isfinite(capacity) || capacity <= 0.0f ||
         !std::isfinite(current) || current < 0.0f || current > capacity) return false;
+
+    if (is_interactive) {
+        if (g_mfd.human_car != car || g_mfd.next_fuel_percent <= 0) return false;
+        const float target = capacity * (float)g_mfd.next_fuel_percent / 100.0f;
+        if (!std::isfinite(target) || target <= 0.0f || target > capacity) return false;
+        if (!g_mfd.interactive_fuel_active) {
+            LOG_I("mfd: interactive pit fuel clamp active (target %.2f / %.2f kg, %d%%)",
+                  target, capacity, g_mfd.next_fuel_percent);
+        }
+        g_mfd.interactive_fuel_active = true;
+        const float req = (float)c.f[1].d;
+        // Stop pumping once tank reaches MFD target (never drains existing fuel).
+        c.f[1].d = std::min(req, std::max(current, target));
+        return false;
+    }
+
     float target = (float)c.f[1].d;
     if (g_mfd.human_car == car && g_mfd.next_fuel_percent > 0) {
         target = capacity * (float)g_mfd.next_fuel_percent / 100.0f;
@@ -907,7 +1092,7 @@ bool tyre_mount_hook(PPUContext& c) {
     // 2) 2007+ Two-Compound Rule: AI dry Soft/Hard assignment (grid start & pit stops) + human compound tracking
     if (rule_on && is_race_session_mfd(car)) {
         const u8 total_stops = mem::readable(car + 0x9F, 1) ? ld8(car + 0x9F) : 0;
-        if (!human && total_stops > 0) g_rule.pit_stops_active = true;
+        if (total_stops > 0 || is_pit) g_rule.pit_stops_active = true;
 
         if (!human && tyre_type == 0 && total_stops > 0 && mem::readable(car + 0x6C, 4)) {
             const u32 slot = ld32(car + 0x6C);

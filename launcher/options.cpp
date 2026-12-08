@@ -179,6 +179,11 @@ std::vector<Option> make_options() {
     v.push_back(toggle(MODS, "Show fastest lap", "F1CE_SHOW_LAPTIMES",
                        "Shows live AI Fastest Lap vs your best lap and delta during sessions (also logs improvements "
                        "to f1ce_recomp.log). Press F4 in-game to toggle it."));
+    v.push_back(choice(MODS, "Digital speedometer", "F1CE_SHOW_SPEED",
+                       {{"Off", nullptr},
+                        {"km/h", "kmh"},
+                        {"mph", "mph"}}, 0,
+                       "Shows a clean digital speed readout next to the bottom-right tachometer while driving."));
     v.push_back(header(MODS, "Replay"));
     {
         Option o = choice(MODS, "Advanced replay mode", "F1CE_REPLAY_DIRECTOR", {{"Off (original)", nullptr}, {"On", "1"}}, 0,
@@ -197,6 +202,20 @@ std::vector<Option> make_options() {
                        "Balances weak AI circuits (Magny-Cours, Bahrain, Hungary, Nürburgring, etc.) up to the Melbourne "
                        "and Suzuka Hard-AI benchmark by lifting under-baked corner speeds in each track's speed table. "
                        "Fast: raises AI cornering pace across every track."));
+    v.push_back(choice(AI, "AI pace scale", "F1CE_AI_PACE_SCALE",
+                       {{"95% (-5% slower)", "0.95"},
+                        {"96% (-4%)", "0.96"},
+                        {"97% (-3%)", "0.97"},
+                        {"98% (-2%)", "0.98"},
+                        {"99% (-1%)", "0.99"},
+                        {"100% (Default)", nullptr},
+                        {"101% (+1%)", "1.01"},
+                        {"102% (+2%)", "1.02"},
+                        {"103% (+3%)", "1.03"},
+                        {"104% (+4%)", "1.04"},
+                        {"105% (+5% faster)", "1.05"}}, 5,
+                       "Fine-tunes AI cornering speed and simulated practice/qualifying times by a fixed percentage on "
+                       "top of Original, Balanced, or Fast AI pace. 100% leaves the selected pace mode unchanged."));
     v.push_back(choice(AI, "AI wet pace", "F1CE_AI_WET_DROP",
                        {{"Original (PS3, -17%)", nullptr},
                         {"Realistic (-20%)", "0.20"},
@@ -210,6 +229,12 @@ std::vector<Option> make_options() {
                        "In 100% races the original game assigns the same pit stop count to every AI team. Realistic "
                        "variety mixes 1-stop, 2-stop and 3-stop strategies across the grid (50%/75%/100% races), "
                        "staggering teammates and recalculating stint fuel automatically."));
+    v.push_back(choice(AI, "AI pit stop speed", "F1CE_AI_PIT_SPEED",
+                       {{"Original (PS3)", nullptr},
+                        {"Faster (-0.7s)", "0.7"},
+                        {"Fast (-1.0s)", "1.0"}}, 0,
+                       "Shortens AI pit-box stop durations by 0.7 s or 1.0 s so AI pit stops remain competitive "
+                       "against fast human interactive pit stops. Leaves the player's pit stop untouched."));
     v.push_back(choice(AI, "Tyre wear", "F1CE_TYRE_WEAR",
                        {{"Original", nullptr},
                         {"Mild (1.5x + grip drop)", "1.5"},
@@ -253,10 +278,18 @@ std::vector<Option> make_options() {
                        "an immediate Drive-Through. In Practice/Qualifying, cuts simply invalidate the lap time."));
     v.push_back(choice(AI, "Mechanical failures", "F1CE_RELIABILITY",
                        {{"Original (PS3)", nullptr},
-                        {"Realistic (2006 teams)", "realistic"},
+                        {"Realistic (2006 teams, 2-lap protection)", "realistic"},
+                        {"Realistic (2006 teams, no lap protection)", "realistic_full"},
                         {"High (dramatic)", "high"}}, 0,
-                       "Realistic gives player and AI one team-based failure draw per race, after two protected laps. "
-                       "High increases native component failure rates."));
+                       "Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
+                       "or eligible from lap 1 with no lap protection). High increases native component failure rates."));
+    v.push_back(choice(AI, "Oil stains", "F1CE_OIL_STAINS",
+                       {{"Original (PS3)", nullptr},
+                        {"Fair (AI also loses grip)", "fair"},
+                        {"Off (no oil on track)", "off"}}, 0,
+                       "Controls oil slicks left on track after engine failures. Fair keeps oil slicks and makes AI cars "
+                       "also lose tyre grip when driving over oil. Off prevents oil slicks from spawning while keeping "
+                       "engine smoke and retirements intact."));
     v.push_back(choice(AI, "On-track MFD", "F1CE_ONTRACK_MFD",
                        {{"Off (original)", nullptr},
                         {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", "1"},
@@ -267,6 +300,13 @@ std::vector<Option> make_options() {
                        "Up/Down selects the row, Left/Right adjusts live, auto-hides after 5 s. "
                        "Quick D-Pad: 1-tap pit tyres (Up=SOFT, Down=HARD, Left=INTER, Right=WET). "
                        "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));
+    v.push_back(choice(AI, "Engine telemetry (MFD)", "F1CE_ENGINE_HUD",
+                       {{"Off", nullptr},
+                        {"Status (OK / Warning)", "status"},
+                        {"Debug (% to failure)", "debug"}}, 0,
+                       "Optional engine status line in the on-track MFD footer. Status shows OK / WARN 75% / BLOWN "
+                       "without spoiling rolled failures. Debug shows exact % remaining to the rolled failure distance "
+                       "for testing mechanical reliability."));
 
     // ---------------------------------------------------------------- Launcher (the theme button of the top band)
     v.push_back(choice(TOP_BAND, "Theme", "theme", {{"Light", nullptr}, {"Dark", "dark"}}, 0,

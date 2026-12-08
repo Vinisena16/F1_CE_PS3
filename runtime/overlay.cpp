@@ -827,6 +827,100 @@ void draw_fps(ImDrawList* dl, float W, float H) {
     f1_shadow_text(dl, F.medium, sz_ms, ImVec2(x0 + tag_w + num_w + (ms_w - mw) * 0.5f, y0 + 5 * S), IM_COL32(228, 232, 240, 255), ms, S);
 }
 
+// ------------------------------------------------------------------ Digital Speedometer pill (F1CE_SHOW_SPEED)
+// 0 = off, 1 = km/h, 2 = mph
+int speed_mode() {
+    static const int mode = [] {
+        const char* e = getenv("F1CE_SHOW_SPEED");
+        if (!e || !*e) return 0;
+        std::string s(e);
+        for (char& ch : s) ch = (char)tolower((unsigned char)ch);
+        if (s == "0" || s == "off" || s == "false" || s == "no") return 0;
+        if (s == "2" || s == "mph") return 2;
+        return 1; // "1", "kmh", "kph", "on", "true"
+    }();
+    return mode;
+}
+
+struct SpeedState {
+    bool visible = false;
+    int value = 0;
+};
+SpeedState g_speed;
+
+void update_speed(u64 now) {
+    SpeedState cur{};
+    if (speed_mode() == 0 || g_bar_active.load()) {
+        g_speed = cur;
+        return;
+    }
+    if (!mem::readable(0x100DB3B8, 4) || !mem::readable(0x10041BA8, 4)) {
+        g_speed = cur;
+        return;
+    }
+    const u32 tl = ld32(0x100DB3B8);
+    if (!tl || !mem::readable(tl + 0x1AC8, 11 * 12)) {
+        g_speed = cur;
+        return;
+    }
+    const float dt = std::bit_cast<float>(ld32(0x10041BA8));
+    if (!(dt > 0.005f && dt < 0.05f)) {
+        g_speed = cur;
+        return;
+    }
+    for (int t = 0; t < 11; t++) {
+        for (int s = 0; s < 2; s++) {
+            const u32 car = ld32(tl + 0x1AC8 + (u32)(t * 12 + s * 4));
+            if (!car || !mem::readable(car + 0x70, 4)) continue;
+            bool is_human = (ld32(car + 0x64) & 2u) != 0;
+            if (!is_human) {
+                const u32 slot = ld32(car + 0x6C);
+                if (slot < 22 && mem::readable(tl + 0x1A5C + 4 * slot, 4) && ld32(tl + 0x1A5C + 4 * slot) == 0)
+                    is_human = true;
+            }
+            if (!is_human) continue;
+            if ((ld32(car + 0x68) & 0x0C000000u) != 0) break; // finished or DNF
+            const u32 phys = mem::readable(car + 28, 4) ? ld32(car + 28) : 0;
+            if (!phys || !mem::readable(phys + 0x3C0, 4)) break;
+            const float spd_ms = std::bit_cast<float>(ld32(phys + 0x3C0));
+            if (!std::isfinite(spd_ms) || spd_ms < -5.0f || spd_ms > 160.0f) break;
+            const float scale = (speed_mode() == 2) ? 2.2369363f : 3.6f;
+            cur.visible = true;
+            cur.value = std::max(0, (int)std::lround(std::fabs(spd_ms) * scale));
+            g_speed = cur;
+            return;
+        }
+    }
+    (void)now;
+    g_speed = cur;
+}
+
+void draw_speed(ImDrawList* dl, float W, float H) {
+    if (!g_speed.visible) return;
+    const float S = std::min(W / 1280.0f, H / 720.0f);
+    char num[16];
+    snprintf(num, sizeof(num), "%d", g_speed.value);
+    const char* unit = (speed_mode() == 2) ? "mph" : "Km/h";
+
+    const float sz_num = 34 * S, sz_unit = 12 * S;
+    const float pad_l = 10 * S, pad_r = 8 * S, gap = 3 * S;
+    const float num_w = std::max(text_w(F.medium, sz_num, "388"), 64 * S);
+    const float unit_w = text_w(F.medium, sz_unit, unit);
+    const float bw = pad_l + num_w + gap + unit_w + pad_r;
+    const float bh = 56 * S;
+    // Align flush with the native bottom-right tachometer speed bar (2.5 px gap)
+    const float x1 = W - 250 * S, x0 = x1 - bw;
+    const float y1 = H - 36 * S, y0 = y1 - bh;
+
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(18, 18, 20, 118), 0.0f);
+
+    const float nw = text_w(F.medium, sz_num, num);
+    f1_shadow_text(dl, F.medium, sz_num, ImVec2(x0 + pad_l + num_w - nw, y0 + 11.0f * S),
+                   IM_COL32(236, 238, 242, 245), num, S);
+    f1_shadow_text(dl, F.medium, sz_unit, ImVec2(x0 + pad_l + num_w + gap, y0 + 30.0f * S),
+                   IM_COL32(215, 218, 224, 235), unit, S);
+}
+
 // the top of the right-hand stack (Fastest Lap pill, MFD) at 1280x720: under the game's lap timer, or under a TV logo there
 float g_right_top = 92;
 
@@ -1524,7 +1618,10 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     bool tv_on = tv_logo_name() && tv_logo_live(now) && !cover_on;
     if (tv_on && !g_tv.tried) tv_logo_load();
     tv_on = tv_on && !g_tv.src.empty();
-    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on)
+    const bool speed_en = speed_mode() != 0;
+    if (speed_en) update_speed(now);
+    const bool speed_on = speed_en && g_speed.visible;
+    if (!g_open.load() && !g_bar_active.load() && !fps_on && !lap_on && !speed_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on)
         return false;
     std::lock_guard lk(g_m);
     static bool inited = false;
@@ -1540,7 +1637,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         bar_mouse((float)win_w, (float)win_h);
         show_bar = bar_visible((float)win_w, (float)win_h);
     }
-    if (!dialog && !show_bar && !fps_on && !lap_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on) return false;
+    if (!dialog && !show_bar && !fps_on && !lap_on && !speed_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on) return false;
     if (!inited) { imgui_init(); inited = true; }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_w, (float)win_h);
@@ -1554,6 +1651,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     if (dialog) draw(dl, (float)win_w, (float)win_h);
     else if (show_bar) draw_bar(dl, (float)win_w, (float)win_h);
     if (fps_on) draw_fps(dl, (float)win_w, (float)win_h);
+    if (speed_on && !dialog) draw_speed(dl, (float)win_w, (float)win_h);
     if (lap_on && !dialog) draw_laptimes(dl, (float)win_w, (float)win_h);
     if (mfd_on && !dialog) draw_mfd(dl, (float)win_w, (float)win_h, now, lap_on);
     if (pen_on && !dialog) draw_penalty_banner(dl, (float)win_w, (float)win_h);

@@ -73,7 +73,7 @@ float ldf(u32 ea) { return std::bit_cast<float>(ld32(ea)); }
 void stf(u32 ea, float v) { st32(ea, std::bit_cast<u32>(v)); }
 
 enum class PenaltyMode { original, drivethrough, strict, warnings };
-enum class ReliabilityMode { original, realistic, high };
+enum class ReliabilityMode { original, realistic, realistic_full, high };
 
 PenaltyMode penalty_mode() {
     static const PenaltyMode mode = [] {
@@ -98,6 +98,8 @@ ReliabilityMode reliability_mode() {
         for (char& ch : s) ch = (char)tolower((unsigned char)ch);
         if (s == "0" || s == "off" || s == "original") return ReliabilityMode::original;
         if (s == "1" || s == "realistic" || s == "player") return ReliabilityMode::realistic;
+        if (s == "realistic_full" || s == "realistic_all" || s == "realistic_noprotect" || s == "unprotected")
+            return ReliabilityMode::realistic_full;
         if (s == "2" || s == "high" || s == "dramatic") return ReliabilityMode::high;
         return ReliabilityMode::original;
     }();
@@ -449,10 +451,14 @@ void on_offence(u32 car, u32 tick, bool retail_severe_cut) {
     bool severe = retail_severe_cut;
     int entry_pos = 0;
 
+    bool has_excursion = false;
     if (g_ps.off_track) {
         const float actual_s = (tick > g_ps.off_entry_tick) ? ((float)(tick - g_ps.off_entry_tick) / hz) : 0.0f;
         const float exp_s = expected_segment_time(g_ps.off_entry_progress, car_lap_progress(car));
-        if (exp_s > 0.0f && actual_s > 0.05f) gain_s = std::clamp(exp_s - actual_s, -5.0f, 10.0f);
+        if (exp_s > 0.0f && actual_s > 0.05f) {
+            gain_s = std::clamp(exp_s - actual_s, -5.0f, 10.0f);
+            has_excursion = true;
+        }
         const int cur_pos = car_race_pos(car);
         pos_gained = (g_ps.off_entry_pos > 0 && cur_pos > 0 && cur_pos < g_ps.off_entry_pos);
         severe = severe || g_ps.off_severe_cut;
@@ -463,6 +469,15 @@ void on_offence(u32 car, u32 tick, bool retail_severe_cut) {
         pos_gained = g_ps.last_exc_pos_gained;
         severe = severe || g_ps.last_exc_severe;
         entry_pos = g_ps.last_exc_entry_pos;
+        has_excursion = true;
+    }
+
+    // Running wide without cutting a chicane, gaining a position, or gaining time
+    // (e.g. running wide at France T5 and losing >= 0.15s) should not cost a Steward Warning.
+    if (has_excursion && !pos_gained && !severe && !g_ps.gb_active && gain_s <= -0.15f) {
+        LOG_I("penalty: off-track excursion on lap %d with no advantage (gain %+.2fs) -> no warning",
+              cur_lap, gain_s);
+        return;
     }
 
     const bool blatant_shortcut = (gain_s >= 0.45f) || pos_gained || (severe && gain_s >= 0.25f);
@@ -678,7 +693,8 @@ bool penalty_pitbox_hook(PPUContext& c) {
 void reliability_grid_start(u32 tl) {
     blown_engine_car.store(0);
     career_engine_dnf.store(false);
-    if (reliability_mode() != ReliabilityMode::realistic) return;
+    const ReliabilityMode rmode = reliability_mode();
+    if (rmode != ReliabilityMode::realistic && rmode != ReliabilityMode::realistic_full) return;
     grid = {};
     grid_track = 0;
     if (!tl || !mem::readable(tl + 0x1AC8, 11 * 12) || !(ld64(tl + 2056) & (1ull << 61))) return;
@@ -752,7 +768,8 @@ bool opening_laps_failure_hook(PPUContext& c) {
     const u32 phys = (u32)c.r[3];
     if (!phys || !mem::readable(phys + 4444, 4)) return false;
     const u32 car = ld32(phys + 4444);
-    if (reliability_mode() == ReliabilityMode::realistic) {
+    const ReliabilityMode rmode = reliability_mode();
+    if (rmode == ReliabilityMode::realistic || rmode == ReliabilityMode::realistic_full) {
         const u32 tl = ld32(0x100DB3B8);
         if (!tl || tl != grid_track || !(ld64(tl + 2056) & (1ull << 61)) ||
             !car || !mem::readable(car, 0x70)) return false;
@@ -760,12 +777,24 @@ bool opening_laps_failure_hook(PPUContext& c) {
         if (slot >= grid.size() || grid[slot].entity != car) return false;
         auto& plan = grid[slot].plan;
         const u32 laps = race_total_laps();
-        if (plan.fault == reliability2006::Fault::none || laps <= 2 || laps > 150 ||
+        const bool protect_opening = (rmode == ReliabilityMode::realistic);
+        if (plan.fault == reliability2006::Fault::none ||
+            (protect_opening ? laps <= 2 : laps < 1) || laps > 150 ||
             (ld32(car + 104) & 0x0C000000u)) return true;
-        const double distance = ldf(phys + 4032);
+        const double odo_raw = ldf(phys + 4032);
+        const double odo = (std::isfinite(odo_raw) && odo_raw >= 0.0) ? odo_raw : 0.0;
         const double lap_length = track_length_m();
-        if (!(distance >= lap_length * (2.0 + plan.fraction * (laps - 2))) ||
-            (s16)ld16(car + 0x5C) < 2) return true;
+        // Native Career Resume resets phys + 4032 (physics odometer) to 0 while restoring
+        // completed laps (car + 0x5C) and lap progress (car + 0x54). Use the larger of the
+        // two so scheduled mechanical failures still fire on their exact target lap after Resume.
+        const int cur_lap = std::max(0, (int)(s16)ld16(car + 0x5C));
+        const double lap_distance = ((double)cur_lap + (double)car_lap_progress(car)) * lap_length;
+        const double distance = std::max(odo, lap_distance);
+        const double trigger_m = protect_opening
+            ? lap_length * (2.0 + plan.fraction * (laps - 2))
+            : lap_length * (plan.fraction * laps);
+        if (!(distance >= trigger_m) ||
+            (protect_opening && (s16)ld16(car + 0x5C) < 2)) return true;
         // Expose only the selected distance to the native component tick. Its
         // side effects (power loss, gear lock, suspension damage) stay native.
         u32 field = 4060, damage_bit = 2;
@@ -776,8 +805,11 @@ bool opening_laps_failure_hook(PPUContext& c) {
             field = 4068; damage_bit = 0x20000000; component = "suspension";
         }
         if (!sub_0010E54C) return false;
+        // sub_0010E54C compares ldf(phys + 4032) against ldf(phys + field), so base the
+        // threshold on the live odometer (not lap_distance) so it fires immediately after Resume.
+        const float fire_at = float(odo - 1.0);
         for (u32 off : {4052u, 4056u, 4060u, 4068u, 4072u})
-            stf(phys + off, off == field ? float(distance - 1.0) : 1.0e30f);
+            stf(phys + off, off == field ? fire_at : 1.0e30f);
         dispatching = true;
         sub_0010E54C(c);
         dispatching = false;

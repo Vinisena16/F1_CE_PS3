@@ -179,8 +179,8 @@ void sub_001177F4(PPUContext& __restrict c);
 // re-run the same physics with the same setting.
 bool suspension_hook(PPUContext& c) {
     static thread_local bool inside = false;
-    if (inside || !kerb_mode()) return false;
     const u32 car = (u32)c.r[3];
+    if (inside || !kerb_mode() || !human(car)) return false;
     u32 orig[4], mine[4];
     for (int w = 0; w < 4; w++) {
         orig[w] = ld32(car + 0x340 + 4 * w);

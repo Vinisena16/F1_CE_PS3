@@ -143,6 +143,20 @@ Combo g_combos[] = {
      {{L"Original", nullptr}, {L"Balanced (Melbourne/Suzuka)", L"balanced"}, {L"Fast", L"fast"}}, 0, GAME,
      L"Balances weak AI circuits (Magny-Cours, Bahrain, Hungary, Nürburgring, etc.) up to the Melbourne and Suzuka "
      L"benchmark by lifting under-baked corner speeds at track load. Fast: raises cornering pace on all circuits."},
+    {L"AI pace scale", L"F1CE_AI_PACE_SCALE",
+     {{L"95% (-5% slower)", L"0.95"},
+      {L"96% (-4%)", L"0.96"},
+      {L"97% (-3%)", L"0.97"},
+      {L"98% (-2%)", L"0.98"},
+      {L"99% (-1%)", L"0.99"},
+      {L"100% (Default)", nullptr},
+      {L"101% (+1%)", L"1.01"},
+      {L"102% (+2%)", L"1.02"},
+      {L"103% (+3%)", L"1.03"},
+      {L"104% (+4%)", L"1.04"},
+      {L"105% (+5% faster)", L"1.05"}}, 5, GAME,
+     L"Fine-tunes AI cornering speed and simulated practice/qualifying times by a fixed percentage on top of Original, "
+     L"Balanced, or Fast AI pace. 100% leaves the selected pace mode unchanged."},
     {L"AI wet pace", L"F1CE_AI_WET_DROP",
      {{L"Original (PS3, -17%)", nullptr},
       {L"Realistic (-20%)", L"0.20"},
@@ -154,6 +168,12 @@ Combo g_combos[] = {
      {{L"Original", nullptr}, {L"Realistic variety (1/2/3-stop)", L"1"}}, 0, GAME,
      L"Mixes 1-stop, 2-stop and 3-stop AI strategies across the grid in 50%/75%/100% races (in the original game, "
      L"100% races skip the strategy randomiser and give every AI team the same stop count)."},
+    {L"AI pit stop speed", L"F1CE_AI_PIT_SPEED",
+     {{L"Original (PS3)", nullptr},
+      {L"Faster (-0.7s)", L"0.7"},
+      {L"Fast (-1.0s)", L"1.0"}}, 0, GAME,
+     L"Shortens AI pit-box stop durations by 0.7 s or 1.0 s so AI pit stops stay competitive against fast human "
+     L"interactive pit stops. Leaves the player's pit stop untouched."},
     {L"Tyre wear", L"F1CE_TYRE_WEAR",
      {{L"Original", nullptr},
       {L"Mild (1.5x + grip drop)", L"1.5"},
@@ -189,10 +209,17 @@ Combo g_combos[] = {
      L"Time anti-exploit on blatant shortcuts, pit-lane pass-through within 3 laps, or Black Flag DQ)."},
     {L"Mechanical failures", L"F1CE_RELIABILITY",
      {{L"Original (PS3)", nullptr},
-      {L"Realistic (2006 teams)", L"realistic"},
+      {L"Realistic (2006 teams, 2-lap protection)", L"realistic"},
+      {L"Realistic (2006 teams, no lap protection)", L"realistic_full"},
       {L"High (dramatic)", L"high"}}, 0, GAME,
-     L"Realistic gives player and AI one team-based failure draw per race, after two protected laps. "
-     L"High increases native component failure rates."},
+     L"Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
+     L"or eligible from lap 1 with no lap protection). High increases native component failure rates."},
+    {L"Oil stains", L"F1CE_OIL_STAINS",
+     {{L"Original (PS3)", nullptr},
+      {L"Fair (AI also loses grip)", L"fair"},
+      {L"Off (no oil on track)", L"off"}}, 0, GAME,
+     L"Controls oil slicks left on track after engine failures. Fair makes AI cars also lose tyre grip on oil. "
+     L"Off prevents oil slicks from spawning while keeping engine smoke and retirements intact."},
     {L"On-track MFD", L"F1CE_ONTRACK_MFD",
      {{L"Off (original)", nullptr},
       {L"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", L"1"},
@@ -201,6 +228,17 @@ Combo g_combos[] = {
      L"On-track MFD while driving (menus/pause stay normal). Integrated MFD: 1st D-Pad tap opens the 5-row Car MFD "
      L"(Pit Tyre, Brake Bias, TC, ABS, Fuel), Up/Down selects, Left/Right adjusts. Quick D-Pad: 1-tap pit tyres. "
      L"Keyboard: F5 tyres, F6 TC, F7 ABS."},
+    {L"Engine telemetry (MFD)", L"F1CE_ENGINE_HUD",
+     {{L"Off", nullptr},
+      {L"Status (OK / Warning)", L"status"},
+      {L"Debug (% to failure)", L"debug"}}, 0, GAME,
+     L"Optional engine status line in the MFD footer. Status shows OK / WARN 75% / BLOWN without spoiling failures. "
+     L"Debug shows % remaining to the rolled failure distance for testing mechanical reliability."},
+    {L"Digital speedometer", L"F1CE_SHOW_SPEED",
+     {{L"Off", nullptr},
+      {L"km/h", L"kmh"},
+      {L"mph", L"mph"}}, 0, FRAMERATE,
+     L"Shows a clean digital speed readout next to the bottom-right tachometer while driving."},
     // in-game cameras (runtime/hle_camera.cpp): the second TV pod camera of the view cycle as a broadcast T-cam, and
     // the right stick turning the chase cameras
     {L"Onboard TV camera", L"F1CE_TVCAM",
