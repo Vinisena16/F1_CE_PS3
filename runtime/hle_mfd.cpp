@@ -213,7 +213,6 @@ struct MfdStateLocal {
     NextTyre next_tyre = NextTyre::Auto;
     int next_fuel_percent = 0; // 0=AUTO, otherwise target total tank level after service.
     bool interactive_fuel_active = false;
-    float interactive_fuel_target = 0.0f;
     float fuel_ref_kg = 0.0f;
     float fuel_ref_odo = 0.0f;
     float fuel_kg_per_lap = 0.0f;
@@ -352,7 +351,6 @@ void reset_mfd_session(u32 tl, u32 car) {
     g_mfd.next_tyre = NextTyre::Auto;
     g_mfd.next_fuel_percent = 0;
     g_mfd.interactive_fuel_active = false;
-    g_mfd.interactive_fuel_target = 0.0f;
     g_mfd.fuel_ref_kg = 0.0f;
     g_mfd.fuel_ref_odo = 0.0f;
     g_mfd.fuel_kg_per_lap = 0.0f;
@@ -737,21 +735,14 @@ void mfd_pad_filter(host::PadState& s) {
     const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
     const bool finished_or_dnf = ((c104 & 0x0C000000u) != 0) || ((f0 & 0x8000u) != 0);
 
-    // Finalize interactive pit-stop MFD fuel target on pit-box exit (if player asked for more fuel
-    // than the native interactive hose duration pumped) and track live fuel burn per lap on track.
+    // Reset interactive pit-fuel state on pit-box exit (keep whatever the hose actually pumped)
+    // and track live fuel burn per lap on track.
     if (phys && mem::readable(phys + 4220, 4)) {
         const float cur_fuel = ldf(phys + 2408);
         const float cap_fuel = ldf(phys + 4220);
         if (g_mfd.interactive_fuel_active && (pit_state == 5 || pit_state == 0)) {
-            if (std::isfinite(cur_fuel) && std::isfinite(cap_fuel) && cap_fuel > 0.0f &&
-                g_mfd.interactive_fuel_target > cur_fuel && g_mfd.interactive_fuel_target <= cap_fuel) {
-                stf(phys + 2408, g_mfd.interactive_fuel_target);
-                LOG_I("mfd: interactive pit fuel topped up -> %.2f / %.2f kg (%d%%)",
-                      g_mfd.interactive_fuel_target, cap_fuel, g_mfd.next_fuel_percent);
-            } else {
-                LOG_I("mfd: interactive pit fuel finalized -> %.2f / %.2f kg (%d%%)",
-                      cur_fuel, cap_fuel, g_mfd.next_fuel_percent);
-            }
+            LOG_I("mfd: interactive pit fuel finalized -> %.2f / %.2f kg (target %d%%)",
+                  cur_fuel, cap_fuel, g_mfd.next_fuel_percent);
             g_mfd.interactive_fuel_active = false;
             g_mfd.fuel_ref_kg = 0.0f;
         }
@@ -1010,7 +1001,6 @@ bool pit_fuel_hook(PPUContext& c) {
                   target, capacity, g_mfd.next_fuel_percent);
         }
         g_mfd.interactive_fuel_active = true;
-        g_mfd.interactive_fuel_target = target;
         const float req = (float)c.f[1].d;
         // Stop pumping once tank reaches MFD target (never drains existing fuel).
         c.f[1].d = std::min(req, std::max(current, target));
