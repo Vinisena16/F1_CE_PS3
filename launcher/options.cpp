@@ -179,6 +179,11 @@ std::vector<Option> make_options() {
     v.push_back(toggle(MODS, "Show fastest lap", "F1CE_SHOW_LAPTIMES",
                        "Shows live AI Fastest Lap vs your best lap and delta during sessions (also logs improvements "
                        "to f1ce_recomp.log). Press F4 in-game to toggle it."));
+    v.push_back(choice(MODS, "Digital speedometer", "F1CE_SHOW_SPEED",
+                       {{"Off", nullptr},
+                        {"km/h", "kmh"},
+                        {"mph", "mph"}}, 0,
+                       "Shows a clean digital speed readout next to the bottom-right tachometer while driving."));
     v.push_back(header(MODS, "Replay"));
     {
         Option o = choice(MODS, "Advanced replay mode", "F1CE_REPLAY_DIRECTOR", {{"Off (original)", nullptr}, {"On", "1"}}, 0,

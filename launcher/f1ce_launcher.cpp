@@ -234,6 +234,11 @@ Combo g_combos[] = {
       {L"Debug (% to failure)", L"debug"}}, 0, GAME,
      L"Optional engine status line in the MFD footer. Status shows OK / WARN 75% / BLOWN without spoiling failures. "
      L"Debug shows % remaining to the rolled failure distance for testing mechanical reliability."},
+    {L"Digital speedometer", L"F1CE_SHOW_SPEED",
+     {{L"Off", nullptr},
+      {L"km/h", L"kmh"},
+      {L"mph", L"mph"}}, 0, FRAMERATE,
+     L"Shows a clean digital speed readout next to the bottom-right tachometer while driving."},
     // in-game cameras (runtime/hle_camera.cpp): the second TV pod camera of the view cycle as a broadcast T-cam, and
     // the right stick turning the chase cameras
     {L"Onboard TV camera", L"F1CE_TVCAM",
