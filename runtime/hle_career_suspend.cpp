@@ -57,6 +57,7 @@ __attribute__((weak)) void sub_00253BB0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0028EB78(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0029064C(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00268840(PPUContext& __restrict c);
+__attribute__((weak)) void sub_002AFC68(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00072BC0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000759F0(PPUContext& __restrict c);
 
@@ -501,7 +502,23 @@ bool career_resume_loop_hook(PPUContext& c) {
             if (sub_0029064C) sub_0029064C(post);
             const u32 arg_268840_ea = (u32)(c.r[2] + (u64)(s64)-12696);
             if (sub_00268840 && mem::readable(arg_268840_ea, 4)) {
-                post.r[3] = ld32(arg_268840_ea);
+                const u32 post_queue = ld32(arg_268840_ea);
+                const u32 q_before = (post_queue && mem::readable(post_queue + 8, 4)) ? ld32(post_queue + 8) : 0;
+                // The post-race callback queue (*(TOC-12696)) is in-memory only and NOT serialized
+                // inside Career's 0x6800 blob (stock PS3 never saved mid-race). If the player closed
+                // the game and restarted before resuming, this queue is empty and sub_00268840 would
+                // skip all GP post-race commits (race count, finish count, standings, team emails).
+                // Re-queue the 4 native GP post-race handlers via sub_002AFC68 when empty.
+                if (q_before == 0 && sub_002AFC68) {
+                    PPUContext rq = c;
+                    sub_002AFC68(rq);
+                    const u32 q_after = (post_queue && mem::readable(post_queue + 8, 4)) ? ld32(post_queue + 8) : 0;
+                    LOG_I("career_suspend: post_race_queue was empty after restart — re-queued GP post-race handlers (%u -> %u)",
+                          q_before, q_after);
+                } else {
+                    LOG_I("career_suspend: draining %u native post_race_queue handler(s)", q_before);
+                }
+                post.r[3] = post_queue;
                 sub_00268840(post);
             }
             // Register all 12 Career Lua libraries (inbox, calendar, contract, stats, etc.)
