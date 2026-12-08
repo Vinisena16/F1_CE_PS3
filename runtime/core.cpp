@@ -595,6 +595,7 @@ u64 ppu_timebase() {  // 79.8 MHz
 }
 
 // ------------------------------------------------------------------ memory
+void spurs_fault_report();   // hle_spurs.cpp: the SPU state when the faulting thread is an SPU worker
 namespace mem {
 static std::mutex g_mem_mutex;
 static u32 g_heap_top = MAIN_HEAP;
@@ -687,17 +688,21 @@ static LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
     u8* addr = (u8*)rec->ExceptionInformation[1];
     // host code offset relative to the image base, to look up in f1ce.map
     unsigned long long rip_off = ep->ContextRecord->Rip - (unsigned long long)GetModuleHandleW(nullptr);
-    if (addr >= g_base && addr < g_base + 0x100010000ull)
+    if (addr >= g_base && addr < g_base + 0x100010000ull) {
+        spurs_fault_report();
         fatal("guest memory fault: %s at guest address %08llx (host rip = image+0x%llx)",
               rec->ExceptionInformation[0] ? "write" : "read", (unsigned long long)(addr - g_base), rip_off);
+    }
     fatal("host access violation at %p (rip=%p)", (void*)addr, (void*)ep->ContextRecord->Rip);
 }
 static void install_fault_handler() { AddVectoredExceptionHandler(1, fault_handler); }
 #else
 static void fault_handler(int, siginfo_t* si, void*) {
     u8* addr = (u8*)si->si_addr;
-    if (addr >= g_base && addr < g_base + 0x100010000ull)
+    if (addr >= g_base && addr < g_base + 0x100010000ull) {
+        spurs_fault_report();
         fatal("guest memory fault at guest address %08llx", (unsigned long long)(addr - g_base));
+    }
     fatal("host segmentation fault at %p", (void*)addr);
 }
 static void install_fault_handler() {

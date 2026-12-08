@@ -98,6 +98,7 @@ const bool g_spu_num_mode = !(getenv("F1CE_SPU_NUM") && atoi(getenv("F1CE_SPU_NU
 SPUThread* g_spu_by_wkl[16] = {};
 std::atomic<u32> g_ready_calls[16];
 SPUThread* g_worker_spu[8] = {};   // diagnostics
+thread_local int t_worker = -1;    // this host thread's SPU worker (the fault report)
 std::atomic<u64> g_task_interp{0};  // instructions the SPURS tasks ran in the interpreter (summed when each task ends)
 std::atomic<u64> g_task_runs{0}, g_task_usec{0};   // SPURS task runs and their time (SPURS report)
 std::atomic<u64> g_worker_since[8];   // diagnostics: when each SPU worker's current workload run started (0 = none)
@@ -370,6 +371,7 @@ void spu_worker(u32 num) {
     spu->id = num;
     spu->name = "spurs" + std::to_string(num);
     g_worker_spu[num & 7] = spu.get();
+    t_worker = (int)(num & 7);
     u32 idle_streak = 0;
     u64 idle_since = 0;
     LineWait idle_lw;
@@ -618,6 +620,24 @@ void spu_worker(u32 num) {
 // Watchdog (core.cpp): what each SPU worker runs and the scheduler's view of every workload (racy, diagnostics only).
 // The SPURS report above is printed only when a run ends, so a freeze with every worker idle or stuck shows nothing.
 SPUThread* spurs_worker_spu(u32 k) { return k < 8 ? g_worker_spu[k] : nullptr; }   // diagnostics (hle_joblist.cpp)
+// fault handler (core.cpp): a guest memory fault on an SPU worker thread (a DMA from a bad EA, 0.6.1 Monza crash
+// 2026-12-08) logged only the host rip; the worker's workload, MFC registers, GPRs and local store name the job
+void spurs_fault_report() {
+    if (t_worker < 0) return;
+    const u32 k = (u32)t_worker;
+    SPUThread* t = g_worker_spu[k];
+    if (!t) return;
+    LOG_E("fault on spu%u in wkl %d: pc=%05x instructions=%llu | last MFC lsa=%05x ea=%08x size=%x tag=%u", k,
+          g_worker_wid[k].load(), t->pc, (unsigned long long)t->instructions, t->mfc_lsa, t->mfc_eal, t->mfc_size,
+          t->mfc_tag);
+    for (int r = 0; r < 128; r += 4)
+        LOG_E("  r%-3d %08x  r%-3d %08x  r%-3d %08x  r%-3d %08x", r, t->gpr[r].w[3], r + 1, t->gpr[r + 1].w[3], r + 2,
+              t->gpr[r + 2].w[3], r + 3, t->gpr[r + 3].w[3]);
+    geom_hle_dump();
+    char name[32];
+    snprintf(name, sizeof(name), "spu_crash_w%u.ls", k);
+    if (FILE* f = fopen(name, "wb")) { fwrite(t->ls, 1, 0x40000, f); fclose(f); }
+}
 // SPU workers inside the workload whose argument is the job queue `q` (spu_pm.cpp: the job waits)
 u32 spurs_workers_on_queue(u32 q) {
     for (u32 i = 0; i < 16; i++) {
