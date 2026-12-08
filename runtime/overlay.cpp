@@ -900,24 +900,25 @@ void draw_speed(ImDrawList* dl, float W, float H) {
     const float S = std::min(W / 1280.0f, H / 720.0f);
     char num[16];
     snprintf(num, sizeof(num), "%d", g_speed.value);
-    const char* unit = (speed_mode() == 2) ? "mph" : "km/h";
+    const char* unit = (speed_mode() == 2) ? "mph" : "Km/h";
 
-    const float sz_num = 28 * S, sz_unit = 13 * S;
-    const float pad_x = 10 * S, gap = 5 * S;
-    const float num_w = std::max(text_w(F.medium, sz_num, "388"), 54 * S);
+    const float sz_num = 34 * S, sz_unit = 12 * S;
+    const float pad_l = 10 * S, pad_r = 8 * S, gap = 3 * S;
+    const float num_w = std::max(text_w(F.medium, sz_num, "388"), 64 * S);
     const float unit_w = text_w(F.medium, sz_unit, unit);
-    const float bw = pad_x + num_w + gap + unit_w + pad_x;
-    const float bh = 34 * S;
-    // Place right next to the left edge of the native bottom-right tachometer dial
-    const float x1 = W - 242 * S, x0 = x1 - bw;
-    const float y1 = H - 40 * S, y0 = y1 - bh;
+    const float bw = pad_l + num_w + gap + unit_w + pad_r;
+    const float bh = 56 * S;
+    // Align flush with the native bottom-right tachometer speed bar (2.5 px gap)
+    const float x1 = W - 250 * S, x0 = x1 - bw;
+    const float y1 = H - 36 * S, y0 = y1 - bh;
 
-    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(12, 14, 18, 145), 5.0f * S);
-    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(255, 255, 255, 42), 5.0f * S, 0, 1.0f);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(18, 18, 20, 118), 0.0f);
 
     const float nw = text_w(F.medium, sz_num, num);
-    f1_shadow_text(dl, F.medium, sz_num, ImVec2(x0 + pad_x + num_w - nw, y0 + 2.5f * S), WHITE, num, S);
-    f1_shadow_text(dl, F.medium, sz_unit, ImVec2(x0 + pad_x + num_w + gap, y0 + 13.5f * S), IM_COL32(220, 224, 232, 235), unit, S);
+    f1_shadow_text(dl, F.medium, sz_num, ImVec2(x0 + pad_l + num_w - nw, y0 + 11.0f * S),
+                   IM_COL32(236, 238, 242, 245), num, S);
+    f1_shadow_text(dl, F.medium, sz_unit, ImVec2(x0 + pad_l + num_w + gap, y0 + 30.0f * S),
+                   IM_COL32(215, 218, 224, 235), unit, S);
 }
 
 // the top of the right-hand stack (Fastest Lap pill, MFD) at 1280x720: under the game's lap timer, or under a TV logo there
