@@ -8,7 +8,7 @@
 
 <a href="https://github.com/mauricristiano95-hub/F1_CE_PS3/releases/latest"><img src="https://img.shields.io/github/v/release/mauricristiano95-hub/F1_CE_PS3?style=for-the-badge&label=Download&color=2b2b2b" alt="Download the latest release"></a>
 <a href="https://github.com/mauricristiano95-hub/F1_CE_PS3/releases"><img src="https://img.shields.io/github/downloads/mauricristiano95-hub/F1_CE_PS3/total?style=for-the-badge&color=2b2b2b" alt="Downloads"></a>
-<a href="https://discord.gg/Ctr4k6HQ9"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
+<a href="https://discord.gg/e5p5KWhMS"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 
 </div>
 
