@@ -65,7 +65,7 @@ bool op40(SPUThread& s) {
             float x;
             u32 b = be32(s.ls + nrm + 16 * v + 4 * c);
             memcpy(&x, &b, 4);
-            x = std::fmaf(x, 1.0f, 0.0f);   // (-0 -> +0; denormals are flushed by the thread's FTZ / DAZ)
+            x = fma_f32(x, 1.0f, 0.0f);   // (-0 -> +0; denormals are flushed by the thread's FTZ / DAZ)
             if (x != x) x = 3.40282347e38f;
             memcpy(&b, &x, 4);
             const u32 top4 = (b >> 27) & 15;
@@ -97,9 +97,9 @@ bool op40(SPUThread& s) {
 thread_local u32 t_skip_pos = 0, t_skip_nrm = 0, t_skip_n = 0;   // the check: w words not compared
 inline __m128 sat4(__m128 x) { return _mm_max_ps(_mm_min_ps(x, _mm_set1_ps(FLT_MAX)), _mm_set1_ps(-FLT_MAX)); }
 inline __m128 vfm(__m128 a, __m128 b) { return sat4(_mm_mul_ps(a, b)); }
-inline __m128 vfma(__m128 a, __m128 b, __m128 c) { return sat4(_mm_fmadd_ps(a, b, c)); }
-inline __m128 vfms(__m128 a, __m128 b, __m128 c) { return sat4(_mm_fmsub_ps(a, b, c)); }    // a b - c
-inline __m128 vfnms(__m128 a, __m128 b, __m128 c) { return sat4(_mm_fnmadd_ps(a, b, c)); }  // c - a b
+inline __m128 vfma(__m128 a, __m128 b, __m128 c) { return sat4(fma_ps_ftz(a, b, c)); }
+inline __m128 vfms(__m128 a, __m128 b, __m128 c) { return sat4(fms_ps_ftz(a, b, c)); }    // a b - c
+inline __m128 vfnms(__m128 a, __m128 b, __m128 c) { return sat4(fnma_ps_ftz(a, b, c)); }  // c - a b
 inline __m128 ldq(const u8* p) {   // big-endian quad
     const __m128i v = _mm_loadu_si128((const __m128i*)p);
     return _mm_castsi128_ps(_mm_shuffle_epi8(v, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)));
@@ -334,7 +334,7 @@ bool op23(SPUThread& s) {
     copyq(s, buf[1], set1 + h[3], A4);
     copyq(s, buf[2], set1 + h[5], A6);
     for (u32 i = 0; i < r83[0]; i++) {   // the weights: bytes to floats (0xC180: csflt, fma(x, 1 / 255, 0))
-        const float w = std::fmaf((float)s.ls[(set1 + h[7] + i) & 0x3FFFF], u2f_(0x3B808081), 0.0f);
+        const float w = fma_f32((float)s.ls[(set1 + h[7] + i) & 0x3FFFF], u2f_(0x3B808081), 0.0f);
         s.ls32(buf[3] + 4 * i, f2u_(w));
     }
     return true;

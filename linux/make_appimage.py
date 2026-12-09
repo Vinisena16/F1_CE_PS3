@@ -3,7 +3,8 @@
 
     python linux/make_appimage.py [--exe build-linux/f1ce] [--out out/F1CE-x86_64.AppImage]
 
-AppDir: AppRun (linux/AppRun, the start script), the .desktop file and icon, usr/bin/f1ce, the ImGui launcher
+AppDir: AppRun (linux/AppRun, the start script), the .desktop file and icon, usr/bin/f1ce (and f1ce_compat for
+processors without AVX2, from build-linux-compat), the ImGui launcher
 usr/bin/f1ce_launcher with the built-in wheel profiles in usr/share/f1ce-recomp/wheels (when build-linux has it) and,
 when it exists, the program
 database usr/share/f1ce-recomp/programs.bin (build-win/shader_cache/programs.bin: the shader microcode the game has
@@ -225,6 +226,8 @@ def main():
     top = os.path.dirname(here)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exe", default=os.path.join(top, "build-linux", "f1ce"))
+    ap.add_argument("--compat", default=os.path.join(top, "build-linux-compat"),
+                    help="folder with f1ce_compat and f1ce_online_compat (the build for processors without AVX2)")
     ap.add_argument("--launcher", default=os.path.join(top, "build-linux", "f1ce_launcher_new"),
                     help="the ImGui launcher (missing: AppRun starts the game directly)")
     ap.add_argument("--out", default=os.path.join(top, "out", "F1CE-x86_64.AppImage"))
@@ -256,6 +259,13 @@ def main():
         add(root, "usr/bin/f1ce_online", stripped(online) if not args.no_strip else open(online, "rb").read(), 0o755)
     else:
         print("warning: no", online, "(Multiplayer will not start)")
+    # the build for processors without AVX2 (CMake F1CE_ARCH=v2), next to the other: the launcher and AppRun pick it
+    for name in ("f1ce_compat", "f1ce_online_compat"):
+        path = os.path.join(args.compat, name)
+        if os.path.isfile(path):
+            add(root, "usr/bin/" + name, stripped(path) if not args.no_strip else open(path, "rb").read(), 0o755)
+        else:
+            print("warning: no", path, "(processors without AVX2 cannot run this package)")
     if os.path.isfile(args.launcher):
         launcher = stripped(args.launcher) if not args.no_strip else open(args.launcher, "rb").read()
         add(root, "usr/bin/f1ce_launcher", launcher, 0o755)

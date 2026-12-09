@@ -29,7 +29,7 @@
 namespace {
 inline float sat(float x) { return x > FLT_MAX ? FLT_MAX : x < -FLT_MAX ? -FLT_MAX : x != x ? FLT_MAX : x; }
 inline float fm(float a, float b) { return sat(a * b); }
-inline float fma_(float a, float b, float c) { return sat(std::fmaf(a, b, c)); }
+inline float fma_(float a, float b, float c) { return sat(fma_f32(a, b, c)); }
 inline float fa(float a, float b) { return sat(a + b); }
 inline float fs(float a, float b) { return sat(a - b); }
 inline u32 be32(const u8* p) { u32 v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
@@ -112,6 +112,37 @@ bool geom_nj_kept(const u8* set1, u32 set1_size, std::vector<u16>& kept, u32& pa
     thread_local std::vector<__m128> vq_store;
     if (vq_store.size() < nv8) vq_store.resize(nv8 + 64);
     __m128* vq = vq_store.data();
+#ifndef __AVX2__
+    {   // (four vertices a pass)
+        const auto splat = [](float f) { return _mm_set1_ps(f); };
+        const __m128 c53 = splat(C4.x), c18 = splat(C4.y), c54 = splat(C4.z), c6 = splat(C4.w);
+        const __m128 c28 = splat(X.x), c30 = splat(X.y), c31 = splat(X.z), c13 = splat(X.w);
+        const __m128 c48 = splat(Y.x), c50 = splat(Y.y), c51 = splat(Y.z), c52v = splat(Y.w);
+        const __m128 c34v = splat(c34), c16v = splat(c16), one = splat(1.0f);
+        const auto st = [](__m128 x) { return _mm_max_ps(_mm_min_ps(x, _mm_set1_ps(FLT_MAX)), _mm_set1_ps(-FLT_MAX)); };
+        for (u32 v = 0; v < nv8; v += 4) {
+            alignas(16) float xs[4], ys[4], zs[4];
+            for (u32 k = 0; k < 4; k++) {
+                const u32 vi = v + k < nv ? v + k : 0;   // (lanes past the end: vertex 0, not used)
+                const u8* q = set1 + pos + vi * 12;
+                xs[k] = bef(q); ys[k] = bef(q + 4); zs[k] = bef(q + 8);
+            }
+            const __m128 x = _mm_load_ps(xs), y = _mm_load_ps(ys), z = _mm_load_ps(zs);
+            const __m128 pp = st(fma_ps_ftz(c18, y, st(fma_ps_ftz(x, c53, c6))));
+            const __m128 qq = st(fma_ps_ftz(c30, y, st(fma_ps_ftz(x, c28, c13))));
+            const __m128 uu = st(fma_ps_ftz(c50, y, st(fma_ps_ftz(x, c48, c52v))));
+            const __m128 w = st(fma_ps_ftz(z, c54, pp)), hy = st(fma_ps_ftz(z, c51, uu)), hx = st(fma_ps_ftz(z, c31, qq));
+            const __m128 est = st(_mm_div_ps(one, w));
+            const __m128 inv = st(fma_ps_ftz(st(fnma_ps_ftz(est, w, c16v)), est, est));
+            const __m128 ox = st(fms_ps_ftz(inv, hx, c34v)), oy = st(fms_ps_ftz(inv, hy, c34v));
+            const __m128 zero = _mm_setzero_ps();
+            const __m128 t0 = _mm_unpacklo_ps(ox, oy), t1 = _mm_unpackhi_ps(ox, oy);
+            const __m128 t2 = _mm_unpacklo_ps(w, zero), t3 = _mm_unpackhi_ps(w, zero);
+            vq[v + 0] = _mm_shuffle_ps(t0, t2, 0x44); vq[v + 1] = _mm_shuffle_ps(t0, t2, 0xEE);
+            vq[v + 2] = _mm_shuffle_ps(t1, t3, 0x44); vq[v + 3] = _mm_shuffle_ps(t1, t3, 0xEE);
+        }
+    }
+#else
     {
         const auto splat = [](float f) { return _mm256_set1_ps(f); };
         const __m256 c53 = splat(C4.x), c18 = splat(C4.y), c54 = splat(C4.z), c6 = splat(C4.w);
@@ -146,6 +177,7 @@ bool geom_nj_kept(const u8* set1, u32 set1_size, std::vector<u16>& kept, u32& pa
             vq[v + 6] = _mm256_extractf128_ps(q2, 1); vq[v + 7] = _mm256_extractf128_ps(q3, 1);
         }
     }
+#endif
 
     const u64 pt2 = pt0 ? __rdtsc() : 0;
     // cull (as spu_fast_triangle_cull), four triangles a pass, compacted in order
@@ -194,8 +226,8 @@ bool geom_nj_kept(const u8* set1, u32 set1_size, std::vector<u16>& kept, u32& pa
         minx = _mm_blendv_ps(cx, minx, _mm_cmpgt_ps(cx, minx));
         const __m128 sum_y = sat4(_mm_add_ps(_mm_andnot_ps(sign, dcy), _mm_andnot_ps(sign, dby)));
         const __m128 sum_x = sat4(_mm_add_ps(_mm_andnot_ps(sign, dbx), _mm_andnot_ps(sign, dcx)));
-        const __m128 margin = sat4(_mm_fmadd_ps(k34, sat4(_mm_add_ps(sum_x, sum_y)), c55));
-        const __m128 area = sat4(_mm_fmadd_ps(dcx, dby, sat4(_mm_fnmadd_ps(dcy, dbx, margin))));
+        const __m128 margin = sat4(fma_ps_ftz(k34, sat4(_mm_add_ps(sum_x, sum_y)), c55));
+        const __m128 area = sat4(fma_ps_ftz(dcx, dby, sat4(fnma_ps_ftz(dcy, dbx, margin))));
         const __m128 facing = _mm_xor_ps(c57, area);
         const __m128 hx = sat4(_mm_add_ps(c45, maxx)), hy = sat4(_mm_add_ps(c45, maxy));
         const __m128 same_col = _mm_castsi128_ps(_mm_cmpeq_epi32(cvt(minx), cvt(hx)));

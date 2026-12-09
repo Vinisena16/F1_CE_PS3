@@ -25,16 +25,26 @@ struct SpuDmaRec { u32 cmd, lsa, ea, size, tag; };
 
 // the C library's memcmp compares bytes; these are at most 128 bytes
 FORCE_INLINE bool same_bytes(const u8* a, const u8* b, u32 n) {
+#ifdef __AVX2__
     for (; n >= 32; a += 32, b += 32, n -= 32)
         if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)a), _mm256_loadu_si256((const __m256i*)b))) != -1)
             return false;
+#else
+    for (; n >= 16; a += 16, b += 16, n -= 16)
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)a), _mm_loadu_si128((const __m128i*)b))) != 0xFFFF)
+            return false;
+#endif
     for (; n; a++, b++, n--) if (*a != *b) return false;
     return true;
 }
 
 // at most 128 bytes, mostly whole lines: the C library call per line showed up in profiles
 FORCE_INLINE void copy_bytes(u8* d, const u8* s, u32 n) {
+#ifdef __AVX2__
     for (; n >= 32; d += 32, s += 32, n -= 32) _mm256_storeu_si256((__m256i*)d, _mm256_loadu_si256((const __m256i*)s));
+#else
+    for (; n >= 16; d += 16, s += 16, n -= 16) _mm_storeu_si128((__m128i*)d, _mm_loadu_si128((const __m128i*)s));
+#endif
     if (n) memcpy(d, s, n);
 }
 

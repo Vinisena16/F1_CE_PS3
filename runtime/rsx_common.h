@@ -5,6 +5,7 @@
 #include <iterator>
 #include <set>
 #include "ppu_runtime.h"
+#include "kernel.h"   // (prof_usec)
 
 #include <cstddef>
 #include <deque>
@@ -46,7 +47,7 @@ std::vector<TextRect> progress_label(double frac, const char* what, s32 ww, s32 
 extern u64 g_frame;
 bool trace_on(long long first);
 // profiling: microseconds per frame section (reported every 120 frames by flip())
-struct Prof { u64 program = 0, textures = 0, vertices = 0, submit = 0, other = 0, draws = 0, verts = 0, frame_start = 0, conv_verts = 0, conv_inst = 0, hashed = 0, tex_hashed = 0, t_index = 0, t_hash = 0, t_conv = 0, conv_new = 0, conv_changed = 0, idx_built = 0, ir_grow = 0, ir_changed = 0, idx_old = 0, t_pre = 0, t_apply = 0, t_upload = 0, t_bind = 0, binds = 0, t_draw = 0, t_ringwait = 0, ring_segs = 0, t_texdec = 0, tex_decoded = 0, memo_hits = 0, memo_miss = 0, t_miss = 0, tex_lin = 0, tex_small = 0, tex_big = 0, t_texhash = 0; };
+struct Prof { u64 program = 0, textures = 0, vertices = 0, submit = 0, other = 0, draws = 0, verts = 0, frame_start = 0, conv_verts = 0, conv_inst = 0, hashed = 0, tex_hashed = 0, t_index = 0, t_hash = 0, t_conv = 0, conv_new = 0, conv_changed = 0, idx_built = 0, ir_grow = 0, ir_changed = 0, idx_old = 0, t_pre = 0, t_apply = 0, t_upload = 0, t_bind = 0, binds = 0, t_draw = 0, t_ringwait = 0, ring_segs = 0, t_texdec = 0, tex_decoded = 0, memo_hits = 0, memo_miss = 0, t_miss = 0, tex_lin = 0, tex_small = 0, tex_big = 0, t_texhash = 0, memo_shared = 0, fp_memo_hits = 0, fp_memo_miss = 0, tex_same = 0, vc_bytes = 0; };
 extern Prof g_prof;
 extern const u32 g_watch_fp;
 
@@ -96,7 +97,7 @@ extern bool g_fp_stop_here;   // F1CE_FP_STOP applies to the program being trans
 extern u64 g_fp_hash_cur;     // hash of the program being translated (debug options by hash)
 
 u64 hash_words(const u32* p, size_t n, u64 h = 1469598103934665603ull);
-u64 hash_fp(u32 ea, u32& size_out);
+u64 hash_fp(u32 ea, u32& size_out, std::vector<u32>* blocks = nullptr);
 std::string shader_cache_dir();
 
 // ------------------------------------------------------------------ program database (see rsx_common.cpp)
@@ -112,6 +113,10 @@ u64 hash_range(const u8* p, u32 bytes, u32 step);
 // 0xFFFFFFFF; lo/hi take the min/max of the other indices (unchanged when there are none)
 void convert_indices(const u8* src, u32 n, bool u16idx, bool restart, u32 rv, u32* out, u32& lo, u32& hi);
 void index_minmax(const u32* p, u32 n, u32& lo, u32& hi);   // as above, over a converted list
+// The detailed timers of a draw (g_prof) run while this is set: Vulkan sets it for one draw in 8 and scales the sums (a
+// clock read costs ~25 cycles, and a draw read it a dozen times: ~4% of the renderer thread)
+extern bool g_draw_timed;
+FORCE_INLINE u64 dt_usec() { return g_draw_timed ? prof_usec() : 0; }
 FORCE_INLINE u64 mix64(u64 x) {   // splitmix64 finalizer
     x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
     x ^= x >> 27; x *= 0x94D049BB133111EBull;

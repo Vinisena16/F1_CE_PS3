@@ -62,6 +62,26 @@ cmake --build build-linux -j 6
 The Linux steps and the AppImage are also one command, `sh linux/build_from_windows.sh` (see
 [Linux and Steam Deck](#linux-and-steam-deck)).
 
+**Processors without AVX2.** The default build targets x86-64-v3 (AVX2, FMA3, BMI2, MOVBE, F16C). `-DF1CE_ARCH=v2`
+builds for SSE4.2 instead (Intel Core 1st generation / AMD FX and newer), as `f1ce_compat` and `f1ce_online_compat`
+(game exitspawn keeps the suffix). Both launchers and the Linux AppRun check the CPU and start the compat exe on a
+processor below v3. `runtime/isa.h` gives the guest's fused multiply-adds (PPU `fmadd`/`vmaddfp`, SPU `fma`/`dfma`) the
+same bits without FMA3: float products are exact in double, so one double addition rounds like the fused result except
+when the sum lies exactly halfway between two floats (or below the float normal range), and those lanes take a
+round-to-odd sum (Boldo, Melquiond 2008); doubles use the exact product of short significands or Dekker's product with a
+round-to-odd sum, the C library for the ends of the range. Checked bit for bit against FMA3 on 144 M random and crafted
+float lanes (with and without FTZ/DAZ) and 12 M doubles. AVX2 paths (hashing, index conversion, SPU idioms, the native
+geometry transform) have SSE versions with the same results. On a Ryzen 5 5600G with 4 CPUs the compat exe runs ~16%
+slower (40 against 48 fps in the 60 fps benchmark), mostly the software FMA in SPU code.
+
+```sh
+cmake -S . -B build-compat -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/windows-llvm-mingw.cmake -DF1CE_VULKAN=ON -DF1CE_ARCH=v2
+cmake --build build-compat -j 6 --target f1ce f1ce_online
+```
+
+`linux/build_from_windows.sh` builds the Linux compat binaries into `build-linux-compat` and packs them into the
+AppImage too (`COMPAT=0` leaves them out).
+
 SPU code runs through translated C++ where available (`generated/spu/`, kept in the repository). To add blocks
 the game executes that are not translated yet, run with `F1CE_SPU_DUMP_BLOCKS=<file>` and then
 `python -I tools/spu_aot.py <file>` (blocks already translated are kept), and rebuild.
@@ -422,6 +442,7 @@ are kept on a Deck too.
 | `F1CE_TEX_NOSKIP`, `F1CE_TEX_NOSTATIC`, `F1CE_VTX_NOCACHE`, `F1CE_VTX_NOSTATIC`, `F1CE_VTX_NOSUBDATA`, `F1CE_IDX_NOCACHE` | switch off parts of the renderer caches (to bisect rendering bugs) |
 | `F1CE_STALE_CHECK=1` | every draw whose vertex region, index region or list, or (Vulkan) texture is used without being hashed again - checked earlier in the frame, sparse checks of unchanged data - compares the guest memory with the data it uses and logs a difference (`stale check:`, at most 100 lines; ~5% slower) |
 | `F1CE_HEAP_CHECK=1` | Vulkan: logs vertex heap and index arena blocks handed out while a draw that reads them has not finished on the GPU (`heap check:` every 5 s; 0 of each expected) |
+| `F1CE_RQ_DEDUP=0` | Vulkan: every register write goes through the render queue (default: the FIFO parser drops writes that would not change a plain register, ~30% of the words in a race; `perf front:` counts them) |
 | watchdog (always on) | every 20 s logs where each guest thread is, its current HLE call and backtrace |
 
 ## Status

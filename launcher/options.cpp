@@ -853,9 +853,10 @@ void set_gpu_preference(const std::wstring& exe, Ini& ini) {
 }
 #endif
 
-// f1ce is built for x86-64-v3 (ARCH_FLAGS in CMakeLists.txt): on an older CPU it dies with an illegal instruction
-// before it can open its log, so name what is missing here instead
-std::string missing_cpu_features() {
+// The game is built for two x86-64 levels (F1CE_ARCH in CMakeLists.txt): f1ce for v3 (AVX2) and f1ce_compat for v2
+// (SSE4.2). On a CPU below its level an executable dies with an illegal instruction before it can open its log, so the
+// launcher picks: what the CPU lacks for `level` (3 or 2), empty when nothing.
+std::string missing_cpu_features(int level) {
 #if defined(__x86_64__) || defined(__i386__)
     unsigned a, b, c, d;
     std::string m;
@@ -864,8 +865,11 @@ std::string missing_cpu_features() {
     const bool osxsave = c & bit_OSXSAVE;
     unsigned lo = 0, hi = 0;
     if (osxsave) __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    need(c & bit_SSSE3, "SSSE3");
+    need(c & bit_SSE4_1, "SSE4.1");
     need(c & bit_SSE42, "SSE4.2");
     need(c & bit_POPCNT, "POPCNT");
+    if (level < 3) return m;
     need((c & bit_AVX) && osxsave && (lo & 6) == 6, "AVX");
     need(c & bit_FMA, "FMA3");
     need(c & bit_F16C, "F16C");
@@ -1063,16 +1067,27 @@ std::vector<Profile> profiles() {
 
 std::string start_game(Ini& ini, std::function<void(unsigned)> exited, Start how, const std::string& profile) {
     const bool online = how == Start::MULTIPLAYER;
-    if (const std::string m = missing_cpu_features(); !m.empty())
-        return "This CPU cannot run the game: it lacks " + m +
-               ".\nF1 CE needs a processor with AVX2 (Intel Core 4th generation \"Haswell\" / AMD Ryzen or newer).";
+    std::string suffix;   // "_compat": the build for processors without AVX2
+    if (const std::string m3 = missing_cpu_features(3); !m3.empty()) {
+        if (const std::string m2 = missing_cpu_features(2); !m2.empty())
+            return "This CPU cannot run the game: it lacks " + m2 + ".\nF1 CE needs a processor with SSE4.2 "
+                   "(Intel Core 1st generation \"Nehalem\" / AMD FX \"Bulldozer\" or newer).";
+#ifdef _WIN32
+        if (!std::filesystem::exists(P(g_exe_dir) / "f1ce_compat.exe"))
+#else
+        if (!std::filesystem::exists(P(g_exe_dir) / "f1ce_compat"))
+#endif
+            return "This CPU lacks " + m3 + ", which f1ce needs, and f1ce_compat (the game for older processors) is "
+                   "not next to the launcher.";
+        suffix = "_compat";
+    }
     if (std::string p = game_path_problem(); !p.empty()) return p;
     save(ini);
 #ifdef _WIN32
-    const std::wstring exe = W(g_exe_dir) + (online ? L"\\f1ce_online.exe" : L"\\f1ce.exe");
+    const std::wstring exe = W(g_exe_dir) + (online ? L"\\f1ce_online" : L"\\f1ce") + W(suffix) + L".exe";
     // (both: the game hands over between them)
-    set_gpu_preference(W(g_exe_dir) + L"\\f1ce.exe", ini);
-    set_gpu_preference(W(g_exe_dir) + L"\\f1ce_online.exe", ini);
+    set_gpu_preference(W(g_exe_dir) + L"\\f1ce" + W(suffix) + L".exe", ini);
+    set_gpu_preference(W(g_exe_dir) + L"\\f1ce_online" + W(suffix) + L".exe", ini);
 #endif
     ini.save(ini_path());
     std::vector<std::string> args;
@@ -1154,7 +1169,7 @@ std::string start_game(Ini& ini, std::function<void(unsigned)> exited, Start how
         exited(code);
     }).detach();
 #else
-    const std::string exe = g_exe_dir + (online ? "/f1ce_online" : "/f1ce");
+    const std::string exe = g_exe_dir + (online ? "/f1ce_online" : "/f1ce") + suffix;
     std::vector<std::string> argv_s = {exe, g_game_path};
     argv_s.insert(argv_s.end(), args.begin(), args.end());
     std::vector<char*> argv;
@@ -1180,7 +1195,7 @@ std::string exit_message(unsigned code) {
     char hex[16];
     snprintf(hex, sizeof(hex), "0x%08X", code);
     std::string m = "The game stopped with code " + std::to_string(code) + " (" + hex + ").\n";
-    if (code == 0xC000001D) m += "Illegal instruction: this CPU lacks an instruction set the game needs (AVX2).\n";
+    if (code == 0xC000001D) m += "Illegal instruction: this CPU lacks an instruction set the game needs.\n";
     return m + "See " + S(P(g_data_dir) / "f1ce_recomp.log");
 }
 }  // namespace opts

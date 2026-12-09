@@ -507,9 +507,9 @@ class FuncGen:
         F = lambda n: f"c.f[{n}].d"  # noqa: E731
         fp_a = {
             "fadd": f"{F(fa)} + {F(fb)}", "fsub": f"{F(fa)} - {F(fb)}", "fmul": f"{F(fa)} * {F(fc)}",
-            "fdiv": f"{F(fa)} / {F(fb)}", "fmadd": f"std::fma({F(fa)}, {F(fc)}, {F(fb)})",
-            "fmsub": f"std::fma({F(fa)}, {F(fc)}, -{F(fb)})", "fnmadd": f"-std::fma({F(fa)}, {F(fc)}, {F(fb)})",
-            "fnmsub": f"-std::fma({F(fa)}, {F(fc)}, -{F(fb)})", "fsqrt": f"std::sqrt({F(fb)})",
+            "fdiv": f"{F(fa)} / {F(fb)}", "fmadd": f"fma_f64({F(fa)}, {F(fc)}, {F(fb)})",
+            "fmsub": f"fma_f64({F(fa)}, {F(fc)}, -{F(fb)})", "fnmadd": f"-fma_f64({F(fa)}, {F(fc)}, {F(fb)})",
+            "fnmsub": f"-fma_f64({F(fa)}, {F(fc)}, -{F(fb)})", "fsqrt": f"std::sqrt({F(fb)})",
             "fre": f"1.0 / {F(fb)}", "frsqrte": f"1.0 / std::sqrt({F(fb)})",
             "fsel": f"({F(fa)} >= 0.0) ? {F(fc)} : {F(fb)}",
         }

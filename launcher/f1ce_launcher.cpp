@@ -661,9 +661,10 @@ DWORD WINAPI wait_game(void* process) {
     return 0;
 }
 
-// f1ce.exe is built for x86-64-v3 (ARCH_FLAGS in CMakeLists.txt): on an older CPU it dies with an illegal
-// instruction (0xC000001D) before it can open its log, so name what is missing here instead
-std::wstring missing_cpu_features() {
+// The game is built for two x86-64 levels (F1CE_ARCH in CMakeLists.txt): f1ce.exe for v3 (AVX2) and f1ce_compat.exe for
+// v2 (SSE4.2). On a CPU below its level an exe dies with an illegal instruction (0xC000001D) before it can open its
+// log, so the launcher picks: what the CPU lacks for `level` (3 or 2), empty when nothing.
+std::wstring missing_cpu_features(int level) {
     unsigned a, b, c, d;
     std::wstring m;
     auto need = [&](bool ok, const wchar_t* name) { if (!ok) m += (m.empty() ? L"" : L", ") + std::wstring(name); };
@@ -671,8 +672,11 @@ std::wstring missing_cpu_features() {
     const bool osxsave = c & bit_OSXSAVE;
     unsigned lo = 0, hi = 0;
     if (osxsave) __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    need(c & bit_SSSE3, L"SSSE3");
+    need(c & bit_SSE4_1, L"SSE4.1");
     need(c & bit_SSE42, L"SSE4.2");
     need(c & bit_POPCNT, L"POPCNT");
+    if (level < 3) return m;
     need((c & bit_AVX) && osxsave && (lo & 6) == 6, L"AVX");
     need(c & bit_FMA, L"FMA3");
     need(c & bit_F16C, L"F16C");
@@ -688,11 +692,20 @@ std::wstring missing_cpu_features() {
 
 void start_game() {
     std::wstring game = window_text(g_path), exe = g_exe_dir + L"\\f1ce.exe";
-    if (const std::wstring m = missing_cpu_features(); !m.empty()) {
-        const std::wstring msg = L"This CPU cannot run the game: it lacks " + m + L".\n\n"
-            L"F1 CE needs a processor with AVX2 (Intel Core 4th generation \"Haswell\" / AMD Ryzen or newer).";
-        MessageBoxW(g_main, msg.c_str(), L"F1 CE", MB_ICONERROR);
-        return;
+    if (const std::wstring m3 = missing_cpu_features(3); !m3.empty()) {   // an older processor: the compatibility build
+        const std::wstring m2 = missing_cpu_features(2), compat = g_exe_dir + L"\\f1ce_compat.exe";
+        std::wstring msg;
+        if (!m2.empty())
+            msg = L"This CPU cannot run the game: it lacks " + m2 + L".\n\nF1 CE needs a processor with SSE4.2 "
+                  L"(Intel Core 1st generation \"Nehalem\" / AMD FX \"Bulldozer\" or newer).";
+        else if (!is_file(compat))
+            msg = L"This CPU lacks " + m3 + L", which f1ce.exe needs, and f1ce_compat.exe (the game for older "
+                  L"processors) is not in the launcher's folder.";
+        if (!msg.empty()) {
+            MessageBoxW(g_main, msg.c_str(), L"F1 CE", MB_ICONERROR);
+            return;
+        }
+        exe = compat;
     }
     if (!is_file(game + L"\\USRDIR\\EBOOT.BIN") && !is_file(game + L"\\PARAM.SFO")) {
         MessageBoxW(g_main, L"This folder does not look like the game's PS3_GAME folder.", L"F1 CE", MB_ICONWARNING);
@@ -1123,7 +1136,7 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 wchar_t hex[16];
                 swprintf(hex, 16, L"0x%08X", (unsigned)wp);
                 std::wstring msg2 = L"The game stopped with code " + std::to_wstring((unsigned)wp) + L" (" + hex + L").\n";
-                if ((unsigned)wp == 0xC000001D) msg2 += L"Illegal instruction: this CPU lacks an instruction set the game needs (AVX2).\n";
+                if ((unsigned)wp == 0xC000001D) msg2 += L"Illegal instruction: this CPU lacks an instruction set the game needs.\n";
                 msg2 += L"See " + g_run_dir + L"\\f1ce_recomp.log";
                 MessageBoxW(h, msg2.c_str(), L"F1 CE", MB_ICONERROR);
             }

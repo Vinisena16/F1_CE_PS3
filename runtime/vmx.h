@@ -63,8 +63,8 @@ FORCE_INLINE void vsel(v128& d, const v128& a, const v128& b, const v128& c) {
 // ---------------------------------------------------------------- float
 FORCE_INLINE void vaddfp(v128& d, const v128& a, const v128& b) { d.ps = _mm_add_ps(a.ps, b.ps); }
 FORCE_INLINE void vsubfp(v128& d, const v128& a, const v128& b) { d.ps = _mm_sub_ps(a.ps, b.ps); }
-FORCE_INLINE void vmaddfp(v128& d, const v128& a, const v128& b, const v128& c) { d.ps = _mm_fmadd_ps(a.ps, c.ps, b.ps); }
-FORCE_INLINE void vnmsubfp(v128& d, const v128& a, const v128& b, const v128& c) { d.ps = _mm_fnmadd_ps(a.ps, c.ps, b.ps); }
+FORCE_INLINE void vmaddfp(v128& d, const v128& a, const v128& b, const v128& c) { d.ps = fma_ps(a.ps, c.ps, b.ps); }
+FORCE_INLINE void vnmsubfp(v128& d, const v128& a, const v128& b, const v128& c) { d.ps = fnma_ps(a.ps, c.ps, b.ps); }
 FORCE_INLINE void vmaxfp(v128& d, const v128& a, const v128& b) { d.ps = _mm_max_ps(a.ps, b.ps); }
 FORCE_INLINE void vminfp(v128& d, const v128& a, const v128& b) { d.ps = _mm_min_ps(a.ps, b.ps); }
 FORCE_INLINE void vrefp(v128& d, const v128& b) { d.ps = _mm_div_ps(_mm_set1_ps(1.0f), b.ps); }

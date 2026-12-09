@@ -632,6 +632,38 @@ void exec_method(u32 method, u32 arg) {
     }
 }
 
+// The register file as the renderer will have it once it has run the queued writes (every write that reaches rsx::R goes
+// through the queue, in order). A write to a plain register (the renderer only stores it, rsx::g_plain) that would not
+// change it is dropped: the game sends much of a draw's state again each time, and each word cost the parser and the
+// renderer a queue entry. F1CE_RQ_DEDUP=0: all sent.
+u32 g_rq_shadow[0x800];
+const bool g_rq_dedup = !(getenv("F1CE_RQ_DEDUP") && atoi(getenv("F1CE_RQ_DEDUP")) == 0);
+// per register: 1 = always queued, 0 = only when its value changes (the plain registers, once the renderer has filled
+// rsx::g_plain: until then every write goes)
+std::array<u8, 0x800> g_rq_always = [] { std::array<u8, 0x800> t; t.fill(1); return t; }();
+bool g_rq_table_done = false;
+// a register write (m < 0x2000) for the renderer. Without branches on the value (a third of the writes go, at random:
+// a branch on it was mispredicted all the time): the entry is always written, the queue moves on only when it is kept.
+FORCE_INLINE void rq_reg(u32 m, u32 a) {
+    if (__builtin_expect(!g_rq_table_done, 0) && g_rq_dedup && __atomic_load_n(&rsx::g_plain_on, __ATOMIC_ACQUIRE)) {
+        for (u32 i = 0; i < 0x800; i++) g_rq_always[i] = !rsx::g_plain[i];
+        g_rq_always[0x1800 >> 2] = 1;   // (GET_REPORT is not a register write)
+        g_rq_table_done = true;
+    }
+    u32& sh = g_rq_shadow[m >> 2];
+    const u32 keep = (sh != a) | g_rq_always[m >> 2];
+    sh = a;
+    if (!g_rq_on) { if (keep) render_method(m, a); return; }
+    if (g_rq_pos - g_rq_seen_tail >= RQ_N) {   // full: wait for room (as rq_put)
+        rq_publish();
+        rq_wait_tail(g_rq_pos - RQ_N + 4096);
+    }
+    g_rq[g_rq_pos & (RQ_N - 1)] = {m, a};
+    g_rq_pos += keep;
+    rsx::g_fe.dropped += keep ^ 1;
+    rq_end_op();
+}
+
 // the arguments of one command: the front end's methods here, the rest to the renderer (register writes, vertex
 // program words a run at a time)
 FORCE_INLINE void exec_command(u32 method, bool non_inc, const u32* args, u32 count) {
@@ -648,6 +680,7 @@ FORCE_INLINE void exec_command(u32 method, bool non_inc, const u32* args, u32 co
             rq_upload(m, args + i, n, non_inc);
             i += n - 1;
         } else if (m == GCM_FLIP_COMMAND_RQ) exec_method(m, args[i]);
+        else if (m < 0x2000) rq_reg(m, args[i]);
         else rq_method(m, args[i]);
     }
 }

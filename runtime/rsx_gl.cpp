@@ -1233,13 +1233,14 @@ GLuint upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     u64 key = ((u64)ea << 32) ^ ((u64)fmt << 24) ^ ((u64)w << 12) ^ h;
     // the content is checked at most once per frame (a frame binds the same textures thousands of times)
     // large static swizzled/compressed textures (unchanged for 60 frames: art) are re-checked every 8 frames only,
-    // staggered per texture; linear ones are always checked (video planes rewritten by the decoder flickered)
+    // staggered per texture; linear ones are always checked (video planes rewritten by the decoder flickered), except
+    // compressed ones (a 2.6 MB DXT5 of the race has the linear bit)
     static const bool tex_noskip = getenv("F1CE_TEX_NOSKIP") != nullptr;   // debug: hash every bind
     if (auto it = g_textures.find(key); !tex_noskip && it != g_textures.end() && it->second.tex) {
         TexEntry& e = it->second;
         if (e.checked_frame == g_frame) return e.tex;
         static const bool tex_nostatic = getenv("F1CE_TEX_NOSTATIC") != nullptr;   // debug
-        if (!tex_nostatic && !linear && size > 65536 && g_frame - e.last_change > 60 && (g_frame + key) % 8 != 0) { e.checked_frame = g_frame; return e.tex; }
+        if (!tex_nostatic && (!linear || dxt) && size > 65536 && g_frame - e.last_change > 60 && (g_frame + key) % 8 != 0) { e.checked_frame = g_frame; return e.tex; }
     }
     // content hash (sparse for large textures)
     u32 step = size > 65536 ? 64 : 8;

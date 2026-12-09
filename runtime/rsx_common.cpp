@@ -57,6 +57,7 @@ u32 vp_ver = 1;
 u32 vp_const_pos = 0;           // in floats
 u64 g_frame = 0;
 Prof g_prof;
+bool g_draw_timed = true;
 // debug: F1CE_WATCH_FP=<local offset> logs 2D-engine writes into [offset, offset + 0x800) and the constants of draws
 // that use the fragment program at that offset
 const u32 g_watch_fp = getenv("F1CE_WATCH_FP") ? (u32)strtoul(getenv("F1CE_WATCH_FP"), nullptr, 16) : ~0u;
@@ -902,14 +903,16 @@ u64 hash_words(const u32* p, size_t n, u64 h) {
     return h;
 }
 
-// hashes the FP instructions only (inline constants excluded so constant changes reuse the shader)
-u64 hash_fp(u32 ea, u32& size_out) {
+// hashes the FP instructions only (inline constants excluded so constant changes reuse the shader); `blocks`, when
+// given, gets the offsets of the instruction blocks (16 bytes each)
+u64 hash_fp(u32 ea, u32& size_out, std::vector<u32>* blocks) {
     u64 h = 1469598103934665603ull;
     u32 off = 0;
     for (int guard = 0; guard < 2048; guard++) {
         u32 w[4];
         for (int i = 0; i < 4; i++) w[i] = fp_word(ea + off + i * 4);
         h = hash_words(w, 4, h);
+        if (blocks) blocks->push_back(off);
         off += 16;
         bool uses_const = (w[1] & 3) == 2 || (w[2] & 3) == 2 || (w[3] & 3) == 2;
         if (uses_const) off += 16;
@@ -969,6 +972,26 @@ u64 hash_range(const u8* p, u32 bytes, u32 step) {
     constexpr u64 M = 1099511628211ull;
     u32 k = 0;
     if (step == 8) {
+#ifndef __AVX2__
+        if (bytes >= 64) {   // (the AVX2 accumulators below as 128-bit halves: the same hash)
+            __m128i a[4] = {_mm_set_epi64x(h2, h3), _mm_set_epi64x(h0, h1), _mm_set_epi64x(h1, h2), _mm_set_epi64x(h3, h0)};
+            __m128i key[4] = {_mm_set_epi64x((long long)0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ll),
+                              _mm_set_epi64x(0x243F6A8885A308D3ll, 0x13198A2E03707344ll),
+                              _mm_set_epi64x((long long)0xC0AC29B7C97C50DDull, 0x3F84D5B5B5470917ll),
+                              _mm_set_epi64x(0x452821E638D01377ll, (long long)0xBE5466CF34E90C6Cull)};
+            const __m128i inc = _mm_set1_epi64x((long long)0x9E3779B97F4A7C15ull);
+            for (; k + 64 <= bytes; k += 64)
+                for (int j = 0; j < 4; j++) {
+                    const __m128i d = _mm_loadu_si128((const __m128i*)(p + k + 16 * j)), x = _mm_xor_si128(d, key[j]);
+                    a[j] = _mm_add_epi64(a[j], _mm_add_epi64(_mm_mul_epu32(x, _mm_srli_epi64(x, 32)), _mm_shuffle_epi32(d, 0x4E)));
+                    key[j] = _mm_add_epi64(key[j], inc);
+                }
+            alignas(16) u64 w[8];
+            for (int j = 0; j < 4; j++) _mm_store_si128((__m128i*)(w + 2 * j), a[j]);
+            h0 = (h0 ^ w[0]) * M; h1 = (h1 ^ w[1]) * M; h2 = (h2 ^ w[2]) * M; h3 = (h3 ^ w[3]) * M;
+            h0 = (h0 ^ w[4]) * M; h1 = (h1 ^ w[5]) * M; h2 = (h2 ^ w[6]) * M; h3 = (h3 ^ w[7]) * M;
+        }
+#else
         if (bytes >= 64) {
             __m256i a0 = _mm256_set_epi64x(h0, h1, h2, h3), a1 = _mm256_set_epi64x(h3, h0, h1, h2);
             __m256i k0 = _mm256_set_epi64x(0x243F6A8885A308D3ll, 0x13198A2E03707344ll, (long long)0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ll);
@@ -988,6 +1011,7 @@ u64 hash_range(const u8* p, u32 bytes, u32 step) {
             h0 = (h0 ^ w[0]) * M; h1 = (h1 ^ w[1]) * M; h2 = (h2 ^ w[2]) * M; h3 = (h3 ^ w[3]) * M;
             h0 = (h0 ^ w[4]) * M; h1 = (h1 ^ w[5]) * M; h2 = (h2 ^ w[6]) * M; h3 = (h3 ^ w[7]) * M;
         }
+#endif
         for (; k + 32 <= bytes; k += 32) {
             u64 x0, x1, x2, x3;
             memcpy(&x0, p + k, 8); memcpy(&x1, p + k + 8, 8); memcpy(&x2, p + k + 16, 8); memcpy(&x3, p + k + 24, 8);
@@ -1011,6 +1035,58 @@ u64 hash_range(const u8* p, u32 bytes, u32 step) {
 
 // Eight indices per step (the scalar loop was ~6 ns per index, ~3 ms per frame while driving). A restart index turns into
 // all ones, which never lowers the min; for the max it is masked to 0.
+#ifndef __AVX2__
+static inline void minmax_reduce(__m128i vmin, __m128i vmax, u32& lo, u32& hi) {   // (four per step without AVX2)
+    alignas(16) u32 a[4], b[4];
+    _mm_store_si128((__m128i*)a, vmin);
+    _mm_store_si128((__m128i*)b, vmax);
+    for (int i = 0; i < 4; i++) {
+        if (a[i] != ~0u) lo = std::min(lo, a[i]);
+        if (a[i] != ~0u || b[i]) hi = std::max(hi, b[i]);
+    }
+}
+void convert_indices(const u8* src, u32 n, bool u16idx, bool restart, u32 rv, u32* out, u32& lo, u32& hi) {
+    const u32 cmp = u16idx && rv >= 0xFFFF ? 0xFFFF : rv;
+    const __m128i vc = _mm_set1_epi32(restart ? (int)cmp : -1), ones = _mm_set1_epi32(-1);
+    __m128i vmin = ones, vmax = _mm_setzero_si128();
+    const __m128i sw = u16idx ? _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14)
+                              : _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    u32 k = 0;
+    for (; k + 4 <= n; k += 4) {
+        __m128i v = u16idx ? _mm_cvtepu16_epi32(_mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)(src + k * 2)), sw))
+                           : _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + k * 4)), sw);
+        const __m128i m = _mm_cmpeq_epi32(v, vc);
+        v = _mm_or_si128(v, m);
+        _mm_storeu_si128((__m128i*)(out + k), v);
+        vmin = _mm_min_epu32(vmin, v);
+        vmax = _mm_max_epu32(vmax, _mm_andnot_si128(m, v));
+    }
+    minmax_reduce(vmin, vmax, lo, hi);
+    for (; k < n; k++) {
+        u32 v;
+        if (u16idx) { u16 x; memcpy(&x, src + k * 2, 2); v = __builtin_bswap16(x); }
+        else { u32 x; memcpy(&x, src + k * 4, 4); v = __builtin_bswap32(x); }
+        if (restart && v == cmp) { out[k] = ~0u; continue; }
+        out[k] = v;
+        if (v == ~0u) continue;   // (as in the vector loop: all ones never moves the minimum or the maximum)
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+}
+void index_minmax(const u32* p, u32 n, u32& lo, u32& hi) {
+    const __m128i ones = _mm_set1_epi32(-1);
+    __m128i vmin = ones, vmax = _mm_setzero_si128();
+    u32 k = 0;
+    for (; k + 4 <= n; k += 4) {
+        const __m128i v = _mm_loadu_si128((const __m128i*)(p + k));
+        vmin = _mm_min_epu32(vmin, v);
+        vmax = _mm_max_epu32(vmax, _mm_andnot_si128(_mm_cmpeq_epi32(v, ones), v));
+    }
+    minmax_reduce(vmin, vmax, lo, hi);
+    for (; k < n; k++)
+        if (p[k] != ~0u) { lo = std::min(lo, p[k]); hi = std::max(hi, p[k]); }
+}
+#else
 static inline void minmax_reduce(__m256i vmin, __m256i vmax, u32& lo, u32& hi) {
     alignas(32) u32 a[8], b[8];
     _mm256_store_si256((__m256i*)a, vmin);
@@ -1055,6 +1131,7 @@ void convert_indices(const u8* src, u32 n, bool u16idx, bool restart, u32 rv, u3
         else { u32 x; memcpy(&x, src + k * 4, 4); v = __builtin_bswap32(x); }
         if (restart && v == cmp) { out[k] = ~0u; continue; }
         out[k] = v;
+        if (v == ~0u) continue;   // (as in the vector loop: all ones never moves the minimum or the maximum)
         lo = std::min(lo, v);
         hi = std::max(hi, v);
     }
@@ -1072,6 +1149,7 @@ void index_minmax(const u32* p, u32 n, u32& lo, u32& hi) {
     for (; k < n; k++)
         if (p[k] != ~0u) { lo = std::min(lo, p[k]); hi = std::max(hi, p[k]); }
 }
+#endif
 
 // Block heaps: raw vertex data (vertex pulling) and converted index lists that stay for several frames. Blocks are
 // never rewritten: changed data gets a new block and the old one is reused only after the GPU finished the frame

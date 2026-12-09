@@ -368,9 +368,9 @@ FORCE_INLINE __m128 sat4(__m128 x) { return _mm_max_ps(_mm_min_ps(x, _mm_set1_ps
 OP(fa) { R(RT(w)).ps = sat4(_mm_add_ps(R(RA(w)).ps, R(RB(w)).ps)); }
 OP(fs) { R(RT(w)).ps = sat4(_mm_sub_ps(R(RA(w)).ps, R(RB(w)).ps)); }
 OP(fm) { R(RT(w)).ps = sat4(_mm_mul_ps(R(RA(w)).ps, R(RB(w)).ps)); }
-OP(fma) { R(RRR_RT(w)).ps = sat4(_mm_fmadd_ps(R(RA(w)).ps, R(RB(w)).ps, R(RRR_RC(w)).ps)); }
-OP(fms) { R(RRR_RT(w)).ps = sat4(_mm_fmsub_ps(R(RA(w)).ps, R(RB(w)).ps, R(RRR_RC(w)).ps)); }
-OP(fnms) { R(RRR_RT(w)).ps = sat4(_mm_fnmadd_ps(R(RA(w)).ps, R(RB(w)).ps, R(RRR_RC(w)).ps)); }
+OP(fma) { R(RRR_RT(w)).ps = sat4(fma_ps_ftz(R(RA(w)).ps, R(RB(w)).ps, R(RRR_RC(w)).ps)); }
+OP(fms) { R(RRR_RT(w)).ps = sat4(fms_ps_ftz(R(RA(w)).ps, R(RB(w)).ps, R(RRR_RC(w)).ps)); }
+OP(fnms) { R(RRR_RT(w)).ps = sat4(fnma_ps_ftz(R(RA(w)).ps, R(RB(w)).ps, R(RRR_RC(w)).ps)); }
 OP(fceq) { R(RT(w)).ps = _mm_cmpeq_ps(R(RA(w)).ps, R(RB(w)).ps); }
 OP(fcgt) { R(RT(w)).ps = _mm_cmpgt_ps(R(RA(w)).ps, R(RB(w)).ps); }
 FORCE_INLINE __m128 fabs4(__m128 x) { return _mm_and_ps(x, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))); }
@@ -388,12 +388,21 @@ OP(csflt) { R(RT(w)).ps = _mm_mul_ps(_mm_cvtepi32_ps(R(RA(w)).pi), _mm_set1_ps(p
 OP(cuflt) { float sc = pow2f(-(int)(155 - I8(w))); v128 r; for (int i = 0; i < 4; i++) r.f[i] = (float)R(RA(w)).w[i] * sc; R(RT(w)) = r; }
 OP(cflts) {
     float sc = pow2f((int)(173 - I8(w))); v128 r;
+#ifdef __AVX__
     __m256d d = _mm256_mul_pd(_mm256_cvtps_pd(R(RA(w)).ps), _mm256_set1_pd(sc));
     // in range (a NaN compares false): truncating is all there is to do
     if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.0), d), _mm256_set1_pd(2147483647.0), _CMP_LT_OQ)) == 15, 1)) {
         R(RT(w)).pi = _mm256_cvttpd_epi32(d);
         return;
     }
+#else
+    const __m128d scd = _mm_set1_pd(sc), lim = _mm_set1_pd(2147483647.0), sgn = _mm_set1_pd(-0.0);
+    const __m128d d0 = _mm_mul_pd(_mm_cvtps_pd(R(RA(w)).ps), scd), d1 = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(R(RA(w)).ps, R(RA(w)).ps)), scd);
+    if (__builtin_expect((_mm_movemask_pd(_mm_cmplt_pd(_mm_andnot_pd(sgn, d0), lim)) & _mm_movemask_pd(_mm_cmplt_pd(_mm_andnot_pd(sgn, d1), lim))) == 3, 1)) {
+        R(RT(w)).pi = _mm_unpacklo_epi64(_mm_cvttpd_epi32(d0), _mm_cvttpd_epi32(d1));
+        return;
+    }
+#endif
     for (int i = 0; i < 4; i++) {
         double x = (double)R(RA(w)).f[i] * sc;
         r.sw[i] = std::isnan(x) ? 0 : x >= 2147483647.0 ? INT32_MAX : x <= -2147483648.0 ? INT32_MIN : (s32)x;
@@ -418,7 +427,7 @@ FORCE_INLINE void dfmx(S& s, u32 w) {   // K: 0 dfma, 1 dfms, 2 dfnms, 3 dfnma ;
     for (int i = 0; i < 2; i++) {
         double a, b, t;
         memcpy(&a, &R(RA(w)).d[i], 8); memcpy(&b, &R(RB(w)).d[i], 8); memcpy(&t, &R(RT(w)).d[i], 8);
-        double v = K == 0 ? std::fma(a, b, t) : K == 1 ? std::fma(a, b, -t) : K == 2 ? -std::fma(a, b, -t) : -std::fma(a, b, t);
+        double v = K == 0 ? fma_f64(a, b, t) : K == 1 ? fma_f64(a, b, -t) : K == 2 ? -fma_f64(a, b, -t) : -fma_f64(a, b, t);
         memcpy(&r.d[i], &v, 8);
     }
     R(RT(w)) = r;
@@ -669,10 +678,11 @@ template <class S> void spu_idiom_age_table(S& s) {
     if (!g_spu_idiom || end <= o || ((end - o) & 15) || (a & 15)) return;
     u32 bulk = (end - o) / 16 - 1;
     if (!bulk || !ls_plain_range(s, a, bulk * 16)) return;
-    const __m256i sub = _mm256_broadcastsi128_si256(R(6).pi), mask = _mm256_broadcastsi128_si256(R(7).pi);
-    const __m256i limit = _mm256_broadcastsi128_si256(R(9).pi), order = _mm256_broadcastsi128_si256(rev());
     u8* p = s.ls + a;
     u32 k = 0;
+#ifdef __AVX2__
+    const __m256i sub = _mm256_broadcastsi128_si256(R(6).pi), mask = _mm256_broadcastsi128_si256(R(7).pi);
+    const __m256i limit = _mm256_broadcastsi128_si256(R(9).pi), order = _mm256_broadcastsi128_si256(rev());
     for (; k + 2 <= bulk; k += 2, p += 32) {
         __m256i x = _mm256_sub_epi16(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)p), order), sub);
         __m256i c = _mm256_cmpgt_epi16(_mm256_and_si256(x, mask), limit);
@@ -680,6 +690,9 @@ template <class S> void spu_idiom_age_table(S& s) {
         _mm256_storeu_si256((__m256i*)p, _mm256_shuffle_epi8(x, order));
     }
     if (k < bulk) {
+#else
+    for (; k < bulk; k++, p += 16) {
+#endif
         __m128i x = _mm_sub_epi16(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p), rev()), R(6).pi);
         __m128i c = _mm_cmpgt_epi16(_mm_and_si128(x, R(7).pi), R(9).pi);
         x = _mm_or_si128(_mm_and_si128(c, R(7).pi), _mm_andnot_si128(c, x));
@@ -728,7 +741,7 @@ template <class S> void spu_idiom_audio_voice(S& s) {
     const auto load = [&](u32 a) { return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(s.ls + (a & 0x3FFF0))), rev()); };
     const auto word = [&](u32 a) { return _mm_set1_epi32((int)__builtin_bswap32(*(const u32*)(s.ls + a))); };
     const auto mix = [&](u32 a, __m128 gain, __m128 v) {
-        __m128 x = sat4(_mm_fmadd_ps(gain, v, _mm_castsi128_ps(word(a))));
+        __m128 x = sat4(fma_ps_ftz(gain, v, _mm_castsi128_ps(word(a))));
         *(u32*)(s.ls + a) = __builtin_bswap32((u32)_mm_extract_ps(x, 3));
     };
 
@@ -746,12 +759,12 @@ template <class S> void spu_idiom_audio_voice(S& s) {
         phase = _mm_add_epi32(phase, step);
 
         __m128 x = sat4(_mm_sub_ps(c44, fr));
-        x = sat4(_mm_fmadd_ps(x, s0, sat4(_mm_mul_ps(fr, s1))));
+        x = sat4(fma_ps_ftz(x, s0, sat4(_mm_mul_ps(fr, s1))));
         x = sat4(_mm_mul_ps(x, c45));
-        f23 = sat4(_mm_fmadd_ps(c33, f23, sat4(_mm_mul_ps(c31, x))));
-        f21 = sat4(_mm_fmadd_ps(c33, f21, sat4(_mm_mul_ps(c31, f23))));
-        f22 = sat4(_mm_fmadd_ps(c32, f22, sat4(_mm_mul_ps(c30, f21))));
-        f18 = sat4(_mm_fmadd_ps(c32, f18, sat4(_mm_mul_ps(c30, f22))));
+        f23 = sat4(fma_ps_ftz(c33, f23, sat4(_mm_mul_ps(c31, x))));
+        f21 = sat4(fma_ps_ftz(c33, f21, sat4(_mm_mul_ps(c31, f23))));
+        f22 = sat4(fma_ps_ftz(c32, f22, sat4(_mm_mul_ps(c30, f21))));
+        f18 = sat4(fma_ps_ftz(c32, f18, sat4(_mm_mul_ps(c30, f22))));
 
         __m128 hi = sat4(_mm_add_ps(f18, sd)), lo = sat4(_mm_sub_ps(f18, sd));
         hi = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(hi), clip_order));
@@ -759,7 +772,7 @@ template <class S> void spu_idiom_audio_voice(S& s) {
         hi = _mm_blendv_ps(hi, c25, _mm_cmpgt_ps(hi, c25));
         lo = _mm_blendv_ps(lo, c25, _mm_cmpgt_ps(c25, lo));
         __m128 v = sat4(_mm_add_ps(lo, hi));
-        v = sat4(_mm_fmadd_ps(v, c42, f18));
+        v = sat4(fma_ps_ftz(v, c42, f18));
         v = sat4(_mm_mul_ps(c36, v));
         mix(out[0] + (u32)k * 4, c41, v);
         mix(out[1] + (u32)k * 4, c40, v);
@@ -841,8 +854,8 @@ template <class S> bool spu_fast_triangle_cull(S& s) {
 
         const __m128 sum_y = sat4(_mm_add_ps(_mm_andnot_ps(sign, dcy), _mm_andnot_ps(sign, dby)));
         const __m128 sum_x = sat4(_mm_add_ps(_mm_andnot_ps(sign, dbx), _mm_andnot_ps(sign, dcx)));
-        const __m128 margin = sat4(_mm_fmadd_ps(c34, sat4(_mm_add_ps(sum_x, sum_y)), c55));
-        const __m128 area = sat4(_mm_fmadd_ps(dcx, dby, sat4(_mm_fnmadd_ps(dcy, dbx, margin))));
+        const __m128 margin = sat4(fma_ps_ftz(c34, sat4(_mm_add_ps(sum_x, sum_y)), c55));
+        const __m128 area = sat4(fma_ps_ftz(dcx, dby, sat4(fnma_ps_ftz(dcy, dbx, margin))));
         const __m128 facing = area_shift ? _mm_setzero_ps() : _mm_xor_ps(c57, area);
 
         const __m128 hx = sat4(_mm_add_ps(c45, maxx)), hy = sat4(_mm_add_ps(c45, maxy));
@@ -870,6 +883,38 @@ template <class S> bool spu_fast_vertex_transform(S& s) {
     if (!g_spu_fastcull || !size || size > 0x20000 || (size & 63) || ((src | dst) & 15)) return false;
     if (src + size > 0x40000 || dst + size > 0x40000 || (src < dst + size && dst < src + size) || !ls_plain_range(s, dst, size)) return false;
 
+#ifndef __AVX2__
+    const auto splat = [&](int r) { return _mm_castsi128_ps(_mm_set1_epi32((int)s.pref(r))); };
+    const __m128 c53 = splat(53), c6 = splat(6), c28 = splat(28), c13 = splat(13), c48 = splat(48), c52 = splat(52);
+    const __m128 c18 = splat(18), c30 = splat(30), c50 = splat(50), c54 = splat(54), c51 = splat(51), c31 = splat(31);
+    const __m128 c34 = splat(34), c16 = splat(16), one = _mm_set1_ps(1.0f);
+    const __m128i swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const u8* in = s.ls + src;
+    u8* out = s.ls + dst;
+    for (u32 o = 0; o < size; o += 64) {   // (the AVX2 version below, one group of four at a time)
+        const auto row = [&](u32 k) { return _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(in + o + k)), swap)); };
+        const __m128 r0 = row(0), r1 = row(16), r2 = row(32), r3 = row(48);
+        const __m128 t0 = _mm_unpacklo_ps(r0, r1), t1 = _mm_unpackhi_ps(r0, r1), t2 = _mm_unpacklo_ps(r2, r3), t3 = _mm_unpackhi_ps(r2, r3);
+        const __m128 x = _mm_shuffle_ps(t0, t2, 0x44), y = _mm_shuffle_ps(t0, t2, 0xEE), z = _mm_shuffle_ps(t1, t3, 0x44);
+
+        const __m128 p = sat4(fma_ps_ftz(c18, y, sat4(fma_ps_ftz(x, c53, c6))));
+        const __m128 q = sat4(fma_ps_ftz(c30, y, sat4(fma_ps_ftz(x, c28, c13))));
+        const __m128 u = sat4(fma_ps_ftz(c50, y, sat4(fma_ps_ftz(x, c48, c52))));
+        const __m128 w = sat4(fma_ps_ftz(z, c54, p)), hy = sat4(fma_ps_ftz(z, c51, u)), hx = sat4(fma_ps_ftz(z, c31, q));
+        const __m128 est = sat4(_mm_div_ps(one, w));
+        const __m128 inv = sat4(fma_ps_ftz(sat4(fnma_ps_ftz(est, w, c16)), est, est));
+        const __m128 ox = sat4(fms_ps_ftz(inv, hx, c34)), oy = sat4(fms_ps_ftz(inv, hy, c34));
+
+        const __m128 u0 = _mm_unpacklo_ps(ox, oy), u1 = _mm_unpackhi_ps(ox, oy);
+        const __m128 last = _mm_castsi128_ps(_mm_srli_si128(_mm_castps_si128(u1), 8));   // x3 y3 0 0
+        const __m128 v0 = _mm_unpacklo_ps(w, last), v1 = _mm_unpackhi_ps(w, last);
+        const auto put = [&](u32 k, __m128 v) { _mm_storeu_si128((__m128i*)(out + o + k), _mm_shuffle_epi8(_mm_castps_si128(v), swap)); };
+        put(0, _mm_shuffle_ps(u0, v0, 0x44));
+        put(16, _mm_shuffle_ps(u0, v0, 0xEE));
+        put(32, _mm_shuffle_ps(u1, v1, 0x44));
+        put(48, _mm_shuffle_ps(u1, v1, 0xEE));
+    }
+#else
     const auto splat = [&](int r) { return _mm256_castsi256_ps(_mm256_set1_epi32((int)s.pref(r))); };
     const __m256 c53 = splat(53), c6 = splat(6), c28 = splat(28), c13 = splat(13), c48 = splat(48), c52 = splat(52);
     const __m256 c18 = splat(18), c30 = splat(30), c50 = splat(50), c54 = splat(54), c51 = splat(51), c31 = splat(31);
@@ -911,6 +956,7 @@ template <class S> bool spu_fast_vertex_transform(S& s) {
         put(32, _mm256_shuffle_ps(u1, v1, 0x44));
         put(48, _mm256_shuffle_ps(u1, v1, 0xEE));
     }
+#endif
     s.pc = 0xD6D8;
     return true;
 }
@@ -926,6 +972,38 @@ void spu_search_check(const v128* gpr, const u8* ls);
 template <class S> bool spu_fast_tri_search(S& s) {
     const u32 i0 = s.pref(10), base = s.pref(11);
     if (!g_spu_fastsearch || i0 >= 0x3FF) return false;
+#ifndef __AVX2__
+    // four triangles per pass (lane l = triangle i + l); lanes past the hit or past 1023 are computed and ignored
+    const __m128 zero = _mm_setzero_ps(), minus1 = _mm_set1_ps(-1.0f);
+    const __m128i swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const auto word = [&](u32 off) { u32 v; memcpy(&v, s.ls + off, 4); return (int)v; };
+    const auto gather = [&](const u32* off, u32 add) {   // big-endian words of LS at the offsets
+        return _mm_castsi128_ps(_mm_shuffle_epi8(_mm_setr_epi32(word(off[0] + add), word(off[1] + add), word(off[2] + add), word(off[3] + add)), swap));
+    };
+    const __m128 px = _mm_castsi128_ps(_mm_set1_epi32((int)s.gpr[12].w[3]));   // element 0 (x)
+    const __m128 pz = _mm_castsi128_ps(_mm_set1_epi32((int)s.gpr[12].w[1]));   // element 2 (z)
+    u32 i = i0, stop;
+    for (;; i += 4) {
+        u32 o0[4], o1[4], o2[4];
+        for (u32 l = 0; l < 4; l++) {
+            const u32 a = i * 48 + base + 48 * l;
+            o0[l] = a & 0x3FFF0; o1[l] = (a + 16) & 0x3FFF0; o2[l] = (a + 32) & 0x3FFF0;
+        }
+        const __m128 v0x = gather(o0, 0), v0z = gather(o0, 8), v1x = gather(o1, 0), v1z = gather(o1, 8);
+        const __m128 v2x = gather(o2, 0), v2z = gather(o2, 8);
+        const __m128 dx = sat4(_mm_sub_ps(px, v0x)), dz = sat4(_mm_sub_ps(pz, v0z));
+        const __m128 e1x = sat4(_mm_sub_ps(v1x, v0x)), e1z = sat4(_mm_sub_ps(v1z, v0z));
+        const __m128 e2x = sat4(_mm_sub_ps(v2x, v0x)), e2z = sat4(_mm_sub_ps(v2z, v0z));
+        const __m128 p7 = sat4(_mm_mul_ps(e2z, dx)), p8 = sat4(_mm_mul_ps(dz, e1x)), p5 = sat4(_mm_mul_ps(e2z, e1x));
+        const __m128 u = sat4(fnma_ps_ftz(e2x, dz, p7)), v = sat4(fnma_ps_ftz(dx, e1z, p8));
+        const __m128 det = sat4(fnma_ps_ftz(e2x, e1z, p5));
+        const __m128 out = _mm_or_ps(_mm_or_ps(_mm_cmpgt_ps(sat4(_mm_mul_ps(u, minus1)), zero), _mm_cmpgt_ps(sat4(_mm_add_ps(u, v)), det)),
+                                     _mm_cmpgt_ps(sat4(_mm_mul_ps(v, minus1)), zero));
+        const u32 hits = ~(u32)_mm_movemask_ps(out) & 0xF;
+        if (hits && i + (u32)__builtin_ctz(hits) <= 0x3FF) { stop = i + (u32)__builtin_ctz(hits); break; }   // first hit
+        if (i + 3 >= 0x3FF) { stop = 0x3FF; break; }   // none up to the last triangle: its pass runs translated
+    }
+#else
     // eight triangles per pass (lane l = triangle i + l); lanes past the hit or past 1023 are computed and ignored
     const __m256 hi = _mm256_set1_ps(FLT_MAX), lo = _mm256_set1_ps(-FLT_MAX), zero = _mm256_setzero_ps(), minus1 = _mm256_set1_ps(-1.0f);
     const auto sat = [&](__m256 x) { return _mm256_max_ps(_mm256_min_ps(x, hi), lo); };
@@ -959,6 +1037,7 @@ template <class S> bool spu_fast_tri_search(S& s) {
         if (hits && i + (u32)__builtin_ctz(hits) <= 0x3FF) { stop = i + (u32)__builtin_ctz(hits); break; }   // first hit
         if (i + 7 >= 0x3FF) { stop = 0x3FF; break; }   // none up to the last triangle: its pass runs translated
     }
+#endif
     i = stop;
     if (i == i0) return false;
     s.instructions += (u64)(i - i0) * 43;

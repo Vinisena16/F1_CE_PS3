@@ -41,15 +41,30 @@ std::unordered_map<u64, IdxRegion> g_idx_regions;
 template <class V> struct PtrCache {
     static constexpr u32 N = 16384;
     struct Slot { u64 key; V* v; };
+    // the keys looked up last, in front (a draw mostly uses the buffers of the draws before it): the 256 KB table below
+    // missed the cache on most lookups (~4% of the renderer thread)
+    Slot recent[8] = {};
     Slot slot[N] = {};
     template <class Map> V& get(Map& m, u64 key) {
+        Slot& r = recent[(key >> 14) & 7];
+        if (r.key == key && r.v) return *r.v;
         Slot& e = slot[key & (N - 1)];
         if (e.key != key || !e.v) e = {key, &m[key]};
+        r = e;
         return *e.v;
     }
-    void drop(u64 key) { Slot& e = slot[key & (N - 1)]; if (e.key == key) e.v = nullptr; }
-    bool has(u64 key) const { const Slot& e = slot[key & (N - 1)]; return e.key == key && e.v; }
-    void clear() { memset(slot, 0, sizeof(slot)); }
+    void drop(u64 key) {
+        Slot& e = slot[key & (N - 1)];
+        if (e.key == key) e.v = nullptr;
+        Slot& r = recent[(key >> 14) & 7];
+        if (r.key == key) r.v = nullptr;
+    }
+    bool has(u64 key) const {
+        const Slot& r = recent[(key >> 14) & 7];
+        const Slot& e = slot[key & (N - 1)];
+        return (r.key == key && r.v) || (e.key == key && e.v);
+    }
+    void clear() { memset(recent, 0, sizeof(recent)); memset(slot, 0, sizeof(slot)); }
 };
 PtrCache<IdxEntry> g_idx_cache_ptr;
 PtrCache<IdxRegion> g_idx_regions_ptr;
@@ -118,11 +133,6 @@ std::string shared_mem_report() {
     return b;
 }
 
-inline u32 g_first_attr(const u32* group_of, u32 g) {
-    for (u32 i = 0; i < 16; i++) if (group_of[i] == g) return i;
-    return 0;
-}
-
 // sets u_va for the attributes of this draw (vertices min_v .. max_v); the draw then uses base vertex 0
 void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
     u32 input_mask = reg(0x1FF0), nverts = max_v - min_v + 1;
@@ -133,9 +143,9 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
     auto hash_of = [&](u32 ea, u32 n) {
         u64 memo_key = ((u64)ea << 32) ^ n;
         for (u32 m = 0; m < nmemo; m++) if (memo[m].key == memo_key) return memo[m].h;
-        u64 th = prof_usec();
+        u64 th = dt_usec();
         u64 h = hash_range(gmem(ea), n, n > 65536 ? 64 : 8);
-        g_prof.t_hash += prof_usec() - th;
+        g_prof.t_hash += dt_usec() - th;
         g_prof.hashed += n;
         if (nmemo < 16) memo[nmemo++] = {memo_key, h};
         return h;
@@ -145,14 +155,17 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
         ptrdiff_t roff;
         u8* rp = ring_alloc(n, &roff);
         if (!rp) return -1;
-        u64 tc = prof_usec();
+        u64 tc = dt_usec();
         memcpy(rp, gmem(ea), n);
-        g_prof.t_conv += prof_usec() - tc;
+        g_prof.t_conv += dt_usec() - tc;
         return (long long)roff;
     };
     // Attributes interleaved in one record share a region: the buffer is hashed and copied once, not once per attribute
     // (va_fetch reads bytes at any offset). Same stride, and together they fit in a record.
-    u32 group_ea[16], group_end[16], group_of[16];
+    u32 group_ea[16], group_end[16], group_of[16], group_stride[16];
+    // the group's region: offset of record min_v in the vertex heap, or -1 (streamed); found once for all its attributes
+    long long group_base[16];
+    bool group_done[16] = {};
     u32 ngroups = 0;
     for (u32 i = 0; i < 16; i++) {
         u32 fmt = reg(0x1740 + i * 4);
@@ -164,10 +177,10 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
         u32 end = ea + (type == 6 ? 4 : std::min(size, 4u) * (type == 2 ? 4 : type == 4 || type == 7 ? 1 : 2));
         u32 g = 0;
         for (; g < ngroups; g++) {
-            if (((reg(0x1740 + g_first_attr(group_of, g) * 4) >> 8) & 0xFF) != stride) continue;
+            if (group_stride[g] != stride) continue;
             if (std::max(end, group_end[g]) - std::min(ea, group_ea[g]) <= stride) break;
         }
-        if (g == ngroups) { group_ea[g] = ea; group_end[g] = end; ngroups++; }
+        if (g == ngroups) { group_ea[g] = ea; group_end[g] = end; group_stride[g] = stride; ngroups++; }
         group_ea[g] = std::min(ea, group_ea[g]);
         group_end[g] = std::max(end, group_end[g]);
         group_of[i] = g;
@@ -190,8 +203,15 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
         long long base = -1;   // byte offset of the attribute's record rmin
         bool in_ring = true;
         const u32 attr_ea = base_ea;
-        if (stride && freq <= 1) {
-            const u32 base_ea = group_ea[group_of[i]], elem = group_end[group_of[i]] - base_ea;
+        if (stride && freq <= 1 && group_done[group_of[i]]) {   // (the group's region was found for an earlier attribute)
+            if (group_base[group_of[i]] >= 0) {
+                base = group_base[group_of[i]] + (attr_ea - group_ea[group_of[i]]);
+                in_ring = false;
+            }
+        } else if (stride && freq <= 1) {
+            const u32 g = group_of[i], base_ea = group_ea[g], elem = group_end[g] - base_ea;
+            group_done[g] = true;
+            group_base[g] = -1;
             u64 key = mix64(((u64)base_ea << 32) ^ (stride << 8) ^ elem) ^ 0x7f4a7c15ull;
             RawRegion& re = raw_region(key);
             if (re.base_ea != base_ea || re.stride != stride || re.elem != elem) {
@@ -208,7 +228,7 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                 re.bytes = n;
                 re.first = first; re.count = count;
                 if (re.off == ~0u) return;
-                u64 tc = prof_usec();
+                u64 tc = dt_usec();
                 heap_copy_begin();
                 for (u32 done = 0; done < n;) {   // in pieces of at most one ring segment
                     u32 k = std::min(n - done, RING_SEG);
@@ -219,7 +239,7 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                     heap_copy(roff, re.off + done, k);
                     done += k;
                 }
-                g_prof.t_conv += prof_usec() - tc;
+                g_prof.t_conv += dt_usec() - tc;
                 g_prof.conv_verts += count;
             };
             bool covers = re.off != ~0u && min_v >= re.first && max_v < re.first + re.count;
@@ -238,9 +258,9 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                     static const u32 sparse_min = getenv("F1CE_VTX_SPARSE_MIN") ? (u32)atoi(getenv("F1CE_VTX_SPARSE_MIN")) : 65536;   // debug
                     bool sparse_ok = false;
                     if (n > sparse_min && re.sentinel && !re.partial && g_frame - re.last_change > 60 && (g_frame + (key >> 7)) % 8 != 0) {
-                        u64 th = prof_usec();
+                        u64 th = dt_usec();
                         sparse_ok = (hash_range(gmem(ea), n, 256) | 1) == re.sentinel;
-                        g_prof.t_hash += prof_usec() - th;
+                        g_prof.t_hash += dt_usec() - th;
                         g_prof.hashed += n / 32;
                         if (stale_check() && sparse_ok && hash_of(ea, n) != re.hash && stale_log())
                             LOG_W("stale check: vertex region %08x (%u bytes) changed, the sparse check missed it (frame %llu, last change %llu)",
@@ -279,7 +299,8 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                 re.seen_frame = g_frame;   // first sighting (ring-buffer data at a new address every frame): streamed
             }
             if (re.off != ~0u && min_v >= re.first && max_v < re.first + re.count) {
-                base = (long long)re.off + (long long)(rmin - re.first) * stride + (attr_ea - base_ea);
+                group_base[g] = (long long)re.off + (long long)(rmin - re.first) * stride;
+                base = group_base[g] + (attr_ea - base_ea);
                 in_ring = false;
             }
         }
@@ -301,7 +322,6 @@ bool gather_indices(bool indexed, DrawGeom& out) {
     constexpr u32 RESTART = 0xFFFFFFFFu;
     u32 min_v = ~0u, max_v = 0, idx_count = 0;
     ptrdiff_t idx_offset = 0;   // index lists stay absolute: every draw uses base vertex -min_v
-    u64 ti0 = prof_usec();
     {
         auto& ranges = indexed ? g_index_ranges : g_array_ranges;
         u32 first = ranges[0].first, count = 0;   // the game splits long draws into 256-element commands

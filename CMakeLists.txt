@@ -136,9 +136,18 @@ else()
   list(APPEND RUNTIME_SOURCES runtime/host_null.cpp runtime/rsx_null.cpp)
 endif()
 
-# x86-64-v3 (AVX2/FMA): needed for fused VMX multiply-add and fast byte swaps.
-# Spelled out as features because zig's driver does not accept -march=x86-64-v3.
-set(ARCH_FLAGS -msse4.2 -mpopcnt -mavx -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mmovbe -mf16c)
+# x86-64 level (runtime/isa.h): v3 = AVX2/FMA, the default (fused multiply-add and fast byte swaps in hardware); v2 =
+# SSE4.2 for processors without AVX2, built as f1ce_compat / f1ce_online_compat (the launchers start them on such a CPU;
+# fused multiply-add in software, same results). Spelled out as features because zig's driver does not accept -march.
+set(F1CE_ARCH v3 CACHE STRING "x86-64 level: v3 (AVX2, the default) or v2 (SSE4.2: f1ce_compat for CPUs without AVX2)")
+set_property(CACHE F1CE_ARCH PROPERTY STRINGS v3 v2)
+if(F1CE_ARCH STREQUAL "v3")
+  set(ARCH_FLAGS -msse4.2 -mpopcnt -mavx -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mmovbe -mf16c)
+elseif(F1CE_ARCH STREQUAL "v2")
+  set(ARCH_FLAGS -msse4.2 -mpopcnt)
+else()
+  message(FATAL_ERROR "F1CE_ARCH must be v3 or v2")
+endif()
 
 add_library(ppu_generated OBJECT ${GENERATED_SOURCES})
 # files whose giant functions (up to ~14k lines) take hours to compile instrumented: trained without a profile
@@ -202,6 +211,9 @@ endif()
 
 function(f1ce_game target generated)
   add_executable(${target} $<TARGET_OBJECTS:f1ce_runtime> $<TARGET_OBJECTS:${generated}> $<TARGET_OBJECTS:spu_aot>)
+  if(F1CE_ARCH STREQUAL "v2")
+    set_target_properties(${target} PROPERTIES OUTPUT_NAME ${target}_compat)   # (exitspawn keeps the suffix: loader.cpp)
+  endif()
   if(F1CE_HOST STREQUAL "SDL")
     target_link_libraries(${target} PRIVATE SDL3::SDL3-static)
     if(F1CE_VULKAN)

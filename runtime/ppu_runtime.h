@@ -20,6 +20,7 @@ using s64 = int64_t;
 #endif
 
 #define FORCE_INLINE inline __attribute__((always_inline))
+#include "isa.h"
 
 // ------------------------------------------------------------------ guest memory
 // The whole 32-bit PS3 effective address space is reserved in one host block.

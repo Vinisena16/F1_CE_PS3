@@ -277,6 +277,11 @@ fi
 [ "$gamescope" = 1 ] && default F1CE_FULLSCREEN 1
 
 # ------------------------------------------------------------------ run
+# a processor without AVX2 (x86-64-v3) runs the build for older processors (SSE4.2) when the package has it (the
+# launcher makes the same choice)
+v3=1
+for f in avx2 fma bmi1 bmi2 movbe f16c; do grep -q -w "$f" /proc/cpuinfo 2>/dev/null || v3=0; done
+[ "$v3" = 0 ] && [ -x "$HERE/usr/bin/f1ce_compat" ] && BIN="$HERE/usr/bin/f1ce_compat"
 unset F1CE_GAME_DIR F1CE_DIRECT
 cd "$DATA_DIR" || exit 1
 # shellcheck disable=SC2086

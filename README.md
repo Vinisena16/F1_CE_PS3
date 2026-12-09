@@ -31,8 +31,10 @@ on gamepads, keyboards and steering wheels with force feedback.
   `PS3_GAME` folder dumped from your disc. The game decrypts `USRDIR/EBOOT.BIN` itself and checks it is the 01.00
   executable, so you don't need a decrypted `EBOOT.elf`. Other releases and updates are not supported.
 - **Windows 10 or 11 (64-bit)**, or **Linux x86-64** with glibc 2.28 or newer, including the **Steam Deck**.
-- A CPU with **AVX2** (Intel Core 4th generation "Haswell" / AMD Ryzen or newer). The game is CPU-heavy, the 60 fps
-  mode most of all.
+- A CPU with **SSE4.2** (Intel Core 1st generation "Nehalem" / AMD FX "Bulldozer" or newer). Processors with **AVX2**
+  (Intel Core 4th generation "Haswell" / AMD Ryzen or newer) run the main build; older ones get `f1ce_compat`, the same
+  game built without AVX2, which is slower. The launcher picks the right one. The game is CPU-heavy, the 60 fps mode
+  most of all.
 - A GPU with **OpenGL 3.3** or **Vulkan**.
 
 ## Installing
@@ -133,10 +135,13 @@ python tools/recomp.py                     # translate EBOOT.elf -> generated/*.
 python tools/recomp.py online              # ONLINE.BIN (input/ONLINE.elf) -> generated_online/, for f1ce_online
 cmake -S . -B build-win -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/windows-llvm-mingw.cmake -DF1CE_VULKAN=ON
 cmake --build build-win -j 6               # f1ce.exe, f1ce_online.exe and the launchers
+# the build for processors without AVX2 (SSE4.2): f1ce_compat.exe, f1ce_online_compat.exe, next to the others
+cmake -S . -B build-compat -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/windows-llvm-mingw.cmake -DF1CE_VULKAN=ON -DF1CE_ARCH=v2
+cmake --build build-compat -j 6 --target f1ce f1ce_online
 ```
 
-Linux is built from Windows with one command, `sh linux/build_from_windows.sh`, which runs the zig cross build and
-packages the AppImage. A native Linux build (`linux/build.sh` or `linux/Dockerfile`) adds Wayland and PipeWire.
+Linux is built from Windows with one command, `sh linux/build_from_windows.sh`, which runs the zig cross build (both
+builds) and packages the AppImage. A native Linux build (`linux/build.sh` or `linux/Dockerfile`) adds Wayland and PipeWire.
 An optimised Windows build with PGO and ThinLTO is described in the technical README.
 
 The translated SPU code in `generated/spu/` stays in the repository, because it needs code paths recorded in play.

@@ -297,7 +297,9 @@ struct Img {
     u32 w = 0, h = 0, nlevels = 1, id = 0;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     bool cube = false;
+    bool ms_target = false;   // receives a multisampled surface's resolve (its colour, or the depth attached to it)
     std::vector<std::pair<u64, u32>> slots;   // descriptor array entries using it
+    u32 last_sampler = ~0u, last_slot = 0;    // the entry tex_slot gave last (no map lookup when drawn again the same way)
 };
 constexpr u32 MAX_SLOTS = 32768;
 VkDescriptorSet g_set0, g_set1;
@@ -324,16 +326,21 @@ void write_slot(u32 slot, bool cube, VkImageView view, VkSampler s) {
     vkUpdateDescriptorSets(g_dev, 1, &w, 0, nullptr);
 }
 u32 tex_slot(Img* im, u32 sampler_id) {
+    if (im->last_sampler == sampler_id) return im->last_slot;   // (entries go only with the image: destroy_image)
     u64 key = ((u64)im->id << 24) | sampler_id;
     auto it = g_slot_map.find(key);
-    if (it != g_slot_map.end()) return it->second;
     u32 slot;
-    if (!g_slot_free.empty()) { slot = g_slot_free.back(); g_slot_free.pop_back(); }
-    else if (g_slot_next < MAX_SLOTS) slot = g_slot_next++;
-    else { LOG_W("rsx: out of texture descriptors"); return 0; }
-    write_slot(slot, im->cube, im->view, g_samplers[sampler_id]);
-    g_slot_map[key] = slot;
-    im->slots.push_back({key, slot});
+    if (it != g_slot_map.end()) slot = it->second;
+    else {
+        if (!g_slot_free.empty()) { slot = g_slot_free.back(); g_slot_free.pop_back(); }
+        else if (g_slot_next < MAX_SLOTS) slot = g_slot_next++;
+        else { LOG_W("rsx: out of texture descriptors"); return 0; }
+        write_slot(slot, im->cube, im->view, g_samplers[sampler_id]);
+        g_slot_map[key] = slot;
+        im->slots.push_back({key, slot});
+    }
+    im->last_sampler = sampler_id;
+    im->last_slot = slot;
     return slot;
 }
 
@@ -490,7 +497,6 @@ std::unordered_map<u32, DepthSurface> g_depths;
 std::unordered_map<u64, Surface> g_surface_spares;
 std::vector<u32> g_ms_surfaces;
 u32 g_surf_epoch = 0;
-std::map<u32, u32> g_frame_targets;
 
 // the render pass being recorded
 struct Pass { bool on = false; VkImageView color = 0, depth = 0; Img* color_img = nullptr; Img* depth_img = nullptr; u32 w = 0, h = 0; VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT; u32 offset = 0; } g_pass;
@@ -603,6 +609,7 @@ bool resolve_ms(Surface& s) {
     return true;
 }
 void resolve_for(Img* tex) {
+    if (!tex->ms_target) return;   // (the shadow maps, most surface reads: no map lookups per draw)
     for (u32 off : g_ms_surfaces) {
         auto it = g_surfaces.find(off);
         if (it != g_surfaces.end() && (it->second.tex == tex || it->second.attached_depth == tex)) resolve_ms(it->second);
@@ -708,13 +715,25 @@ void write_back_start(Surface* s) {
 
 // the current colour surface A (+ zeta buffer); returns it (or null if unsupported). The pass starts in begin_pass.
 Surface* bind_target() {
+    // the last target's registers again in the same frame and surface epoch: the same surface and zeta buffer, without
+    // their map lookups (nearly every draw)
+    static u32 memo_r[8];
+    static Surface* memo_s = nullptr;
+    static DepthSurface* memo_d = nullptr;
+    static u64 memo_frame = ~0ull;
+    static u32 memo_epoch = 0;
+    const u32 tr[8] = {reg(0x0194), reg(0x0198), reg(0x0200), reg(0x0204), reg(0x0208), reg(0x020C), reg(0x0210), reg(0x0214)};
+    if (memo_s && memo_frame == g_frame && memo_epoch == g_surf_epoch && !memo_s->stale && !memcmp(memo_r, tr, sizeof(tr))) {
+        g_cur_depth = memo_d;
+        return memo_s;
+    }
+    memo_s = nullptr;
     u32 fmt = reg(0x0208);
     u32 w = reg(0x0200) >> 16, h = reg(0x0204) >> 16;
     if (!w || !h) return nullptr;
     bool main = reg(0x0194) == CTX_MAIN;
     if (!main && reg(0x0194) != CTX_LOCAL) return nullptr;
     Surface* s = get_surface(main ? (reg(0x0210) | MAIN_SURFACE_KEY) : reg(0x0210), w, h, fmt);
-    g_frame_targets[s->offset]++;
     if (!main && (s->stale || s->sig_checked != g_frame)) {
         s->sig_bytes = std::max(1u, reg(0x020C) & 0xFFFF) * h;
         s->mem_sig = mem_mark_rendered(location_to_ea(reg(0x0210), false), s->sig_bytes);
@@ -745,6 +764,15 @@ Surface* bind_target() {
     static const bool no_msaa = getenv("F1CE_NO_MSAA") || (getenv("F1CE_MSAA") && atoi(getenv("F1CE_MSAA")) == 1);
     s->ms_active = !main && ((fmt >> 12) & 0xF) && !no_msaa;
     if (s->ms_active) ensure_ms(s);
+    if (s->ms_color) {   // (what resolve_ms writes: resolve_for looks only at images marked here)
+        s->tex->ms_target = true;
+        if (depth) depth->ms_target = true;
+    }
+    memcpy(memo_r, tr, sizeof(tr));
+    memo_s = s;
+    memo_d = g_cur_depth;
+    memo_frame = g_frame;
+    memo_epoch = g_surf_epoch;
     return s;
 }
 
@@ -844,8 +872,24 @@ struct Program {
     std::string* vs = nullptr;
     std::string* fs = nullptr;
     u32 vs_id = 0;
+    u16 vc_lo = 0, vc_hi = 467;             // the vertex program constants it reads (vc_range)
 };
 std::unordered_map<u64, Program> g_programs;
+// the constants a vertex program's GLSL reads: C[lo..hi], or all of them when it indexes with an address register
+void vc_range(const std::string& vs, u16& lo, u16& hi) {
+    u32 l = 467, h = 0;
+    for (size_t i = vs.find("C["); i != std::string::npos; i = vs.find("C[", i + 2)) {
+        if (i && (isalnum((unsigned char)vs[i - 1]) || vs[i - 1] == '_')) continue;   // (CC[, FC[)
+        if (!isdigit((unsigned char)vs[i + 2])) { lo = 0; hi = 467; return; }       // C[clamp(n + A[..]..)]
+        const u32 n = (u32)atoi(vs.c_str() + i + 2);
+        if (n >= 468) continue;   // (the declaration)
+        l = std::min(l, n);
+        h = std::max(h, n);
+    }
+    if (l > h) l = h = 0;
+    lo = (u16)l;
+    hi = (u16)h;
+}
 std::unordered_map<u64, FPInfo> g_fp_cache;
 std::unordered_map<u64, std::string> g_vp_cache;
 VkPipelineCache g_pcache;
@@ -1040,6 +1084,7 @@ Program& program_of(u64 key, u64 vh, u64 fh, u32 tex_used) {
         p.vs = &g_vp_cache[vh];
         p.fs = &g_fp_cache[fh].glsl;
         p.uses_vtex = p.vs->find("textureLod(vtex") != std::string::npos;
+        vc_range(*p.vs, p.vc_lo, p.vc_hi);
     }
     return p;
 }
@@ -1083,6 +1128,17 @@ void precompile_programs() {
 }
 
 u32 g_vp_gen = 1;   // bumped by every write to vp_words: the vertex program hash of the last draw stays valid until then
+// Fragment programs by address (and the bits of their key): the guest bytes of the instruction blocks hash_fp read, inline
+// constants left out (the game patches those between draws). A program whose blocks still match takes its hash, size
+// and translation from here: hashing every word again cost ~0.5 us per draw.
+struct FpMemo { u32 ea = ~0u, bits = 0, size = 0; u64 fh = 0; const FPInfo* info = nullptr; std::vector<u32> blocks; std::vector<__m128i> bytes; };
+FpMemo g_fp_memo[4096];
+bool fp_memo_valid(const FpMemo& m) {
+    __m128i diff = _mm_setzero_si128();
+    for (size_t i = 0; i < m.blocks.size(); i++)
+        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128((const __m128i*)gmem(m.ea + m.blocks[i])), m.bytes[i]));
+    return _mm_testz_si128(diff, diff);
+}
 Program* get_program(std::vector<float>& fp_consts) {
     u32 vp_start = reg(0x1EA0) & 511;
     static u32 memo_gen = 0, memo_start = 0, vp_len = 0;
@@ -1098,34 +1154,55 @@ Program* get_program(std::vector<float>& fp_consts) {
     u32 fp_ctl = reg(0x08E4);
     u32 fp_ea = location_to_ea(fp_ctl & ~3u, (fp_ctl & 3) == 2);
     u32 shader_control = reg(0x1D60);
-    u32 fp_size;
-    u64 fh = hash_fp(fp_ea, fp_size) ^ ((u64)(shader_control & 0x4E) << 56);
     u32 cube_mask = 0;
     for (u32 u = 0; u < 16; u++)
         if ((reg(0x1A0C + u * 0x20) & 0x80000000) && (reg(0x1A04 + u * 0x20) & 4)) cube_mask |= 1u << u;
-    if (cube_mask) fh ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
-
-    auto fit = g_fp_cache.find(fh);
-    if (fit == g_fp_cache.end()) {
-        g_fp_stop_here = false;
-        g_fp_hash_cur = fh;
-        fit = g_fp_cache.emplace(fh, translate_fp(fp_ea, shader_control, cube_mask)).first;
+    const u32 bits = (shader_control & 0x4E) | cube_mask << 8;
+    FpMemo& fm = g_fp_memo[mix64((u64)fp_ea << 32 | bits) >> 52];
+    u32 fp_size;
+    u64 fh;
+    const FPInfo* fpi;
+    if (fm.info && fm.ea == fp_ea && fm.bits == bits && fp_memo_valid(fm)) {
+        fh = fm.fh; fp_size = fm.size; fpi = fm.info;
+        g_prof.fp_memo_hits++;
+    } else {
+        fm.blocks.clear();
+        fh = hash_fp(fp_ea, fp_size, &fm.blocks) ^ ((u64)(shader_control & 0x4E) << 56);
+        if (cube_mask) fh ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
+        auto fit = g_fp_cache.find(fh);
+        if (fit == g_fp_cache.end()) {
+            g_fp_stop_here = false;
+            g_fp_hash_cur = fh;
+            fit = g_fp_cache.emplace(fh, translate_fp(fp_ea, shader_control, cube_mask)).first;
+        }
+        fpi = &fit->second;
+        fm.ea = fp_ea; fm.bits = bits; fm.size = fp_size; fm.fh = fh; fm.info = fpi;
+        fm.bytes.resize(fm.blocks.size());
+        for (size_t i = 0; i < fm.blocks.size(); i++) fm.bytes[i] = _mm_loadu_si128((const __m128i*)gmem(fp_ea + fm.blocks[i]));
+        g_prof.fp_memo_miss++;
     }
-    const FPInfo& fpi = fit->second;
-    fp_consts.resize(std::max<size_t>(fpi.const_offsets.size(), 1) * 4);
-    for (size_t i = 0; i < fpi.const_offsets.size(); i++)
+    fp_consts.resize(std::max<size_t>(fpi->const_offsets.size(), 1) * 4);
+    for (size_t i = 0; i < fpi->const_offsets.size(); i++)
         for (int k = 0; k < 4; k++) {
-            u32 v = fp_word(fp_ea + fpi.const_offsets[i] + k * 4);
+            u32 v = fp_word(fp_ea + fpi->const_offsets[i] + k * 4);
             memcpy(&fp_consts[i * 4 + k], &v, 4);
         }
-    if (!g_vp_cache.count(vh)) g_vp_cache.emplace(vh, translate_vp(vp_start).glsl);
     u64 key = vh * 31 + fh;
+    static u64 last_key = ~0ull;   // (programs are never erased: the pointer stays valid)
+    static Program* last = nullptr;
+    if (key == last_key) return last;
     auto pit = g_programs.find(key);
-    if (pit != g_programs.end()) return &pit->second;
-    db_record(vp_start, vp_len, fp_ea, fp_size, shader_control, cube_mask, vh, fh);
-    LOG_I("rsx: new program (vp %u instr @%u, fp %u bytes, %zu consts) vp_%016llx fp_%016llx: compiling in the background",
-          vp_len, vp_start, fp_size, fpi.const_offsets.size(), (unsigned long long)vh, (unsigned long long)fh);
-    return &program_of(key, vh, fh, fpi.tex_used);
+    if (pit == g_programs.end()) {   // (a known program's vertex program is translated already)
+        if (!g_vp_cache.count(vh)) g_vp_cache.emplace(vh, translate_vp(vp_start).glsl);
+        db_record(vp_start, vp_len, fp_ea, fp_size, shader_control, cube_mask, vh, fh);
+        LOG_I("rsx: new program (vp %u instr @%u, fp %u bytes, %zu consts) vp_%016llx fp_%016llx: compiling in the background",
+              vp_len, vp_start, fp_size, fpi->const_offsets.size(), (unsigned long long)vh, (unsigned long long)fh);
+        last = &program_of(key, vh, fh, fpi->tex_used);
+    } else {
+        last = &pit->second;
+    }
+    last_key = key;
+    return last;
 }
 
 // ------------------------------------------------------------------ rings and heaps
@@ -1345,8 +1422,9 @@ Img* upload_texture(u32 unit, bool* is_surface, int* depth_func) {
         // Textures that have not changed for 60 frames are not read in full every frame (~60 MB of track textures at the
         // grid): over 64 KB a full check every 32 frames (staggered), a word per KB every 4 frames in between and nothing
         // on the others; 16-64 KB a word per 256 bytes on 7 frames of 8. A texture streamed into the same memory rewrites
-        // nearly every line, so the sparse words see it.
-        if (!linear && size > 16384 && g_frame - e.last_change > 60) {
+        // nearly every line, so the sparse words see it. (Compressed textures with the linear bit too: a 2.6 MB DXT5 of
+        // the race, 4096x640, was read in full every frame and never changed.)
+        if ((!linear || dxt) && size > 16384 && g_frame - e.last_change > 60) {
             const bool big = size > 65536;
             const u64 phase = (g_frame + key) % (big ? 32 : 8);
             if (phase != 0) {
@@ -1368,7 +1446,7 @@ Img* upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     (linear ? g_prof.tex_lin : size > 65536 ? g_prof.tex_big : g_prof.tex_small) += size;
     TexEntry& te = g_textures[key];
     te.checked_frame = g_frame;
-    te.sentinel = !linear && size > 16384 ? hash_range(gmem(ea), size, size > 65536 ? 1024 : 256) | 1 : 0;
+    te.sentinel = (!linear || dxt) && size > 16384 ? hash_range(gmem(ea), size, size > 65536 ? 1024 : 256) | 1 : 0;
     if (te.tex && te.hash == hsh) return te.tex;
     // debug (F1CE_TEX_UPLOAD_LOG=1): the textures whose contents change most often, every 300 frames
     static const bool up_log = getenv("F1CE_TEX_UPLOAD_LOG") != nullptr;
@@ -1763,20 +1841,23 @@ void bind_sets() {
 u64 g_draws = 0;
 // the last copies in the uniform ring: valid while the ring stays in their segment (it is reused after a full turn)
 u32 g_vc_ver = 0;          // vp_ver of the copied constants
-ptrdiff_t g_vc_off = 0;
+ptrdiff_t g_vc_off = 0;    // (where C[0] would be: only C[g_vc_lo..g_vc_hi] were copied)
 u32 g_vc_seg = ~0u;
+u32 g_vc_lo = 0, g_vc_hi = 0;
 VkDrawParams g_last_params;
 ptrdiff_t g_params_off = 0;
 u32 g_params_seg = ~0u;
 
 void draw(bool indexed) {
     if (rsx::g_report_want.load(std::memory_order_relaxed)) zpass_service();   // the game waits for a report
-    u64 t0 = prof_usec();
+    static u32 calls = 0;
+    g_draw_timed = (++calls & 7) == 0;   // (the detailed timers: one draw in 8, scaled at the perf line)
+    u64 t0 = dt_usec();
     Surface* target = bind_target();
     if (!target || cube_face_skipped(g_cube_faces, target->offset, g_frame)) return;
     static std::vector<float> fp_consts;
     Program* p = get_program(fp_consts);
-    u64 t1 = prof_usec();
+    u64 t1 = dt_usec();
     g_prof.program += t1 - t0;
     if (g_prim < 1 || g_prim > 10) return;
     static const VkPrimitiveTopology topos[11] = {
@@ -1795,70 +1876,137 @@ void draw(bool indexed) {
     for (float& r : dp.remap) r = (float)0xaae4;
     std::fill(dp.tex_scale, dp.tex_scale + 32, 1.0f);
     static int stale_slot[16] = {};   // a disabled unit keeps its last texture, as an OpenGL binding does
-    u64 tu0 = prof_usec();
-    for (u32 u = 0; u < 16; u++) {
-        dp.slot[u] = stale_slot[u];
-        if (!(reg(0x1A0C + u * 0x20) & 0x80000000)) continue;
-        u32 conv = 0;
-        {
-            u32 a = reg(0x1A08 + u * 0x20);
-            conv |= (a >> 20) & 0xF;
-            if (((a >> 12) & 0xF) == 1) conv |= 16;
-        }
-        if (reg(0x1A04 + u * 0x20) & 4) {
-            // the game leaves the cube map enabled while it renders that cube's faces: looking at it for a program that does
-            // not read it copied the face after nearly every draw of the pass (~440 blits per frame, each ending the render pass)
-            if (!(p->tex_used >> u & 1)) continue;
-            Img* ct = cube_texture(u);
-            if (ct) sampled(ct);
+    const auto cube_slot = [](Img* ct) {
+        static const u32 sampler = [] {
             SamplerKey k{};
             k.mag = k.min = VK_FILTER_LINEAR; k.mip = VK_SAMPLER_MIPMAP_MODE_NEAREST;
             k.u = k.v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            dp.slot[u] = ct ? (int)tex_slot(ct, get_sampler(k)) : 0;
-            dp.remap[u] = (float)((reg(0x1A10 + u * 0x20) & 0xFFFF) | (conv << 16));
-            continue;
+            return get_sampler(k);
+        }();
+        return ct ? (int)tex_slot(ct, sampler) : 0;
+    };
+    // A draw with the previous draw's texture registers (two draws of three in a race), in the same frame and surface
+    // epoch and with the same program, gets the same textures: their parameters are copied from that draw. Only its
+    // surface reads and cube maps are looked at again (a multisampled surface may need its resolve, a pass that renders
+    // into a surface the draw reads must end). Not after a unit whose texture is chosen per draw (a depth and a colour
+    // surface at its offset).
+    struct TexReuse {
+        u32 r[128 + 16]; u64 frame = ~0ull; u32 epoch = 0; const Program* p = nullptr; bool ok = false;
+        int slot[16]; float flip[16], scale[32], depth[16], remap[16];
+        u32 surf_units = 0, cube_units = 0; Img* surf[16];
+    };
+    static TexReuse tr;
+    u32 tex_regs[128 + 16];
+    memcpy(tex_regs, &R[0x1A00 >> 2], 512);
+    memcpy(tex_regs + 128, &R[0x1840 >> 2], 64);
+    u64 tu0 = dt_usec();
+    if (tr.ok && tr.frame == g_frame && tr.epoch == g_surf_epoch && tr.p == p && !memcmp(tr.r, tex_regs, sizeof(tex_regs))) {
+        g_prof.tex_same++;
+        memcpy(dp.slot, tr.slot, sizeof(dp.slot));
+        memcpy(dp.tex_flip, tr.flip, sizeof(dp.tex_flip));
+        memcpy(dp.tex_scale, tr.scale, sizeof(dp.tex_scale));
+        memcpy(dp.tex_depth, tr.depth, sizeof(dp.tex_depth));
+        memcpy(dp.remap, tr.remap, sizeof(dp.remap));
+        for (u32 m = tr.surf_units; m; m &= m - 1) {
+            const u32 u = (u32)__builtin_ctz(m);
+            resolve_for(tr.surf[u]);
+            if (p->tex_used >> u & 1) sampled(tr.surf[u]);
         }
-        bool from_surface;
-        int depth_func;
-        struct UnitMemo { u32 r[7]; u64 frame = ~0ull; u32 epoch = 0; Img* t = nullptr; bool surf = false; int dfunc = 0; int slot = 0; };
-        static UnitMemo memo[16];
-        UnitMemo& um = memo[u];
-        const u32 ur[7] = {reg(0x1A00 + u * 0x20), reg(0x1A04 + u * 0x20), reg(0x1A08 + u * 0x20), reg(0x1A0C + u * 0x20),
-                           reg(0x1A14 + u * 0x20), reg(0x1A18 + u * 0x20), reg(0x1840 + u * 4)};
-        bool memo_hit = um.frame == g_frame && um.epoch == g_surf_epoch && memcmp(um.r, ur, sizeof(ur)) == 0;
-        Img* t;
-        if (memo_hit) {
-            g_prof.memo_hits++;
-            t = um.t; from_surface = um.surf; depth_func = um.dfunc;
-            if (from_surface && t) resolve_for(t);
-        } else {
-            g_prof.memo_miss++;
-            t = upload_texture(u, &from_surface, &depth_func);
-            bool ambiguous = depth_func == 9 || (from_surface && (depth_func == 0 || depth_func == 12) && g_depths.count(ur[0]));
-            memcpy(um.r, ur, sizeof(ur));
-            um.frame = ambiguous ? ~0ull : g_frame;
-            um.epoch = g_surf_epoch;
-            um.t = t; um.surf = from_surface; um.dfunc = depth_func;
-            um.slot = t ? (int)tex_slot(t, unit_sampler(u, from_surface, is_depth(t->fmt))) : 0;
+        for (u32 m = tr.cube_units; m; m &= m - 1) {
+            const u32 u = (u32)__builtin_ctz(m);
+            Img* ct = cube_texture(u);
+            if (ct) sampled(ct);
+            dp.slot[u] = cube_slot(ct);
         }
-        // (only for a program that reads the unit: the game leaves the shadow map's depth bound while it draws into that
-        // map, which ended the render pass before nearly every shadow draw, ~120-240 times a frame)
-        if (t && from_surface && (p->tex_used >> u & 1)) sampled(t);
-        dp.slot[u] = stale_slot[u] = um.slot;
-        dp.tex_flip[u] = from_surface ? 1.0f : 0.0f;
-        if (reg(0x1A04 + u * 0x20) & 0x4000) {
-            u32 rect = reg(0x1A18 + u * 0x20);
-            dp.tex_scale[u * 2] = 1.0f / (float)std::max(1u, rect >> 16);
-            dp.tex_scale[u * 2 + 1] = 1.0f / (float)std::max(1u, rect & 0xFFFF);
+    } else {
+        tr.ok = true;
+        tr.surf_units = tr.cube_units = 0;
+        for (u32 u = 0; u < 16; u++) {
+            dp.slot[u] = stale_slot[u];
+            if (!(reg(0x1A0C + u * 0x20) & 0x80000000)) continue;
+            u32 conv = 0;
+            {
+                u32 a = reg(0x1A08 + u * 0x20);
+                conv |= (a >> 20) & 0xF;
+                if (((a >> 12) & 0xF) == 1) conv |= 16;
+            }
+            if (reg(0x1A04 + u * 0x20) & 4) {
+                // the game leaves the cube map enabled while it renders that cube's faces: looking at it for a program that does
+                // not read it copied the face after nearly every draw of the pass (~440 blits per frame, each ending the render pass)
+                if (!(p->tex_used >> u & 1)) continue;
+                Img* ct = cube_texture(u);
+                if (ct) sampled(ct);
+                dp.slot[u] = cube_slot(ct);
+                dp.remap[u] = (float)((reg(0x1A10 + u * 0x20) & 0xFFFF) | (conv << 16));
+                tr.cube_units |= 1u << u;
+                continue;
+            }
+            bool from_surface;
+            int depth_func;
+            struct UnitMemo { u32 r[7]; u64 frame = ~0ull; u32 epoch = 0; Img* t = nullptr; bool surf = false; int dfunc = 0; int slot = 0; };
+            static UnitMemo memo[16];
+            // The result depends only on these seven registers (upload_texture and unit_sampler read no others), so a unit
+            // that alternates between textures finds the others' results here (by their registers, this frame and epoch)
+            static UnitMemo shared[512];
+            UnitMemo& um = memo[u];
+            const u32 ur[7] = {reg(0x1A00 + u * 0x20), reg(0x1A04 + u * 0x20), reg(0x1A08 + u * 0x20), reg(0x1A0C + u * 0x20),
+                               reg(0x1A14 + u * 0x20), reg(0x1A18 + u * 0x20), reg(0x1840 + u * 4)};
+            bool memo_hit = um.frame == g_frame && um.epoch == g_surf_epoch && memcmp(um.r, ur, sizeof(ur)) == 0;
+            UnitMemo* sm = nullptr;
+            if (!memo_hit) {
+                sm = &shared[(u32)(mix64(((u64)ur[0] << 32 | ur[1]) ^ ((u64)ur[2] << 32 | ur[3]) * 31 ^ ((u64)ur[4] << 32 | ur[5]) * 131 ^ ur[6]) >> 55)];
+                if (sm->frame == g_frame && sm->epoch == g_surf_epoch && memcmp(sm->r, ur, sizeof(ur)) == 0) {
+                    um = *sm;
+                    memo_hit = true;
+                    g_prof.memo_shared++;
+                }
+            }
+            Img* t;
+            if (memo_hit) {
+                g_prof.memo_hits++;
+                t = um.t; from_surface = um.surf; depth_func = um.dfunc;
+                if (from_surface && t) resolve_for(t);
+            } else {
+                g_prof.memo_miss++;
+                t = upload_texture(u, &from_surface, &depth_func);
+                bool ambiguous = depth_func == 9 || (from_surface && (depth_func == 0 || depth_func == 12) && g_depths.count(ur[0]));
+                if (ambiguous) tr.ok = false;
+                memcpy(um.r, ur, sizeof(ur));
+                um.frame = ambiguous ? ~0ull : g_frame;
+                um.epoch = g_surf_epoch;
+                um.t = t; um.surf = from_surface; um.dfunc = depth_func;
+                um.slot = t ? (int)tex_slot(t, unit_sampler(u, from_surface, is_depth(t->fmt))) : 0;
+                *sm = um;
+            }
+            // (only for a program that reads the unit: the game leaves the shadow map's depth bound while it draws into that
+            // map, which ended the render pass before nearly every shadow draw, ~120-240 times a frame)
+            if (t && from_surface && (p->tex_used >> u & 1)) sampled(t);
+            if (t && from_surface) { tr.surf_units |= 1u << u; tr.surf[u] = t; }
+            dp.slot[u] = stale_slot[u] = um.slot;
+            dp.tex_flip[u] = from_surface ? 1.0f : 0.0f;
+            if (reg(0x1A04 + u * 0x20) & 0x4000) {
+                u32 rect = reg(0x1A18 + u * 0x20);
+                dp.tex_scale[u * 2] = 1.0f / (float)std::max(1u, rect >> 16);
+                dp.tex_scale[u * 2 + 1] = 1.0f / (float)std::max(1u, rect & 0xFFFF);
+            }
+            dp.tex_depth[u] = (float)depth_func;
+            if (depth_func >= 1 && depth_func <= 8 && ((reg(0x1A14 + u * 0x20) >> 24) & 0xF) != 1) dp.tex_depth[u] = (float)(depth_func + 16);
+            if (depth_func == 0 || depth_func == 12 || depth_func == 9) dp.remap[u] = (float)(reg(0x1A10 + u * 0x20) & 0xFFFF);
+            if (depth_func == 0 || depth_func == 12) dp.remap[u] = (float)((u32)dp.remap[u] | (conv << 16));
+            if (depth_func == 0 && !from_surface)
+                dp.remap[u] = (float)((u32)dp.remap[u] | aniso_remap_bits(reg(0x1A0C + u * 0x20), reg(0x1A14 + u * 0x20)));
         }
-        dp.tex_depth[u] = (float)depth_func;
-        if (depth_func >= 1 && depth_func <= 8 && ((reg(0x1A14 + u * 0x20) >> 24) & 0xF) != 1) dp.tex_depth[u] = (float)(depth_func + 16);
-        if (depth_func == 0 || depth_func == 12 || depth_func == 9) dp.remap[u] = (float)(reg(0x1A10 + u * 0x20) & 0xFFFF);
-        if (depth_func == 0 || depth_func == 12) dp.remap[u] = (float)((u32)dp.remap[u] | (conv << 16));
-        if (depth_func == 0 && !from_surface)
-            dp.remap[u] = (float)((u32)dp.remap[u] | aniso_remap_bits(reg(0x1A0C + u * 0x20), reg(0x1A14 + u * 0x20)));
+        memcpy(tr.r, tex_regs, sizeof(tex_regs));
+        tr.frame = g_frame;
+        tr.epoch = g_surf_epoch;
+        tr.p = p;
+        memcpy(tr.slot, dp.slot, sizeof(dp.slot));
+        memcpy(tr.flip, dp.tex_flip, sizeof(dp.tex_flip));
+        memcpy(tr.scale, dp.tex_scale, sizeof(dp.tex_scale));
+        memcpy(tr.depth, dp.tex_depth, sizeof(dp.tex_depth));
+        memcpy(tr.remap, dp.remap, sizeof(dp.remap));
     }
-    g_prof.t_upload += prof_usec() - tu0;
+    g_prof.t_upload += dt_usec() - tu0;
     for (u32 u = 0; u < 4; u++) {
         if (!(reg(0x090C + u * 0x20) & 0x80000000)) continue;
         Img* t = upload_vertex_texture(u);
@@ -1867,16 +2015,16 @@ void draw(bool indexed) {
         k.u = k.v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         dp.vslot[u] = t ? (int)tex_slot(t, get_sampler(k)) : 0;
     }
-    u64 t2 = prof_usec();
+    u64 t2 = dt_usec();
     g_prof.textures += t2 - t1;
 
-    u64 ti0 = prof_usec();
+    u64 ti0 = dt_usec();
     DrawGeom geom;
     if (!gather_indices(indexed, geom)) return;
-    u64 tat = prof_usec();
+    u64 tat = dt_usec();
     g_prof.t_index += tat - ti0;
     setup_attrs_gpu(geom.min_v, geom.max_v, dp.va);
-    u64 tun = prof_usec();
+    u64 tun = dt_usec();
     g_prof.t_pre += tun - tat;
 
     const bool encode = srgb_output();
@@ -1910,11 +2058,27 @@ void draw(bool indexed) {
         last_fc = fp_consts;
         fc_seg = g_uring.cur;
     }
-    if (g_vc_ver != vp_ver || g_vc_seg != g_uring.cur) {
-        q = ring_take(g_uring, sizeof(vp_consts), ua, &g_vc_off);
-        memcpy(q, vp_consts, sizeof(vp_consts));
+    // vertex program constants: the range the program reads, placed where the binding's offset finds C[lo] (~1500 copies
+    // a frame in a race: all 468 were 11 MB a frame). The ring's buffer reaches 64 KB past its end, so the binding's
+    // range always fits.
+    if (g_vc_ver != vp_ver || g_vc_seg != g_uring.cur || p->vc_lo < g_vc_lo || p->vc_hi > g_vc_hi) {
+        const u32 lo = p->vc_lo, lo_b = lo * 16, n = (p->vc_hi - lo + 1) * 16, shift = lo_b % ua;
+        ptrdiff_t off;
+        q = ring_take(g_uring, n + shift, ua, &off);
+        if (off + (ptrdiff_t)shift >= (ptrdiff_t)lo_b) {
+            memcpy(q + shift, &vp_consts[lo * 4], n);
+            g_vc_off = off + shift - lo_b;
+            g_vc_lo = lo;
+            g_vc_hi = p->vc_hi;
+        } else {   // (at the start of the buffer: all of them)
+            q = ring_take(g_uring, sizeof(vp_consts), ua, &g_vc_off);
+            memcpy(q, vp_consts, sizeof(vp_consts));
+            g_vc_lo = 0;
+            g_vc_hi = 467;
+        }
         g_vc_ver = vp_ver;
         g_vc_seg = g_uring.cur;
+        g_prof.vc_bytes += g_vc_hi - g_vc_lo + 1;
     }
     if (g_params_seg != g_uring.cur || memcmp(&g_last_params, &dp, sizeof(dp))) {
         q = ring_take(g_uring, sizeof(dp), ua, &g_params_off);
@@ -1923,10 +2087,10 @@ void draw(bool indexed) {
         g_params_seg = g_uring.cur;
     }
     begin_pass(target);
-    u64 ta0 = prof_usec();
+    u64 ta0 = dt_usec();
     g_prof.t_bind += ta0 - tun;
     apply_state(target, topo);
-    g_prof.t_apply += prof_usec() - ta0;
+    g_prof.t_apply += dt_usec() - ta0;
     if (g_dyn.pipe != p->pipe[cls]) { vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe[cls]); g_dyn.pipe = p->pipe[cls]; }
     const u32 dyn[3] = {(u32)g_vc_off, (u32)g_params_off, (u32)fc_off};
     if (memcmp(g_dyn.set0, dyn, sizeof(dyn))) {
@@ -1947,11 +2111,11 @@ void draw(bool indexed) {
             }
         }
     }
-    u64 tdr = prof_usec();
+    u64 tdr = dt_usec();
     if (g_heap_check) heap_check_draw(geom, dp);
     vkCmdDrawIndexed(g_cb, geom.idx_count, 1, (u32)(geom.idx_offset / 4), 0, 0);
-    g_prof.t_draw += prof_usec() - tdr;
-    g_prof.vertices += prof_usec() - t2;
+    g_prof.t_draw += dt_usec() - tdr;
+    g_prof.vertices += dt_usec() - t2;
     g_prof.draws++;
     g_prof.verts += geom.max_v - geom.min_v + 1;
     if (target->main_ea) target->wb_dirty = true;
@@ -3025,12 +3189,14 @@ void method(u32 m, u32 arg) {
     }();
     static bool inited = false;
     if (__builtin_expect(inited, 1) && m < 0x2000 && !special[m >> 2]) { R[m >> 2] = arg; return; }
-    vk_init_once();
-    inited = true;
+    if (__builtin_expect(!inited, 0)) {
+        vk_init_once();
+        inited = true;
+    }
     if (!g_plain_on) {
         for (u32 i = 0; i < 0x800; i++) g_plain[i] = !special[i];
         g_upload_words = upload_words;
-        g_plain_on = true;
+        __atomic_store_n(&g_plain_on, true, __ATOMIC_RELEASE);   // (the parser reads the table once this is set)
     }
     if (m == 0x17CC) { R[m >> 2] = arg; zpass_enable(arg & 1); return; }   // ZPASS_PIXEL_COUNT_ENABLE (rsx_gl.cpp: not 0x1D7C)
     if (m == 0x17C8 && arg == 1) {                                         // CLEAR_REPORT_VALUE (ZPASS_PIXEL_CNT)
@@ -3088,7 +3254,6 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     end_pass("flip");
     static u64 start_us = 0;
     if (!start_us) start_us = time_usec();
-    g_frame_targets.clear();
     g_frame++;
     if (g_frame % 300 == 0) LOG_I("rsx flip: display buffer offset %08x", ea - mem::RSX_LOCAL);
     u32 offset = ea - mem::RSX_LOCAL;
@@ -3161,23 +3326,29 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         if (time_usec() - window_start >= 5000000) {
             u64 now = time_usec(), wall = now - window_start;
             double nf = (double)window_frames;
+            const double ns = nf / 8;   // (frames per timed share: the detailed draw timers run on one draw in 8)
             window_frames = 0;
             static u64 idle_last = 0;
             u64 idle = g_rsx_idle_us - idle_last;
             idle_last = g_rsx_idle_us;
             LOG_I("perf vtx: hashed %.1f MB vertex + %.1f MB texture data, %.0f indices rebuilt (region grow %.0f changed %.0f, per draw %.0f) | ms: ring wait %.1f (%.0f segments) index %.1f hash %.1f convert+upload %.1f draw call %.1f",
                   g_prof.hashed / nf / 1e6, g_prof.tex_hashed / nf / 1e6, g_prof.idx_built / nf, g_prof.ir_grow / nf, g_prof.ir_changed / nf, g_prof.idx_old / nf,
-                  g_prof.t_ringwait / nf / 1e3, g_prof.ring_segs / nf, g_prof.t_index / nf / 1e3, g_prof.t_hash / nf / 1e3, g_prof.t_conv / nf / 1e3, g_prof.t_draw / nf / 1e3);
-            LOG_I("perf tex: hash %.2f ms over MB linear %.1f small %.1f large %.1f; surface fingerprints %.2f ms", g_prof.t_texhash / nf / 1e3,
-                  g_prof.tex_lin / nf / 1e6, g_prof.tex_small / nf / 1e6, g_prof.tex_big / nf / 1e6, g_prof.t_miss / nf / 1e3);
+                  g_prof.t_ringwait / nf / 1e3, g_prof.ring_segs / nf, g_prof.t_index / ns / 1e3, g_prof.t_hash / ns / 1e3, g_prof.t_conv / ns / 1e3, g_prof.t_draw / ns / 1e3);
+            LOG_I("perf tex: hash %.2f ms over MB linear %.1f small %.1f large %.1f; surface fingerprints %.2f ms; draws with the previous "
+                  "draw's textures %.0f; texture units %.0f from the memo (%.0f of them another unit's), %.0f looked up; programs %.0f "
+                  "from the memo, %.0f hashed; vertex constants copied %.0f KB",
+                  g_prof.t_texhash / nf / 1e3, g_prof.tex_lin / nf / 1e6, g_prof.tex_small / nf / 1e6, g_prof.tex_big / nf / 1e6,
+                  g_prof.t_miss / nf / 1e3, g_prof.tex_same / nf, g_prof.memo_hits / nf, g_prof.memo_shared / nf, g_prof.memo_miss / nf,
+                  g_prof.fp_memo_hits / nf, g_prof.fp_memo_miss / nf, g_prof.vc_bytes * 16 / nf / 1024);
             LOG_I("perf: %.1f fps | per frame ms: program %.1f textures %.1f (state %.1f uploads %.1f) vertices %.1f swap %.1f, fifo idle %.1f | %llu draws %llu verts",
-                  nf * 1e6 / wall, g_prof.program / nf / 1e3, g_prof.textures / nf / 1e3, g_prof.t_apply / nf / 1e3, g_prof.t_upload / nf / 1e3,
-                  g_prof.vertices / nf / 1e3, g_prof.other / nf / 1e3, idle / nf / 1e3, (unsigned long long)(g_prof.draws / nf), (unsigned long long)(g_prof.verts / nf));
+                  nf * 1e6 / wall, g_prof.program / ns / 1e3, g_prof.textures / ns / 1e3, g_prof.t_apply / ns / 1e3, g_prof.t_upload / ns / 1e3,
+                  g_prof.vertices / ns / 1e3, g_prof.other / nf / 1e3, idle / nf / 1e3, (unsigned long long)(g_prof.draws / nf), (unsigned long long)(g_prof.verts / nf));
             LOG_I("perf vertex heap: %.1f MB in use, %zu raw regions, %u failed allocations, %zu blocks pending; %llu pipelines built so far",
                   g_heap.used / 1048576.0, g_raw_regions.size(), g_heap.failed, g_heap.pending.size(), (unsigned long long)g_compiled.load());
-            LOG_I("perf front: ms draw calls %.2f (attributes %.2f params+pass %.2f) clears %.2f flip %.2f semaphore waits %.2f | %.0f commands %.0f words, %.0f slow entries (%.0f nops %.0f flow)",
-                  g_fe.t_draw / nf / 1e3, g_prof.t_pre / nf / 1e3, g_prof.t_bind / nf / 1e3, g_fe.t_clear / nf / 1e3, g_fe.t_flip / nf / 1e3,
-                  g_fe.t_sem / nf / 1e3, g_fe.cmds / nf, g_fe.words / nf, g_fe.entries / nf, g_fe.nops / nf, g_fe.flows / nf);
+            LOG_I("perf front: ms draw calls %.2f (attributes %.2f params+pass %.2f) clears %.2f flip %.2f semaphore waits %.2f | %.0f commands %.0f words "
+                  "(%.0f unchanged registers not queued), %.0f slow entries (%.0f nops %.0f flow)",
+                  g_fe.t_draw / nf / 1e3, g_prof.t_pre / ns / 1e3, g_prof.t_bind / ns / 1e3, g_fe.t_clear / nf / 1e3, g_fe.t_flip / nf / 1e3,
+                  g_fe.t_sem / nf / 1e3, g_fe.cmds / nf, g_fe.words / nf, g_fe.dropped / nf, g_fe.entries / nf, g_fe.nops / nf, g_fe.flows / nf);
             if (g_fe.drains || g_fe.t_render_idle)
                 LOG_I("perf queue: parser waited %.2f ms in %.0f drains, renderer idle %.2f ms per frame", g_fe.t_drain / nf / 1e3,
                       g_fe.drains / nf, g_fe.t_render_idle / nf / 1e3);
