@@ -121,11 +121,10 @@ FORCE_INLINE void vcmpgtub(v128& d, const v128& a, const v128& b) {
     d.pi = _mm_cmpgt_epi8(_mm_xor_si128(a.pi, s), _mm_xor_si128(b.pi, s));
 }
 // Record form: CR6 = [all true, 0, all false, 0]
-FORCE_INLINE void set_cr6(PPUContext& c, const v128& d) {
-    bool all = d.d[0] == ~0ull && d.d[1] == ~0ull;
-    bool none = d.d[0] == 0 && d.d[1] == 0;
-    c.cr[24] = all; c.cr[25] = 0; c.cr[26] = none; c.cr[27] = 0;
+FORCE_INLINE void cr6_vec(u8& b0, u8& b1, u8& b2, u8& b3, const v128& d) {   // (field 6 of a vector compare)
+    b0 = d.d[0] == ~0ull && d.d[1] == ~0ull; b1 = 0; b2 = d.d[0] == 0 && d.d[1] == 0; b3 = 0;
 }
+FORCE_INLINE void set_cr6(PPUContext& c, const v128& d) { cr6_vec(c.cr[24], c.cr[25], c.cr[26], c.cr[27], d); }
 
 // ---------------------------------------------------------------- integer
 FORCE_INLINE void vadduwm(v128& d, const v128& a, const v128& b) { d.pi = _mm_add_epi32(a.pi, b.pi); }

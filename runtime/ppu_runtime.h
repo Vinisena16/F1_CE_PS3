@@ -172,16 +172,28 @@ FORCE_INLINE u64 rotl32x(u32 x, u32 n) {  // 32-bit rotate replicated into both 
 FORCE_INLINE u64 clz32(u32 x) { return x ? __builtin_clz(x) : 32; }
 FORCE_INLINE u64 clz64(u64 x) { return x ? __builtin_clzll(x) : 64; }
 
+// CR field updates on its four bits (translated code passes the bits of its local copy, tools/recomp.py LOCAL_REGS)
+template <typename T>
+FORCE_INLINE void cr_cmp(u8& lt, u8& gt, u8& eq, u8& so, u8 xer_so, T a, T b) {
+    lt = a < b; gt = a > b; eq = a == b; so = xer_so;
+}
+FORCE_INLINE void cr_cmp_s(u8& lt, u8& gt, u8& eq, u8& so, u8 xer_so, s64 v) { cr_cmp<s64>(lt, gt, eq, so, xer_so, v, 0); }
+FORCE_INLINE void cr_fcmp(u8& lt, u8& gt, u8& eq, u8& un, double a, double b) {
+    const bool nan = std::isnan(a) || std::isnan(b);
+    lt = !nan && a < b; gt = !nan && a > b; eq = !nan && a == b; un = nan;
+}
+FORCE_INLINE void cr_fp_rc(u8& b0, u8& b1, u8& b2, u8& b3, u32 fpscr) {   // (field 1 from FPSCR bits 0-3)
+    b0 = (fpscr >> 31) & 1; b1 = (fpscr >> 30) & 1; b2 = (fpscr >> 29) & 1; b3 = (fpscr >> 28) & 1;
+}
 template <typename T>
 FORCE_INLINE void set_cr_cmp(PPUContext& c, int f, T a, T b) {
     u8* p = &c.cr[f * 4];
-    p[0] = a < b; p[1] = a > b; p[2] = a == b; p[3] = c.xer_so;
+    cr_cmp(p[0], p[1], p[2], p[3], c.xer_so, a, b);
 }
 FORCE_INLINE void set_cr_s(PPUContext& c, int f, s64 v) { set_cr_cmp<s64>(c, f, v, 0); }
 FORCE_INLINE void set_cr_fcmp(PPUContext& c, int f, double a, double b) {
     u8* p = &c.cr[f * 4];
-    bool un = std::isnan(a) || std::isnan(b);
-    p[0] = !un && a < b; p[1] = !un && a > b; p[2] = !un && a == b; p[3] = un;
+    cr_fcmp(p[0], p[1], p[2], p[3], a, b);
 }
 FORCE_INLINE u64 ppu_get_cr(PPUContext& c) {
     u32 v = 0;
@@ -232,7 +244,7 @@ FORCE_INLINE u32 ppu_mtfsfi(u32 fpscr, u32 field, u32 imm) {
 FORCE_INLINE void ppu_mcrfs(PPUContext& c, int d, int s) {
     for (int k = 0; k < 4; k++) c.cr[d * 4 + k] = (c.fpscr >> (31 - (s * 4 + k))) & 1;
 }
-FORCE_INLINE void ppu_fp_rc(PPUContext& c) { for (int k = 0; k < 4; k++) c.cr[4 + k] = (c.fpscr >> (31 - k)) & 1; }
+FORCE_INLINE void ppu_fp_rc(PPUContext& c) { cr_fp_rc(c.cr[4], c.cr[5], c.cr[6], c.cr[7], c.fpscr); }
 // sync/lwsync: full fence (x86 needs it only for store->load ordering, but it also stops compiler
 // reordering); eieio/isync: compiler barrier (x86 TSO already keeps store->store and load->load order)
 #define PPU_SYNC() std::atomic_thread_fence(std::memory_order_seq_cst)

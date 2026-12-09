@@ -116,6 +116,11 @@ void shake_apply() {
         (void)range;
         for (u32 q = q_lo & ~15u; q < q_hi && q < CAR_SIZE; q += 16) {
             if (q >= SOUND_RING && q < SOUND_RING_END) continue;
+            {   // most quadwords did not change in the tick: compared raw first (2.8% of the main thread before)
+                const __m128i x1 = _mm_loadu_si128((const __m128i*)&s.s1[q]), x2 = _mm_loadu_si128((const __m128i*)&s.s2[q]);
+                const __m128i x3 = _mm_loadu_si128((const __m128i*)&s.s3[q]);
+                if (_mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi32(x1, x3), _mm_cmpeq_epi32(x2, x3))) == 0xFFFF) continue;
+            }
             u32 a[4], b[4], c3[4];
             bool ok = true, changed = false;
             for (int k = 0; k < 4; k++) {

@@ -10,6 +10,8 @@ Output (in ../generated):
 """
 import bisect
 import collections
+import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -87,7 +89,83 @@ PROBES = {0x1187EC: "probe_1187ec", 0x11B05C: "probe_11b05c",   # hle_physics.cp
           0x334674: "prop_mount_probe",   # classic_race.cpp: pit crew props on a node the classic cars lack
           0xDDF10: "ai_skill_ddf10_probe", 0x1072A4: "ai_skill_setup_probe",   # ai_skill.cpp: AI driver ratings
           0x107A48: "ai_skill_tick_probe"}
-SPIN_LOOPS = {0x551228, 0x5513BC}   # the job manager's waits: they only poll counters the SPUs write
+# the job manager's waits: they only poll counters the SPUs write (0x5512B4: fn 0x55127C, the wait for every job of a
+# queue, 3% of the main thread's busy time spinning at 4 CPUs before it blocked too)
+SPIN_LOOPS = {0x551228, 0x5513BC, 0x5512B4}
+
+# Guest GPRs, CR bits, VMX registers and CTR live in locals inside each translated function (F1CE_RECOMP_LOCALS=0: in
+# the context, as before). The context escapes into every call, so the C++ compiler kept each access a load or store of
+# it (GPRs ~40% of the instructions in the main thread's hottest functions, CR bytes ~10%, vectors ~7%, 2026-12-09;
+# with GPRs, CR and CTR local: 4 CPUs +9.8% fps, main -14% CPU per frame). The locals go back to the context
+# before anything that may read or write them (calls, indirect calls, system and HLE calls, hooks, probes, traps, the job
+# wait spin) and are read again after it, and before every return. The CR field helpers get the local bits; helpers
+# that read or write the whole CR (mfcr, mtcrf, mcrfs, stwcx./stdcx.) sync the CR only, and the ones that only touch
+# XER, FPSCR, VSCR or the reservation keep everything.
+LOCAL_REGS = os.environ.get("F1CE_RECOMP_LOCALS", "1") != "0"
+LOCAL_VMX = os.environ.get("F1CE_RECOMP_LOCAL_VMX", "1") != "0"   # VMX registers too (c.v[n] -> vn)
+CTX_SAFE = {"cr_cmp", "cr_cmp_s", "cr_fcmp", "cr_fp_rc", "cr6_vec", "ppu_get_cr", "ppu_set_cr", "ppu_mcrfs",
+            "ppu_get_xer", "ppu_set_xer", "mtvscr", "mfvscr", "ppu_lwarx", "ppu_ldarx", "ppu_stwcx", "ppu_stdcx"}
+CR_WHOLE = re.compile(r"\b(ppu_get_cr|ppu_set_cr|ppu_mcrfs|ppu_stwcx|ppu_stdcx)\(c[,)]")
+CALL_STMT = re.compile(r"\b([A-Za-z_]\w*)\(c(\)|, [^;]*?\))\s*;")
+CTX_CALL = re.compile(r"(@S )?\b([A-Za-z_]\w*)\(c[,)]")
+GPR = re.compile(r"c\.r\[(\d+)\]")
+CRB = re.compile(r"c\.cr\[(\d+)\]")
+VR = re.compile(r"c\.v\[(\d+)\]")
+
+
+def cr_field(f):
+    return ", ".join(f"c.cr[{4 * int(f) + k}]" for k in range(4))
+
+
+def cr_helpers(line):
+    """The CR field helpers on the bits (c.cr[n], renamed with the rest when localized)."""
+    line = re.sub(r"\bset_cr_cmp\(c, (\d), ", lambda m: f"cr_cmp({cr_field(m[1])}, c.xer_so, ", line)
+    line = re.sub(r"\bset_cr_s\(c, (\d), ", lambda m: f"cr_cmp_s({cr_field(m[1])}, c.xer_so, ", line)
+    line = re.sub(r"\bset_cr_fcmp\(c, (\d), ", lambda m: f"cr_fcmp({cr_field(m[1])}, ", line)
+    line = line.replace("vmx::set_cr6(c, ", f"vmx::cr6_vec({cr_field(6)}, ")
+    line = line.replace("ppu_fp_rc(c)", f"cr_fp_rc({cr_field(1)}, c.fpscr)")
+
+    def mcrf(m):
+        d, s_ = int(m[1]), int(m[2])
+        tmp = " ".join(f"u8 t{k} = c.cr[{4 * s_ + k}];" for k in range(4))
+        return "{ " + tmp + " " + " ".join(f"c.cr[{4 * d + k}] = t{k};" for k in range(4)) + " }"
+    return re.sub(r"\bppu_mcrf\(c, (\d), (\d)\);", mcrf, line)
+
+
+def localize(name, lines):
+    """Body lines with c.r[n], c.cr[n], c.v[n] and c.ctr as locals, synced as above; returns (entry line, body lines)."""
+    lines = [cr_helpers(line) for line in lines]
+    gprs = sorted({int(n) for line in lines for n in GPR.findall(line)})
+    crs = sorted({int(n) for line in lines for n in CRB.findall(line)})
+    vrs = sorted({int(n) for line in lines for n in VR.findall(line)}) if LOCAL_VMX else []
+    ctr = any("c.ctr" in line for line in lines)
+    if not gprs and not crs and not vrs and not ctr:
+        return None, lines
+    out = []
+    for line in lines:
+        line = CALL_STMT.sub(lambda m: m[0] if m[1] in CTX_SAFE else f"@S {m[0]} @L", line)
+        line = line.replace("PPU_SPIN();", "@S PPU_SPIN(); @L")
+        line = re.sub(r"\breturn;", "{ @S return; }", line)
+        for m in CTX_CALL.finditer(line):
+            if m[2] not in CTX_SAFE and not m[1]:
+                raise SystemExit(f"localize: {name}: call not synced: {line.strip()}")
+        if CR_WHOLE.search(line):   # (nothing before the call on its line changes the CR)
+            line = f"@C {line} @c"
+        line = GPR.sub(r"r\1", CRB.sub(r"cr\1", line)).replace("c.ctr", "ctr_")
+        if LOCAL_VMX:
+            line = VR.sub(r"v\1", line)
+        out.append(line)
+    cr_store = " ".join(f"c.cr[{n}] = cr{n};" for n in crs)
+    cr_load = " ".join(f"cr{n} = c.cr[{n}];" for n in crs)
+    store = " ".join([f"c.r[{n}] = r{n};" for n in gprs] + ([cr_store] if crs else []) +
+                     [f"c.v[{n}] = v{n};" for n in vrs] + (["c.ctr = ctr_;"] if ctr else []))
+    load = " ".join([f"r{n} = c.r[{n}];" for n in gprs] + ([cr_load] if crs else []) +
+                    [f"v{n} = c.v[{n}];" for n in vrs] + (["ctr_ = c.ctr;"] if ctr else []))
+    out = [line.replace("@S", store).replace("@L", load).replace("@C", cr_store).replace("@c", cr_load) for line in out]
+    out.append(f"\t{store}")   # (falling off the end)
+    entry = ([f"u64 r{n} = c.r[{n}];" for n in gprs] + [f"u8 cr{n} = c.cr[{n}];" for n in crs] +
+             [f"v128 v{n} = c.v[{n}];" for n in vrs] + (["u64 ctr_ = c.ctr;"] if ctr else []))
+    return "\t" + " ".join(entry), out
 
 LOAD_INT = {  # mnemonic: (size, signed, update, indexed)
     "lbz": (1, 0, 0, 0), "lbzu": (1, 0, 1, 0), "lbzx": (1, 0, 0, 1), "lbzux": (1, 0, 1, 1),
@@ -232,18 +310,24 @@ class FuncGen:
         for pa in sorted(PROBES):
             if self.start <= pa < self.end:
                 out.insert(0, f"void {PROBES[pa]}(PPUContext& c);")
+        lines = []
         for a, code, m in body:
             if a in self.labels or self.dispatch_all:
-                out.append(f"L_{a:X}:")
+                lines.append(f"L_{a:X}:")
             if a in SPIN_LOOPS:
-                out.append("\tPPU_SPIN();")
+                lines.append("\tPPU_SPIN();")
             elif a in self.loop_heads or self.dispatch_all:
-                out.append("\tPPU_LOOP();")
+                lines.append("\tPPU_LOOP();")
             if a in PROBES:
-                out.append(f"\t{PROBES[a]}(c);")
-            out.append(f"\t{code}")
+                lines.append(f"\t{PROBES[a]}(c);")
+            lines.append(f"\t{code}")
         if tail:
-            out.append(f"\t{tail}")
+            lines.append(f"\t{tail}")
+        if LOCAL_REGS:   # (after the hook: it may change the arguments)
+            entry, lines = localize(self.rc.func_name(self.start), lines)
+            if entry:
+                out.append(entry)
+        out += lines
         out.append("}")
         return "\n".join(out)
 
