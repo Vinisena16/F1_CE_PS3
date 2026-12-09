@@ -31,6 +31,9 @@ extern u32 g_geom_queue[2], g_w0_queue;   // hle_geom.cpp: the w1 / w2 queues (F
 bool g_pm_native =!(getenv("F1CE_PM_NATIVE") && atoi(getenv("F1CE_PM_NATIVE")) == 0);
 static const int g_pm_check = getenv("F1CE_PM_CHECK") ? atoi(getenv("F1CE_PM_CHECK")) : 0;
 int g_native_check = getenv("F1CE_NATIVE_CHECK") ? atoi(getenv("F1CE_NATIVE_CHECK")) : 0;   // (spu_native_check below)
+extern std::atomic<bool> g_w0tl;   // hle_joblist.cpp (F1CE_W0_TIMELINE): grabs, job ends
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
+u32 w0tl_ns(u64 ticks);
 // diagnostics (SPURS report): job queue entries the grab passed over as skips (kind 3), and the longest run of them
 std::atomic<u64> g_pm_skips{0};
 std::atomic<u32> g_pm_skip_run_max{0};
@@ -100,6 +103,7 @@ void spu_pm_job_end(const SPUThread& t) {
     const u32 info = 0x1430 + (t.ls32(0x12E0) & 3) * 32;
     const u64 v = (u64)t.ls32(info) << 32 | (t.ls32(info + 8) & 0xFFFF);
     if ((u32)(v >> 32) == g_w0_queue) joblist_w0_event('E', (u32)v, t.id, 0, 0);
+    if (g_w0tl.load(std::memory_order_relaxed)) w0tl('E', t.id, (u32)(v >> 32), (u32)v, 0, 0);
     for (auto& e : g_taken)
         if (e.key.load(std::memory_order_acquire) == v) { e.ended.store(true, std::memory_order_release); return; }
 }
@@ -818,6 +822,8 @@ bool Pm::grab() {
     const u32 ea = q3.w[3], spu = t.pref(4), ret = t.pref(5) & 0x3FFFC;
     const u32 pos = (2 * spu + 4) & 14;   // this SPU's halfword in the quadword at LS 0x90
     n += 4;
+    const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;   // (timeline: passes, failed updates)
+    u32 tl_passes = 0, tl_fails = 0, tl_job = ~0u;
     u32 skips = 0;
     struct SkipCount {
         u32& s;
@@ -829,6 +835,7 @@ bool Pm::grab() {
         }
     } skip_count{skips};
     for (;;) {
+        tl_passes++;
         t.mfc_lsa = 0x80; t.mfc_eal = ea;
         if (!cmd(0x22AC, 0xD0)) { t.instructions += n; return true; }
         t.atomic_stat = 0;
@@ -900,10 +907,12 @@ bool Pm::grab() {
         t.atomic_stat = 0;
         n += 8;
         if (kind == 3 && !(st & 1)) skips++;
+        tl_fails += st & 1;
         if (kind != 1 || (st & 1)) continue;   // a wait or skip entry passed, or the update failed: again
         stq(0x14B0, 0);
         set_r3(e0, e1, 0, h);
         inflight_add(ea, h);
+        tl_job = h;
         static const int geom_dump = getenv("F1CE_GEOM_DUMP") ? atoi(getenv("F1CE_GEOM_DUMP")) : 0;
         if (geom_dump && (ea == g_geom_queue[0] || ea == g_geom_queue[1])) {   // debug: job descriptors of w1/w2
             static std::atomic<int> dumped{0};
@@ -937,6 +946,7 @@ bool Pm::grab() {
         }
         break;
     }
+    if (tl0) w0tl(tl_job != ~0u ? 'G' : 'g', t.id, ea, tl_job, tl_passes | tl_fails << 16, w0tl_ns(__rdtsc() - tl0));
     t.pc = ret;
     t.instructions += n;
     return true;
@@ -1200,7 +1210,11 @@ void spu_native_check(const char* image, u32 entry, bool (*fn)(SPUThread&), cons
 // 0x19f8. Interrupts on (not seen there) are left to the original: its notify list (0x26e4) could raise one inside it.
 bool spu_pm_buffers(SPUThread& t) {
     if (t.interrupts || (t.pref(5) & 7)) return false;
-    return run_native(t, g_chk_buffers, {3}, &Pm::buffers);
+    const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;
+    const u32 slot = t.pref(4);
+    const bool ok = run_native(t, g_chk_buffers, {3}, &Pm::buffers);
+    if (tl0) w0tl('B', t.id, slot, t.pref(3), ok, w0tl_ns(__rdtsc() - tl0));   // (timeline: r3 = 1 when all done)
+    return ok;
 }
 bool spu_pm_dma_info(SPUThread& t) { return run_native(t, g_chk_dma_info, {3}, &Pm::dma_info); }
 bool spu_pm_release(SPUThread& t) { return run_native(t, g_chk_release, {3}, &Pm::release); }
@@ -1252,9 +1266,22 @@ static void wait_jobs(u32 q, u32 below, bool reset_next) {
               "was not seen", (unsigned long long)waits.exchange(0), (unsigned long long)waited_us.exchange(0),
               (unsigned long long)max_us.exchange(0), g_taken_stale.exchange(0));
 }
-void jobwait_551228(PPUContext& c) { wait_jobs(ld32((u32)c.r[3] + 4), (u32)c.r[4] & 0xFFFF, false); }   // r4 = target
-void jobwait_55127c(PPUContext& c) { wait_jobs(ld32((u32)c.r[3] + 4), 0x10000, true); }                 // every job
-void jobwait_5513b8(PPUContext& c) { wait_jobs(ld32((u32)c.r[3] + 4), ld16((u32)c.r[3] + 38), true); }
+void w0tl_wait_end(u32 q, u32 probe);   // hle_joblist.cpp (F1CE_W0_TIMELINE)
+static void tl_wait_end(PPUContext& c, u32 probe) {
+    if (g_w0tl.load(std::memory_order_relaxed)) w0tl_wait_end(ld32((u32)c.r[3] + 4), probe);
+}
+void jobwait_551228(PPUContext& c) {   // r4 = target
+    wait_jobs(ld32((u32)c.r[3] + 4), (u32)c.r[4] & 0xFFFF, false);
+    tl_wait_end(c, 0x551278);
+}
+void jobwait_55127c(PPUContext& c) {   // every job
+    wait_jobs(ld32((u32)c.r[3] + 4), 0x10000, true);
+    tl_wait_end(c, 0x551354);
+}
+void jobwait_5513b8(PPUContext& c) {
+    wait_jobs(ld32((u32)c.r[3] + 4), ld16((u32)c.r[3] + 38), true);
+    tl_wait_end(c, 0x55140C);
+}
 // fn 0x551410 (before its blr): the non-blocking form of these waits, called only by the music stream's MP3 decoder
 // (fn 0x536a0c, which polls it with 200 us sleeps after pushing a decode job). r3 = 1 when the per-SPU halfwords are
 // past r7 (the first free entry), r8 = the queue line. The same gap as above let it report a just-grabbed decode job as

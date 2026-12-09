@@ -450,6 +450,10 @@ SYS(timer_disconnect_event_queue) {
 }  // namespace
 MainSleep g_main_sleeps[256];
 std::atomic<u64> g_main_sleep_pos{0};
+extern std::atomic<bool> g_w0tl;   // hle_joblist.cpp (F1CE_W0_TIMELINE): sleeps
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
+u32 w0tl_ns(u64 ticks);
+u32 w0tl_ppu();
 namespace {
 SYS(timer_usleep) {
     {   // debug: F1CE_USLEEP_LOG: requested sleeps per second by size, every 5 s
@@ -484,8 +488,10 @@ SYS(timer_usleep) {
     // ~15000 polls per second (F1CE_SPIN_WAIT=1: the old way)
     static const bool old_spin = getenv("F1CE_SPIN_WAIT") != nullptr;
     const u64 us_start = time_usec();
+    const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;
     if (!old_spin && c.pc == 0x4EF074 && ARG(0) <= 100) rsx_ref_wait();
     else sleep_usec(ARG(0));
+    if (tl0) w0tl('Z', 255, w0tl_ppu(), (u32)ARG(0), c.pc == 0x4EF074, w0tl_ns(__rdtsc() - tl0));
     {   // with F1CE_PROFILE: the main thread's sleeps, for the slow-frame lines of hle_gcm.cpp
         static const bool prof = getenv("F1CE_PROFILE") != nullptr;
         if (prof && t_self && t_self->name == "main") {

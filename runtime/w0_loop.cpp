@@ -41,6 +41,10 @@
 extern std::atomic<u64> g_w0_native[32], g_w0_declined[32];   // w0_cmd.cpp
 bool spu_native_call_w0(SPUThread& s, u32 ret);   // generated/spu_geom/w0_native.cpp: a function of the job, true at ret
 bool w0_maybe_check(SPUThread& s, int type, bool (*native)(SPUThread&), u32 stop, u64 dead, u64 dead_hi, bool step);
+extern std::atomic<bool> g_w0tl;   // hle_joblist.cpp (F1CE_W0_TIMELINE): job starts (the .bss loop), loop runs
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
+u32 w0tl_ns(u64 ticks);
+u64 w0tl_thread_ns();
 
 namespace {
 // ------------------------------------------------------------------ quadwords
@@ -826,10 +830,19 @@ constexpr u64 k_dead_lo = ~2ull, k_dead_hi = 0xFFFFull | 1ull << (81 - 64) | 1ul
 
 bool spu_skip_w0_loop(SPUThread& s) {
     if (!g_w0_loop) return false;
-    for (;;) {
+    const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;   // (timeline: steps, CPU / wall time)
+    const u64 cpu0 = tl0 ? w0tl_thread_ns() : 0;
+    u32 steps = 0;
+    for (;; steps++) {
         w0_maybe_check(s, 16, w0_step, 0, k_dead_lo, k_dead_hi, true);
-        if (!w0_step(s)) return false;
-        if (s.pc != 0x524C) return true;
+        if (!w0_step(s)) {
+            if (tl0) w0tl('L', s.id, steps, 0, (u32)(w0tl_thread_ns() - cpu0), w0tl_ns(__rdtsc() - tl0));
+            return false;
+        }
+        if (s.pc != 0x524C) {
+            if (tl0) w0tl('L', s.id, steps + 1, 1, (u32)(w0tl_thread_ns() - cpu0), w0tl_ns(__rdtsc() - tl0));
+            return true;
+        }
     }
 }
 
@@ -866,7 +879,12 @@ bool w0_tags(SPUThread& s) {
 bool spu_skip_w0_bss(SPUThread& s) {
     if (!g_w0_loop) return false;
     w0_maybe_check(s, 17, w0_bss, 0x4130, 0, 0, false);
-    return w0_bss(s);
+    const bool done = w0_bss(s);
+    if (done && g_w0tl.load(std::memory_order_relaxed)) {   // (the job's PM slot: queue, index)
+        const u32 info = 0x1430 + (s.ls32(0x12E0) & 3) * 32;
+        w0tl('S', s.id, s.ls32(info), s.ls32(info + 8) & 0xFFFF, 0, 0);
+    }
+    return done;
 }
 bool spu_skip_w0_tags(SPUThread& s) {
     if (!g_w0_loop) return false;

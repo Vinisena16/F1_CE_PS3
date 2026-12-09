@@ -1441,6 +1441,10 @@ void wait_reports(u64 frame) {
     }
 }
 
+extern std::atomic<bool> g_w0tl;   // hle_joblist.cpp (F1CE_W0_TIMELINE): flips, after the waits
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
+u32 w0tl_ns(u64 ticks);
+u32 w0tl_ppu();
 HLE_FUNC(cellGcmSetFlip) {
     u32 ctx = (u32)ARG(0), id = (u32)ARG(1);
     if (id > 7) RET((s32)0x802100FF);
@@ -1448,8 +1452,10 @@ HLE_FUNC(cellGcmSetFlip) {
     // fragment programs) assuming it is no longer in use. When the renderer lags, keep the PPU at most
     // F1CE_MAX_FRAMES_AHEAD (default 1) flips ahead of the RSX.
     static const u64 max_ahead = getenv("F1CE_MAX_FRAMES_AHEAD") ? atoi(getenv("F1CE_MAX_FRAMES_AHEAD")) : 1;
+    const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;
     while (g.flips_queued - g.flips_done > max_ahead) sleep_usec(100);
     wait_reports(g.flips_queued);
+    if (tl0) w0tl('F', 255, w0tl_ppu(), (u32)g.flips_queued, 0, w0tl_ns(__rdtsc() - tl0));
     g.flips_queued++;
     static bool logged = false;
     if (!logged) { logged = true; LOG_I("cellGcmSetFlip: ctx=%08x (default %08x)", ctx, g.context_addr); }

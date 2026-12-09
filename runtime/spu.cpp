@@ -487,6 +487,16 @@ void SPUThread::run_until(u32 stop) {
 // MFC command execution (synchronous)
 u32 line_generation(u32 ea);       // core.cpp: write generation of a line (lost reservations)
 void line_written(u32 ea);
+extern std::atomic<bool> g_w0tl;   // hle_joblist.cpp (F1CE_W0_TIMELINE): the w0 queue line after an SPU's update
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
+u32 w0tl_ns(u64 ticks);
+extern u32 g_w0_queue;             // hle_geom.cpp
+extern u32 g_spurs_line;           // hle_spurs.cpp: the SPURS instance's first line (ready counts)
+static void tl_queue_line(u32 spu, u32 ea) {
+    if ((ea != g_w0_queue && ea != g_spurs_line) || !g_w0tl.load(std::memory_order_relaxed)) return;
+    if (ea == g_w0_queue) w0tl('H', spu, ld32(ea + 0x10), ld32(ea + 0x14), ld32(ea + 0x18), ld32(ea + 0x1C));
+    else w0tl('Y', spu, ld32(ea), ld32(ea + 4), ld32(ea + 8), ld32(ea + 12));   // (ready counts of workloads 0-15)
+}
 
 // PUTLLC's write of a line that compared equal to the reservation copy. Plain PPU stores do not take the reservation
 // lock, so one can land between the comparison and the write; a memcpy then puts the old bytes back. That lost a job:
@@ -672,9 +682,12 @@ void SPUThread::dma(u32 cmd) {
             memcpy(gmem(ea), ls + lsa, size);
             guest_written(ea, size);
             break;
-        case 0x40: case 0x41: case 0x42: case 0x48: case 0x49: case 0x4A:   // GET[B|F]
+        case 0x40: case 0x41: case 0x42: case 0x48: case 0x49: case 0x4A: {   // GET[B|F]
+            const u64 tl0 = size >= 0x2000 && g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;   // (big GETs)
             write_ls(lsa, gmem(ea), size);
+            if (tl0) w0tl('D', id, lsa, ea, size, w0tl_ns(__rdtsc() - tl0));
             break;
+        }
         case 0x24: case 0x25: case 0x26: case 0x44: case 0x45: case 0x46: {  // list PUT/GET
             u32 tag = mfc_tag & 31;
             stalled[tag] = {true, (cmd & 0xF0) == 0x40, mfc_eal & 0x3FFF8, 0, size / 8, lsa};
@@ -707,7 +720,12 @@ void SPUThread::dma(u32 cmd) {
             // F1CE_LLAR_SPIN=1: no yield (A/B)
             static const bool llar_spin = getenv("F1CE_LLAR_SPIN") != nullptr;
             if (prev_addr == ea && prev_gen == res_gen) {
-                if (++llar_polls >= 8 && !llar_spin) std::this_thread::yield();
+                if (++llar_polls >= 8 && !llar_spin) {
+                    const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;   // (timeline: long yields)
+                    std::this_thread::yield();
+                    if (tl0)
+                        if (const u32 ns = w0tl_ns(__rdtsc() - tl0); ns > 20000) w0tl('Q', id, ea, pc, llar_polls, ns);
+                }
             } else {
                 llar_polls = 0;
             }
@@ -732,6 +750,7 @@ void SPUThread::dma(u32 cmd) {
             if (ok) joblist_spu_write(name.c_str(), pc, ea, ls + (lsa & 0x3FF80), 128, ls);
             if (ok) ok = putllc_store(gmem(ea), res_data, ls + (lsa & 0x3FF80));
             if (ok) line_written(ea);
+            if (ok) tl_queue_line(id, ea);
             if (!ok) g_dma_counters[id & 15].c[4].fetch_add(1, std::memory_order_relaxed);
             has_reservation = false;
             atomic_stat = ok ? 0 : 1;   // MFC_PUTLLC_SUCCESS / FAILURE
@@ -742,6 +761,7 @@ void SPUThread::dma(u32 cmd) {
             ea &= ~127u;
             memcpy(gmem(ea), ls + (lsa & 0x3FF80), 128);
             line_written(ea);
+            tl_queue_line(id, ea);
             if (has_reservation && res_addr == ea) has_reservation = false;
             atomic_stat = 2;   // MFC_PUTLLUC_SUCCESS
             break;

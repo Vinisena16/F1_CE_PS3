@@ -9,17 +9,29 @@
 // written behind a queue's head are logged at once (the job manager has passed them: they never run).
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 #include "kernel.h"
 #include "spu.h"
 
 extern std::atomic<int> g_worker_wid[8];   // hle_spurs.cpp: workload each SPU worker runs
 extern u32 g_geom_queue[2], g_w0_queue;     // hle_geom.cpp: the w1 / w2 queues, the w0 queue
+extern std::atomic<bool> g_w0tl;            // below (F1CE_W0_TIMELINE)
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
+u32 w0tl_ppu();
 
 namespace {
 struct Ev {
@@ -295,11 +307,14 @@ void joblist_prev_done(PPUContext&) { if (enabled()) mark_both('V', 0x48ACA8); }
 void print_drains_fwd() { print_drains(); }
 // probe at fn 0x5514a4 (the PPU's atomic push of a job, r4 = list, r5 = entry): pushes into w0 in its timeline
 void joblist_push(PPUContext& c) {
-    if (!enabled()) return;
+    const bool tl = g_w0tl.load(std::memory_order_relaxed);
+    if (!enabled() && !tl) return;
     const u32 obj = (u32)c.r[4];
     if (!mem::readable(obj, 8)) return;
     const u32 q = ld32(obj + 4);
-    if (q == g_w0_queue) tl_add(q, 'P', 'J', 9000 + ld16(q + 0x10), 1, (u32)c.lr, t_self ? t_self->id : 0, 0);
+    if (tl && mem::readable(q, 0x20))   // (timeline: top before the push, the entry's kind and second word)
+        w0tl('P', 255, w0tl_ppu(), q, ld16(q + 0x10) | (u32)(c.r[5] >> 32) << 16, (u32)c.r[5]);
+    if (enabled() && q == g_w0_queue) tl_add(q, 'P', 'J', 9000 + ld16(q + 0x10), 1, (u32)c.lr, t_self ? t_self->id : 0, 0);
 }
 
 // ring of w0 events (F1CE_JOBLIST_LOG): native grabs (G), job service ends (E), drain returns (D), compactions (C),
@@ -327,4 +342,91 @@ void joblist_w0_print() {
 void joblist_kick(u32 q, u32 value) {
     if (!enabled() || tl_index(q) < 0) return;
     tl_add(q, 'P', 'K', 9999, 1, value, t_self ? t_self->id : 0, ld16(q + 0x12));
+}
+
+// ------------------------------------------------------------------ timeline (F1CE_W0_TIMELINE)
+// Profiling (F1CE_W0_TIMELINE=<s>: from <s> seconds after the first 3D frame, F1CE_W0_TIMELINE_LEN=<s> long, default 4):
+// what decides how long the PPU waits for the SPUs, time-stamped (TSC) into a lock-free buffer and written to
+// w0_timeline.txt (tools/w0_timeline.py): job manager waits of the PPU threads (W: first pass of the polling loop, w: the
+// return probe), their sleeps (Z) and flips (F: after the throttle), jobs pushed by the PPU (P), the native job manager's
+// grabs (G job / g none: passes over the queue line, failed updates, time spent), its buffer list walks (B), w0 job
+// starts (S), native runs of w0's command loop (L) and job ends (E), the w0 queue line after each SPU update (H), the
+// ready counts after each update (Y), SPU GETs of 8 KB or more (D), yields of GETLLAR pollers that lost the CPU for more
+// than ~20 us (Q) and every workload run of every worker (R / r). Call sites test g_w0tl first.
+std::atomic<bool> g_w0tl{false};
+namespace rsx { extern u64 g_last_frame_draws; }   // hle_gcm.cpp
+namespace {
+struct TlEv { u64 tsc; u32 a, b, c, d; char kind; u8 who; };
+std::vector<TlEv> g_tlev;
+std::atomic<u32> g_tlpos{0};
+thread_local bool t_tl_waiting = false;
+
+void tl_write() {
+    const u32 n = std::min<u32>(g_tlpos.load(), (u32)g_tlev.size());
+    std::vector<TlEv> ev(g_tlev.begin(), g_tlev.begin() + n);
+    std::sort(ev.begin(), ev.end(), [](const TlEv& x, const TlEv& y) { return x.tsc < y.tsc; });
+    FILE* f = fopen("w0_timeline.txt", "w");
+    if (!f) return;
+    const double us_per_tick = (double)g_tsc_scale / 4294967296.0;
+    const u64 t0 = n ? ev[0].tsc : 0;
+    fprintf(f, "# w0 timeline: time_us kind who a b c d (who: SPU worker, 255 = PPU with a = thread id, bit 31 main)\n");
+    fprintf(f, "# queues: w0 %08x w1 %08x w2 %08x\n", g_w0_queue, g_geom_queue[0], g_geom_queue[1]);
+    for (const TlEv& e : ev)
+        fprintf(f, "%.3f %c %u %x %x %x %u\n", (double)(e.tsc - t0) * us_per_tick, e.kind, e.who, e.a, e.b, e.c, e.d);
+    fclose(f);
+    LOG_I("w0 timeline: %u events written to w0_timeline.txt (%u dropped)", n, g_tlpos.load() - n);
+}
+
+[[maybe_unused]] const bool g_tl_started = [] {
+    const char* at = getenv("F1CE_W0_TIMELINE");
+    if (!at) return false;
+    std::thread([after = atof(at)] {
+        const double len = getenv("F1CE_W0_TIMELINE_LEN") ? atof(getenv("F1CE_W0_TIMELINE_LEN")) : 4;
+        while (rsx::g_last_frame_draws < 800) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::duration<double>(after));
+        g_tlev.resize(1u << 21);   // (before the writers see the flag)
+        g_w0tl.store(true);
+        std::this_thread::sleep_for(std::chrono::duration<double>(len));
+        g_w0tl.store(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   // writers that saw the flag last
+        tl_write();
+    }).detach();
+    return true;
+}();
+}  // namespace
+
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d) {
+    const u32 i = g_tlpos.fetch_add(1, std::memory_order_relaxed);
+    if (i < g_tlev.size()) g_tlev[i] = {__rdtsc(), a, b, c, d, kind, (u8)who};
+}
+u32 w0tl_ns(u64 ticks) { return (u32)std::min<u64>(((unsigned __int128)ticks * g_tsc_scale * 1000) >> 32, ~0u); }
+// CPU time of the calling thread in ns (wall time against CPU time tells a preempted thread from a busy one)
+u64 w0tl_thread_ns() {
+#ifdef _WIN32
+    ULONG64 cycles = 0;   // (counted in TSC ticks)
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return ((unsigned __int128)cycles * g_tsc_scale * 1000) >> 32;
+#else
+    timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+#endif
+}
+// the calling PPU thread: its id, bit 31 for the main thread
+u32 w0tl_ppu() {
+    thread_local u32 who = ~0u;
+    if (who == ~0u && t_self) who = t_self->id | (t_self->name == "main" ? 0x80000000u : 0);
+    return who;
+}
+// a pass of a job manager wait's polling loop (core.cpp ppu_spin): the first one after the last return starts a wait
+void w0tl_wait_poll(u32 q, u32 r4) {
+    if (t_tl_waiting) return;
+    t_tl_waiting = true;
+    w0tl('W', 255, w0tl_ppu(), q, r4, 0);
+}
+// the wait's return probe (spu_pm.cpp jobwait_*)
+void w0tl_wait_end(u32 q, u32 probe) {
+    if (!t_tl_waiting) return;
+    t_tl_waiting = false;
+    w0tl('w', 255, w0tl_ppu(), q, probe, 0);
 }

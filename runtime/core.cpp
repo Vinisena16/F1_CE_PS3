@@ -2,6 +2,7 @@
 #include "kernel.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cerrno>
 #include <cstdarg>
@@ -287,6 +288,9 @@ void ppu_spin(PPUContext& c) {
     }
     static thread_local LineWait w;
     static thread_local u64 start = 0, last = 0;
+    extern std::atomic<bool> g_w0tl;          // hle_joblist.cpp (F1CE_W0_TIMELINE)
+    void w0tl_wait_poll(u32 q, u32 r4);
+    if (g_w0tl.load(std::memory_order_relaxed)) w0tl_wait_poll(ld32((u32)c.r[3] + 4), (u32)c.r[4]);
     const u64 now = time_usec();
     if (now - last > 50) start = now;
     last = now;
@@ -904,10 +908,15 @@ PPUThread* thread_create(u32 entry_opd, u64 arg, s32 prio, u32 stack_size, bool 
 }
 
 void place_thread(int kind);
+void profile_register_thread();   // below (host profiler)
 static void thread_body(PPUThread* t) {
     t_self = t;
     set_thread_name(("ppu " + t->name).c_str());
-    if (t->id == 0x01000000) { place_thread(1); raise_thread_priority(); }
+    if (t->id == 0x01000000) {
+        place_thread(1);
+        raise_thread_priority();
+        if (getenv("F1CE_HOST_PROFILE_MAIN")) profile_register_thread();   // (the host profiler samples main only)
+    }
     // a thread the game ranks well above main (Audio_Thread 100, AsyncRender 10; main is 1001) is not left below it: at
     // normal priority the audio mixer was held off by main and the SPU workers and missed its 5 ms blocks
     else if (t->priority <= 100) raise_thread_priority();
@@ -1138,6 +1147,11 @@ void start_host_profiler() {
         u64 total = 0, end = time_usec() + 10000000;
         u64 base = (u64)GetModuleHandleW(nullptr);
         std::vector<HANDLE> sampled;
+        // F1CE_HOST_PROFILE_STACKS=1: each sample's whole unwound stack (rvas, 0 outside the executable), written to
+        // host_profile_stacks.txt for inclusive times (tools/host_stacks.py)
+        static const bool want_stacks = getenv("F1CE_HOST_PROFILE_STACKS") != nullptr;
+        std::vector<std::array<u32, 48>> stacks;
+        if (want_stacks) stacks.reserve(40000);
         {
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             THREADENTRY32 te{sizeof(te)};
@@ -1160,6 +1174,19 @@ void start_host_profiler() {
                     u64 caller = 0;
                     auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
                     u64 image_size = nt->OptionalHeader.SizeOfImage;
+                    std::array<u32, 48> st{};   // (no allocation while suspended: a fixed array, stored after resume)
+                    if (got && want_stacks) {
+                        CONTEXT u = c;
+                        for (int depth = 0; depth < 48 && u.Rip; depth++) {
+                            st[depth] = u.Rip - base < image_size ? (u32)(u.Rip - base) : 0;
+                            DWORD64 img = 0;
+                            RUNTIME_FUNCTION* fe = RtlLookupFunctionEntry(u.Rip, &img, nullptr);
+                            if (!fe) { u.Rip = *(DWORD64*)u.Rsp; u.Rsp += 8; continue; }   // leaf function
+                            void* hd = nullptr;
+                            DWORD64 est = 0;
+                            RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, u.Rip, fe, &u, &hd, &est, nullptr);
+                        }
+                    }
                     if (got) {
                         CONTEXT u = c;
                         for (int depth = 0; depth < 32 && u.Rip - base >= image_size; depth++) {
@@ -1174,6 +1201,7 @@ void start_host_profiler() {
                         if (c.Rip - base >= image_size && u.Rip - base < image_size) caller = u.Rip - base;
                     }
                     ResumeThread(h);
+                    if (got && want_stacks) stacks.push_back(st);
                     if (got) {
                         hits[c.Rip - base]++;
                         total++;
@@ -1185,6 +1213,16 @@ void start_host_profiler() {
         }
         for (HANDLE h : sampled) CloseHandle(h);
         LOG_I("host profile: %llu samples", (unsigned long long)total);
+        if (want_stacks)
+            if (FILE* f = fopen("host_profile_stacks.txt", "w")) {
+                for (const auto& st : stacks) {
+                    int n = 48;
+                    while (n > 1 && !st[n - 1]) n--;
+                    for (int i = 0; i < n; i++) fprintf(f, "%x ", st[i]);
+                    fputc('\n', f);
+                }
+                fclose(f);
+            }
         // resolve: map file lines "address size align out in symbol" (symbols are the lines with 4+ fields)
         std::vector<std::pair<u64, std::string>> syms;
         std::string map_path = "f1ce.map";   // the map the linker wrote next to this exe (build-win, build-pgo, ...)

@@ -123,3 +123,29 @@ on w0 alone in ~30% of its job waits: a third of w0's worker time is now the job
 - `F1CE_W0_TRACE=<runs>` (`F1CE_W0_TRACE_AFTER=<s>`, default 50): every MFC command of that many w0 runs with the bytes
   moved (GET: guest source, PUT: local store; list elements too) -> w0_trace.txt (hle_spurs.cpp).
 - `F1CE_WKL_PC_HIST=0 F1CE_SPU_NOBLOCK=1 F1CE_W0_NATIVE=0`: per-word instruction counts -> wkl_hist.txt.
+- `F1CE_W0_TIMELINE=<s>` (`F1CE_W0_TIMELINE_LEN=<s>`, default 4): from <s> seconds after the first 3D frame, a TSC
+  timeline of the PPU's job manager waits, sleeps and flips, pushes, grabs, buffer walks, job ends, command loop runs
+  (wall and CPU time), the queue line and every worker's workload runs -> w0_timeline.txt (hle_joblist.cpp);
+  `python -I tools/w0_timeline.py w0_timeline.txt [--waits N]` reports main's frame split, the w0 jobs, the workers
+  while main waits and the grabs. ~400k-1.2M events in 4 s, ~1% fps while it records.
+
+## Is w0 the frame's limit? (2026-12-09, timeline at 4 CPUs, 60 fps mode, San Marino AI race)
+
+- Per job the job manager takes the next job (G, its buffers start loading) before this one's body runs: per SPU
+  S(n) E(n) G(n+1) B... body(n) ... S(n+1). Builder bodies (the native loop) 4.1-4.4 ms per frame, ~32 jobs, one of
+  ~10300 commands (~1.1 ms); ~30 us of job manager between bodies (nine buffer walks that wait ~10 us for the previous
+  slot's release, the grab). The other job binary's ~55 jobs per frame take ~5 us each.
+- The game keeps w0's ready count at 1, so scheduler rule 1 lets one SPU in; others join only by rule 2 (busy > 1 ms).
+  Main waits on w0 2.4-2.7 ms per frame; in ~90% of that, jobs no SPU has taken sit in the queue behind the one SPU.
+  (The queue line's high halfword is the highest head reached, not the end of the queue: count job entries from the
+  head, or pushes - grabs.)
+- 8% of body time is the worker preempted (1.5-4.3 ms bodies with 0.1-1.1 ms of CPU): 5 workers, main and the renderer
+  threads on 4 CPUs.
+- Tried, 4 alternating rounds each (carbench 48.55 fps): one more SPU per two waiting jobs (scheduler demand + others
+  yielding to it) 48.05; + w0 worker raised to above normal while in w0 (preemption 8% -> 1%) 47.30; rule 2 after 0 /
+  200 us instead of 1 ms: no change. Main's w0 wait fell to ~1.9 ms per frame, but its wait for the renderer (libgcm's
+  reference wait, 0x4EF074) grew by as much (1.6 -> 2.7 ms per frame), and the extra SPUs polled the empty queue
+  (w0's ready count stays 1, so they stay in): 3.1 s of GETLLAR yields in 4 s. Removed again.
+- So at 4 CPUs main's waits move between w0 and the renderer: shortening one only pays if the CPUs it frees are not
+  taken from the renderer. Main itself: ~half of its time in its own code, ~20-24% job manager waits, 14-22% the
+  renderer wait, 5-8% SPURS task flags (F1CE_PROFILE=1).

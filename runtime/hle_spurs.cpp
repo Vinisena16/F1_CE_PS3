@@ -21,6 +21,8 @@ u64 dma_count(int k);   // spu.cpp (profiling)
 void line_written(u32 ea);         // core.cpp: a write under the lock (fails SPU PUTLLCs on the line)
 void place_thread(int kind);   // core.cpp
 void joblist_kick(u32 queue, u32 value);   // hle_joblist.cpp (F1CE_JOBLIST_LOG): ready stores, workers entering
+extern std::atomic<bool> g_w0tl;           // hle_joblist.cpp (F1CE_W0_TIMELINE): workload runs
+void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
 void profile_register_thread();   // core.cpp (host profiler)
 extern std::atomic<u64> g_pm_skips;           // spu_pm.cpp: job queue skip entries passed (diagnostics)
 extern std::atomic<u32> g_pm_skip_run_max;
@@ -366,7 +368,7 @@ void spu_worker(u32 num) {
     set_thread_name(("spu w" + std::to_string(num)).c_str());
     place_thread(2);
     lower_thread_priority(5);
-    if (!getenv("F1CE_HOST_PROFILE_RSX")) profile_register_thread();
+    if (!getenv("F1CE_HOST_PROFILE_RSX") && !getenv("F1CE_HOST_PROFILE_MAIN")) profile_register_thread();
     auto spu = std::make_unique<SPUThread>();
     spu->id = num;
     spu->name = "spurs" + std::to_string(num);
@@ -451,7 +453,9 @@ void spu_worker(u32 num) {
         g_worker_wid[num & 7].store(wid, std::memory_order_relaxed);
         g_worker_since[num & 7].store(run_t0, std::memory_order_relaxed);
         joblist_kick((u32)w.arg, num << 12 | rule << 8 | ready_at_pick);
+        if (g_w0tl.load(std::memory_order_relaxed)) w0tl('R', num, (u32)wid, (u32)rule, ready_at_pick, 0);
         u64 n = w.hle ? geom_hle_run(num, (u32)wid, (u32)w.arg, others_waiting) : run_workload(*spu, (u32)wid, w);
+        if (g_w0tl.load(std::memory_order_relaxed)) w0tl('r', num, (u32)wid, (u32)n, 0, 0);
         g_worker_since[num & 7].store(0, std::memory_order_relaxed);
         g_worker_wid[num & 7].store(-1, std::memory_order_relaxed);
         check_long_runs();
@@ -682,11 +686,13 @@ void spurs_watchdog_report() {
     }
 }
 
+u32 g_spurs_line = 1;   // the instance's first line, its ready counts (spu.cpp: F1CE_W0_TIMELINE; 1 = none)
 HLE_FUNC(cellSpursInitialize) {
     LOG_I("cellSpursInitialize(spurs=%08llx, nSpus=%lld, prio=%lld)", (unsigned long long)ARG(0), (long long)ARG(1),
           (long long)ARG(2));
     std::lock_guard lk(g_sp.m);
     g_sp.ea = (u32)ARG(0);
+    g_spurs_line = g_sp.ea & ~127u;
     g_sp.nspus = (u32)ARG(1);
     RET(CELL_OK);
 }
@@ -720,6 +726,8 @@ HLE_FUNC(cellSpursReadyCountStore) {
         std::lock_guard lk(atomic_lock(g_sp.ea));
         st8(g_sp.ea + wid, (u8)std::min<u32>((u32)ARG(2), 255));
         line_written(g_sp.ea);   // even an unchanged value: a PM deciding "no work" on the old line must retry
+        if (g_w0tl.load(std::memory_order_relaxed))
+            w0tl('Y', 255, ld32(g_sp.ea), ld32(g_sp.ea + 4), ld32(g_sp.ea + 8), ld32(g_sp.ea + 12));
     }
     joblist_kick((u32)g_sp.wkl[wid].arg, (u32)ARG(2));
     if (g_ready_calls[wid]++ < 20) {
