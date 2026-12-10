@@ -13,7 +13,7 @@
 </div>
 
 > [!NOTE]
-> **Bug reports and help:** join the [Discord server](https://discord.gg/Ctr4k6HQ9). Please attach `f1ce_recomp.log`
+> **Bug reports and help:** join the [Discord server](https://discord.gg/e5p5KWhMS). Please attach `f1ce_recomp.log`
 > and say which track and mode you were playing (on Linux, also the distribution or device).
 
 This is a PC version of Formula One Championship Edition, the 2006 PS3 launch title by SCE Studio Liverpool. It is not
