@@ -368,7 +368,7 @@ void spu_worker(u32 num) {
     set_thread_name(("spu w" + std::to_string(num)).c_str());
     place_thread(2);
     lower_thread_priority(5);
-    if (!getenv("F1CE_HOST_PROFILE_RSX") && !getenv("F1CE_HOST_PROFILE_MAIN")) profile_register_thread();
+    if (!getenv("F1CE_HOST_PROFILE_RSX") && !getenv("F1CE_HOST_PROFILE_MAIN") && !getenv("F1CE_HOST_PROFILE_TASKS")) profile_register_thread();
     auto spu = std::make_unique<SPUThread>();
     spu->id = num;
     spu->name = "spurs" + std::to_string(num);
@@ -894,6 +894,30 @@ void dump_flag_stall(u32 f, u16 mask, u32 mode) {
     }
 }
 
+// A task's local store at its start: zeroed + its PT_LOAD segments (SPU ELF: entry at 0x18, program headers at 0x1C, count
+// at 0x2C). Built once per ELF (they never change): rebuilding it for every run cost ~15 us of the ~25 us each task
+// spent before its first instruction, and the race start runs ~900 TerrainCollider tasks back to back.
+const u8* task_image(u32 elf) {
+    static std::mutex m;
+    static std::unordered_map<u32, std::unique_ptr<u8[]>> images;
+    std::lock_guard lk(m);
+    std::unique_ptr<u8[]>& img = images[elf];
+    if (!img) {
+        img = std::make_unique<u8[]>(0x40000);
+        memset(img.get(), 0, 0x40000);
+        const u32 phoff = ld32(elf + 0x1C), phnum = ld16(elf + 0x2C);
+        for (u32 i = 0; i < phnum; i++) {
+            const u32 ph = elf + phoff + i * 32;
+            if (ld32(ph) != 1) continue;
+            const u32 off = ld32(ph + 4), vaddr = ld32(ph + 8), filesz = ld32(ph + 16);
+            memcpy(img.get() + vaddr, gmem(elf + off), filesz);
+        }
+        // F1CE_STUCK_TEST=1 (debug): TerrainCollider gives up after 2 pops instead of 100000, so it reaches its STUCK message
+        if (getenv("F1CE_STUCK_TEST") && elf == 0x10082500) { u32 w = __builtin_bswap32(0x42000151); memcpy(img.get() + 0xE288, &w, 4); }
+    }
+    return img.get();
+}
+
 void run_task(u32 tid, Task t) {
     set_thread_name("spu task");
     auto spu = take_task_context(t.elf);
@@ -910,21 +934,11 @@ void run_task(u32 tid, Task t) {
     spu->report_ie = true;
     spu->id = 8 + tid;
     spu->name = "task" + std::to_string(tid);
-    // fresh image: zeroed LS + PT_LOAD segments (SPU ELF: entry at 0x18, program headers at 0x1C, count at 0x2C)
-    thread_local std::vector<u8> img(0x40000);
-    std::fill(img.begin(), img.end(), 0);
-    u32 entry = ld32(t.elf + 0x18), phoff = ld32(t.elf + 0x1C), phnum = ld16(t.elf + 0x2C);
-    for (u32 i = 0; i < phnum; i++) {
-        u32 ph = t.elf + phoff + i * 32;
-        if (ld32(ph) != 1) continue;
-        u32 off = ld32(ph + 4), vaddr = ld32(ph + 8), filesz = ld32(ph + 16);
-        memcpy(img.data() + vaddr, gmem(t.elf + off), filesz);
-    }
-    // F1CE_STUCK_TEST=1 (debug): TerrainCollider gives up after 2 pops instead of 100000, so it reaches its STUCK message
-    static const bool stuck_test = getenv("F1CE_STUCK_TEST") != nullptr;
-    if (stuck_test && t.elf == 0x10082500) { u32 w = __builtin_bswap32(0x42000151); memcpy(img.data() + 0xE288, &w, 4); }
+    // fresh image: the lines that differ from the ELF's (task_image)
+    const u8* img = task_image(t.elf);
+    const u32 entry = ld32(t.elf + 0x18);
     for (u32 a = 0; a < 0x40000; a += 128)
-        if (memcmp(spu->ls + a, img.data() + a, 128)) spu->write_ls(a, img.data() + a, 128);
+        if (memcmp(spu->ls + a, img + a, 128)) spu->write_ls(a, img + a, 128);
     u64 spurs = __builtin_bswap64(ld64(t.taskset + 0x60));
     memcpy(spu->ls + 0x1C0, &spurs, 8);
     spu->ls32(0x1CC, 0);
@@ -973,8 +987,14 @@ void run_task(u32 tid, Task t) {
               (unsigned long long)t.arg[1]);
     const u64 task_t0 = time_usec();
     spu->run();
+    const u64 task_us = time_usec() - task_t0;
+    static std::atomic<int> long_logged{0};
+    if (task_us > 20000 && long_logged++ < 50)   // (main often waits for a task's flag: a long one is a frame hitch)
+        LOG_I("SPURS task %u: long run %.1f ms, %llu instructions (%llu interpreted), elf=%08x arg=%016llx%016llx", tid,
+              task_us / 1e3, (unsigned long long)spu->instructions, (unsigned long long)spu->st_interp, t.elf,
+              (unsigned long long)t.arg[0], (unsigned long long)t.arg[1]);
     g_task_runs.fetch_add(1, std::memory_order_relaxed);
-    g_task_usec.fetch_add(time_usec() - task_t0, std::memory_order_relaxed);
+    g_task_usec.fetch_add(task_us, std::memory_order_relaxed);
     g_task_interp.fetch_add(spu->st_interp, std::memory_order_relaxed);   // (SPURS report: untranslated code)
     spu->st_interp = 0;
     {
@@ -995,6 +1015,7 @@ std::deque<std::pair<u32, Task>> g_task_q;
 u32 g_task_idle = 0;
 void task_thread() {
     raise_thread_priority();
+    if (getenv("F1CE_HOST_PROFILE_TASKS")) profile_register_thread();   // (the host profiler samples the task threads only)
     for (;;) {
         std::pair<u32, Task> job;
         {

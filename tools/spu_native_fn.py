@@ -91,6 +91,12 @@ OTHER_JOBS = {0x10080880: 0x4000, 0x10093700: 0x4000, 0x10094180: 0x4000, 0x1009
 # native loops of the translated code (tools/spu_aot.py SKIPS) and where they leave, for images that contain them
 SKIP_LEAVES = {"spu_skip_tri_search": [0x048D0]}
 
+# The SPURS task ELF TerrainCollider (guest 0x10082500; FUN_0016ebac runs three at a time and waits for them, each car
+# physics tick, ~900 in a row at a race start: hle_spurs.cpp run_task). Its text segment (file offset 0x100, 0x10590 bytes)
+# loads at LS 0x3000: .SpuGUID 0x3000 (the image's id), .text 0x3010-0x12E38 (entry 0x3010), .rodata 0x12E40.
+TC = Image("tc", 0x10082600, 0x3000, 0x10590, 0x12E38, {0x03010: "task entry"}, entries=True, nest=False,
+           header=(0x3000, 4))
+
 
 def other_jobs():
     d = (ROOT / "input" / "EBOOT.elf").read_bytes()
@@ -455,7 +461,7 @@ NL = "\n"
 
 
 def main():
-    jobs = other_jobs()
+    jobs = other_jobs() + [TC]
     for img in [GEOM, W0, PM] + jobs:
         generate(img)
     # the other jobs' images for the dispatcher (spu.cpp, F1CE_JOBS_GEN)

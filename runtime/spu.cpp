@@ -188,11 +188,13 @@ void SPUThread::flush_blocks() {
 
 // Generated native code entered by the dispatcher (spu_ops.h SpuNativeImage): workload w0's job (F1CE_W0_NATIVE=0 runs
 // the SPU code), the job manager (F1CE_PM_GEN=0; its hand-written functions are F1CE_PM_NATIVE) and the geometry job's
-// resume points (with its command loop, F1CE_GEOM_NATIVE) and the other job binaries (F1CE_JOBS_GEN=0).
+// resume points (with its command loop, F1CE_GEOM_NATIVE), the other job binaries (F1CE_JOBS_GEN=0) and the TerrainCollider
+// task (F1CE_TC_NATIVE=0).
 extern const SpuNativeImage g_spu_native_w0, g_spu_native_pm, g_spu_native_geom;
 extern const SpuNativeImage* const g_spu_native_jobs[];   // generated/spu_geom/native_jobs.cpp: the other job binaries
 extern const unsigned g_spu_native_jobs_n;
 static const bool g_jobs_gen = !(getenv("F1CE_JOBS_GEN") && atoi(getenv("F1CE_JOBS_GEN")) == 0);
+static const bool g_tc_gen = !(getenv("F1CE_TC_NATIVE") && atoi(getenv("F1CE_TC_NATIVE")) == 0);   // the TerrainCollider task's
 static const bool g_w0_native = !(getenv("F1CE_W0_NATIVE") && atoi(getenv("F1CE_W0_NATIVE")) == 0);
 bool g_pm_gen = !(getenv("F1CE_PM_GEN") && atoi(getenv("F1CE_PM_GEN")) == 0);
 bool g_native_stats = getenv("F1CE_NATIVE_STATS") && atoi(getenv("F1CE_NATIVE_STATS")) != 0;
@@ -214,7 +216,8 @@ static void (*spu_native_entry(const SPUThread& t, u32 pc))(SPUThread&) {
         if (auto fn = lookup(img)) return fn;
     if (g_jobs_gen)
         for (u32 i = 0; i < g_spu_native_jobs_n; i++)
-            if (auto fn = lookup(g_spu_native_jobs[i])) return fn;
+            if (g_tc_gen || strcmp(g_spu_native_jobs[i]->name, "tc"))
+                if (auto fn = lookup(g_spu_native_jobs[i])) return fn;
     return nullptr;
 }
 

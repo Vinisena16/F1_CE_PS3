@@ -10,6 +10,7 @@ extern const SpuNativeImage g_spu_native_ja0880;
 extern const SpuNativeImage g_spu_native_jaff00;
 extern const SpuNativeImage g_spu_native_jc0e80;
 extern const SpuNativeImage g_spu_native_jc2780;
+extern const SpuNativeImage g_spu_native_tc;
 extern const SpuNativeImage* const g_spu_native_jobs[] = {
     &g_spu_native_j80880,
     &g_spu_native_j93700,
@@ -20,5 +21,6 @@ extern const SpuNativeImage* const g_spu_native_jobs[] = {
     &g_spu_native_jaff00,
     &g_spu_native_jc0e80,
     &g_spu_native_jc2780,
+    &g_spu_native_tc,
 };
-extern const unsigned g_spu_native_jobs_n = 9;
+extern const unsigned g_spu_native_jobs_n = 10;
