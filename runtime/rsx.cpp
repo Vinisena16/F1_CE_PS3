@@ -41,12 +41,15 @@ void report_written() {
     if (s_report_frames.empty()) return;
     s_report_frames.pop_front();
     s_reports_written++;
-    g_report_oldest.store(s_report_frames.empty() ? ~0ull : s_report_frames.front().frame, std::memory_order_release);
     while (!s_report_copies.empty() && s_report_copies.front().after <= s_reports_written) {
         const ReportCopy& c = s_report_copies.front();
         for (u32 l = 0; l < c.lines; l++) memmove(gmem(c.dea + l * c.pitch_out), gmem(c.sea + l * c.pitch_in), c.len);
         s_report_copies.pop_front();
     }
+    // (after the copies: the PPU reads their results once it sees this. seq_cst: the store must not pass the load of
+    // g_report_want, or a PPU just starting to wait sleeps on to its 1 ms timeout)
+    g_report_oldest.store(s_report_frames.empty() ? ~0ull : s_report_frames.front().frame, std::memory_order_seq_cst);
+    if (g_report_want.load(std::memory_order_seq_cst)) ppu_wake();
 }
 bool defer_report_copy(u32 sea, u32 dea, u32 len, u32 lines, s32 pitch_in, s32 pitch_out) {
     const u32 end = sea + (lines ? lines - 1 : 0) * pitch_in + len;

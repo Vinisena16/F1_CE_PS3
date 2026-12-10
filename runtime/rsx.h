@@ -51,6 +51,7 @@ bool defer_report_copy(u32 sea, u32 dea, u32 len, u32 lines, s32 pitch_in, s32 p
 extern std::atomic<u64> g_report_oldest;   // frame of the oldest report not written yet (~0: none)
 extern std::atomic<u64> g_report_want;     // the PPU waits for the reports of frames before this (0: none)
 void zpass_service();   // RSX thread, at its waits and draws: writes the wanted reports (blocking on their queries)
+void ppu_wake();        // hle_gcm.cpp: ends the PPU's sleep at cellGcmSetFlip (a flip done, a wanted report written)
 std::string mem_report();   // the "rsx mem:" line: what the renderer caches hold (RSX thread only)
 void trace_request();       // F9 with F1CE_TRACE_KEY=1: trace the next frame(s) as F1CE_TRACE_FRAME (rsx_common.cpp)
 float gamma();              // display gamma of the presentation pass (F1CE_GAMMA, 1 = unchanged)

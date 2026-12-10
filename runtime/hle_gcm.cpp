@@ -413,6 +413,7 @@ void do_flip(u32 id) {
     log_cpu_use();
     g.flip_status = 0;
     g.flips_done++;
+    rsx::ppu_wake();
     rsx::g_frames_done++;
     raise_interrupt(g.flip_handler, 1);
 }
@@ -1409,6 +1410,32 @@ HLE_FUNC(cellGcmSetDisplayBuffer) {
     g.buffers[id] = {(u32)ARG(1), (u32)ARG(2), (u32)ARG(3), (u32)ARG(4)};
     RET(CELL_OK);
 }
+// The PPU's waits at cellGcmSetFlip for the RSX thread or the GPU (frames ahead, lazy reports): a short spin, then a
+// sleep that the RSX thread ends (rsx::ppu_wake). They spun before (sleep_usec under 200 us): a whole core in the 60 fps
+// mode's menus, and while the GPU was the limit (Steam Deck at 60 fps) CPU power the shared budget took from the GPU.
+namespace {
+alignas(64) std::atomic<u32> g_ppu_wake{0};
+alignas(64) std::atomic<u32> g_ppu_sleeps{0};
+template <class Done> bool wait_rsx(Done done, u64 timeout_us = ~0ull) {   // false: timed out
+    const u64 t0 = time_usec();
+    for (u32 spins = 0; !done(); spins++) {
+        if (spins < 200) { _mm_pause(); continue; }
+        if (time_usec() - t0 > timeout_us) return false;
+        const u32 seq = g_ppu_wake.load(std::memory_order_seq_cst);
+        g_ppu_sleeps.store(1, std::memory_order_seq_cst);
+        if (!done()) futex_wait(&g_ppu_wake, seq, 1);
+        g_ppu_sleeps.store(0, std::memory_order_relaxed);
+    }
+    return true;
+}
+}  // namespace
+namespace rsx {
+void ppu_wake() {
+    g_ppu_wake.fetch_add(1, std::memory_order_seq_cst);
+    if (g_ppu_sleeps.load(std::memory_order_seq_cst)) futex_wake_all(&g_ppu_wake);
+}
+}  // namespace rsx
+
 // cellGcmSetFlip(ctx, id): append a flip command to the game's command buffer
 // Occlusion reports: the game reads a frame's counts two frames later (ring of three slots, 0x42D6F0; also from SPU
 // jobs). The renderers write reports when the GPU is done with them instead of waiting at each flip, so before the PPU
@@ -1422,12 +1449,11 @@ void wait_reports(u64 frame) {
     calls++;
     const u64 want = frame - 1, t0 = time_usec();
     if (rsx::g_report_oldest.load(std::memory_order_acquire) < want) {
-        rsx::g_report_want.store(want, std::memory_order_release);
-        for (int i = 0; rsx::g_report_oldest.load(std::memory_order_acquire) < want; i++) {
-            if (time_usec() - t0 > 100000) { timeouts++; break; }   // (the RSX thread is stuck elsewhere: go on)
-            if (i < 64) std::this_thread::yield();
-            else sleep_usec(50);
-        }
+        rsx::g_report_want.store(want, std::memory_order_seq_cst);
+        // (an idle renderer writes them at once instead of at its next 1 ms check)
+        if (g_rq_on && g_rq_render_sleeps.load(std::memory_order_seq_cst)) futex_wake_all(&g_rq_head);
+        // (the RSX thread is stuck elsewhere: go on)
+        if (!wait_rsx([want] { return rsx::g_report_oldest.load(std::memory_order_acquire) >= want; }, 100000)) timeouts++;
         rsx::g_report_want.store(0, std::memory_order_release);
         const u64 dt = time_usec() - t0;
         waits++; total_us += dt; longest = std::max(longest, dt);
@@ -1453,7 +1479,7 @@ HLE_FUNC(cellGcmSetFlip) {
     // F1CE_MAX_FRAMES_AHEAD (default 1) flips ahead of the RSX.
     static const u64 max_ahead = getenv("F1CE_MAX_FRAMES_AHEAD") ? atoi(getenv("F1CE_MAX_FRAMES_AHEAD")) : 1;
     const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;
-    while (g.flips_queued - g.flips_done > max_ahead) sleep_usec(100);
+    wait_rsx([] { return g.flips_queued - g.flips_done <= max_ahead; });
     wait_reports(g.flips_queued);
     if (tl0) w0tl('F', 255, w0tl_ppu(), (u32)g.flips_queued, 0, w0tl_ns(__rdtsc() - tl0));
     g.flips_queued++;
