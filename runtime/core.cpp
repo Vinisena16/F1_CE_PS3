@@ -117,6 +117,28 @@ void fatal(const char* fmt, ...) {
             sp = next;
         }
         log_msg(LogLevel::error, "  backtrace (return addresses):%s", bt.c_str());
+        // the game's graphics memory (texture/vertex surfaces, 0x4EEADC local / 0x4EEC20 mapped main): counters at
+        // +76 / +80 of the struct at TOC+19716, the allocators' heap descriptors at TOC+20876 (local) / +20884 (main)
+        if ((u32)c.r[2] == 0x0070F138) {
+            const u32 gfx = ld32(0x0070F138 + 19716);
+            if (gfx && mem::readable(gfx, 84)) {
+                std::string h;
+                for (int off : {20876, 20884, 20888, 20896}) {
+                    const u32 p = ld32(0x0070F138 + off);
+                    char t[160];
+                    snprintf(t, sizeof(t), " [%d]=%08x", off, p);
+                    h += t;
+                    if (p && mem::readable(p, 32) && (off == 20876 || off == 20884)) {
+                        for (int i = 0; i < 8; i++) {
+                            snprintf(t, sizeof(t), " %08x", ld32(p + 4 * i));
+                            h += t;
+                        }
+                    }
+                }
+                log_msg(LogLevel::error, "  gfx memory: local counter %08x, main counter %08x;%s", ld32(gfx + 76),
+                        ld32(gfx + 80), h.c_str());
+            }
+        }
     }
     fflush(stderr);
     std::_Exit(1);

@@ -144,6 +144,9 @@ Parts deleted from an edited model file stay as they were in the game, unless pa
 remove_deleted_parts=1 (the Content Manager's "Deleted parts" switch): then each part the file was exported with and
 no longer has gets an empty placeholder (sg.import_meshes remove_missing: drawn as nothing), so bolts and details can
 simply be deleted in Blender.
+Car pictures (CARS/ PNGs and the textures of new model materials) bigger than pack.ini [build] max_texture_size
+(default 1024, 0 = no limit) are halved until they fit: all the cars of a race share the game's 256 MB of RSX memory,
+and a pack of 2048x2048 liveries filled it (the second race load hung). A .dds is used as it is.
 Season packs made before the specular maps were named get the roles and the _reflection.png files on their next build
 (and those made before 2026-11-30 the new masks of the liveries without a reflection map).
 """
@@ -531,11 +534,11 @@ def merged_pixels(pack, rel, mrel, mask_changed):
 
 def encode_texture(job):
     """GTF bytes of one changed pack texture in the format of the original `like` (a process pool job)."""
-    pack, rel, mrel, mask_changed, src, like = job
+    pack, rel, mrel, mask_changed, src, like, limit = job
     if src.suffix == '.png':
-        w, h, px = merged_pixels(pack, rel, mrel, mask_changed)
+        w, h, px = gtf.shrink(*merged_pixels(pack, rel, mrel, mask_changed), limit)
         return gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, px), like)
-    return sg.texture_from_file(src, like, flip=True)
+    return sg.texture_from_file(src, like, flip=True, limit=limit)
 
 
 def read_entities(path):
@@ -1636,6 +1639,14 @@ def cmd_build(usrdir, pack, only=None):
         sheet_out = build_map_icons(game, pack, manifest, outputs)
     jobs = {}               # (pack path, format) -> encode_texture job
     placed = []             # (job key, group, archive, wad path, texture key or None for a standalone GTF)
+    # car pictures bigger than pack.ini [build] max_texture_size (default 1024, 0 = no limit) are halved down to it:
+    # every car of a race shares the game's 256 MB of RSX memory (gtf.shrink)
+    try:
+        sg.MAX_TEXTURE = max(0, int(pack_option(pack, 'build', 'max_texture_size', '1024').strip() or 0))
+    except ValueError:
+        sg.MAX_TEXTURE = 1024
+    if sg.MAX_TEXTURE:
+        print(f'car textures: at most {sg.MAX_TEXTURE}x{sg.MAX_TEXTURE} (pack.ini max_texture_size)')
     for rel, info in manifest['files'].items():
         if (info.get('alpha_of') or info.get('new_mask') or info.get('garage') or info.get('map_icon') or
                 (sheet_out and rel == MAP_ICON_SHEET[2]) or not selected(rel)):
@@ -1651,6 +1662,19 @@ def cmd_build(usrdir, pack, only=None):
         elif not src.exists() or (sha1(src) == info['sha1'] and not mask_changed):
             continue
         group = group_of(rel)
+        limit = sg.MAX_TEXTURE if Path(rel).parts[0] == 'CARS' else 0
+        size = ''
+        if limit and src.suffix == '.png':
+            w, h = struct.unpack('>II', src.read_bytes()[16:24])
+            if max(w, h) > limit:
+                nw, nh = w, h
+                while max(nw, nh) > limit:
+                    nw, nh = max(1, nw // 2), max(1, nh // 2)
+                size = f' ({w}x{h} -> {nw}x{nh})'
+        elif limit and src.suffix == '.dds':
+            w, h = struct.unpack('<II', src.read_bytes()[12:20])[::-1]
+            if max(w, h) > limit:
+                size = f' ({w}x{h}: a .dds is used as it is, not shrunk)'
         for archive, path, key in info['targets']:
             if key is None:
                 like = gtf.Gtf(game.get(archive, path))
@@ -1658,9 +1682,9 @@ def cmd_build(usrdir, pack, only=None):
                 like = sg.find_texture(game.scene(archive, path), key).gtf
             # what the encoding takes from the original: one job per format (race and garage copies share one)
             fmt = (rel, like.kind, like.mips > 1, like.remap)
-            jobs.setdefault(fmt, (pack, rel, mrel, mask_changed, src, like))
+            jobs.setdefault(fmt, (pack, rel, mrel, mask_changed, src, like, limit))
             placed.append((fmt, group, archive, path, key))
-        print(f'{rel}: changed' + (f' (alpha from {Path(mrel).name})' if mask_changed else ''))
+        print(f'{rel}: changed' + (f' (alpha from {Path(mrel).name})' if mask_changed else '') + size)
     new_masks = {}          # pack path -> (new_mask info, encode_new_mask job) of the edited masks of liveries
     for rel, info in manifest['files'].items():
         m = info.get('new_mask')

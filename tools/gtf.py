@@ -500,23 +500,37 @@ def gtf_from_rgba(w, h, rgba: bytes, like: Gtf = None, kind=None) -> bytes:
     return bytes(hdr) + data + bytes([0xEE]) * (padded - size)
 
 
+def half(w, h, rgba: bytes):
+    """(w, h, RGBA) at half the size (at least 1x1), a 2x2 box filter."""
+    nw, nh = max(1, w // 2), max(1, h // 2)
+    src = array.array('I', rgba)         # one pixel per item
+    rows = []
+    for y in range(nh):
+        y0, y1 = min(h - 1, 2 * y), min(h - 1, 2 * y + 1)
+        r0, r1 = src[y0 * w:(y0 + 1) * w], src[y1 * w:(y1 + 1) * w]
+        # even / odd columns (a 1 pixel wide level uses its one column twice)
+        ev0, ev1 = r0[0:2 * nw:2].tobytes(), r1[0:2 * nw:2].tobytes()
+        od0, od1 = (ev0, ev1) if w == 1 else (r0[1:2 * nw:2].tobytes(), r1[1:2 * nw:2].tobytes())
+        rows.append(bytes((a + b + c + d + 2) >> 2 for a, b, c, d in zip(ev0, od0, ev1, od1)))
+    return nw, nh, b''.join(rows)
+
+
 def mip_chain(w, h, rgba: bytes):
     """[(w, h, RGBA)] from the full size down to 1x1, each level a 2x2 box filter of the one before."""
     levels = [(w, h, rgba)]
     while w > 1 or h > 1:
-        nw, nh = max(1, w // 2), max(1, h // 2)
-        src = array.array('I', levels[-1][2])         # one pixel per item
-        rows = []
-        for y in range(nh):
-            y0, y1 = min(h - 1, 2 * y), min(h - 1, 2 * y + 1)
-            r0, r1 = src[y0 * w:(y0 + 1) * w], src[y1 * w:(y1 + 1) * w]
-            # even / odd columns (a 1 pixel wide level uses its one column twice)
-            ev0, ev1 = r0[0:2 * nw:2].tobytes(), r1[0:2 * nw:2].tobytes()
-            od0, od1 = (ev0, ev1) if w == 1 else (r0[1:2 * nw:2].tobytes(), r1[1:2 * nw:2].tobytes())
-            rows.append(bytes((a + b + c + d + 2) >> 2 for a, b, c, d in zip(ev0, od0, ev1, od1)))
-        w, h = nw, nh
-        levels.append((w, h, b''.join(rows)))
+        w, h, rgba = half(w, h, rgba)
+        levels.append((w, h, rgba))
     return levels
+
+
+def shrink(w, h, rgba: bytes, limit):
+    """(w, h, RGBA) halved until neither side is over limit (0: unchanged). The car textures of a season pack are
+    capped so (2026-12-12): the game's 256 MB of RSX memory holds every car of a race, and a 2007 pack of 2048x2048
+    textures filled it (the second race load hung or faulted)."""
+    while limit and max(w, h) > limit:
+        w, h, rgba = half(w, h, rgba)
+    return w, h, rgba
 
 
 def dds_from_rgba(w, h, rgba: bytes, mips=True) -> bytes:

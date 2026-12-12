@@ -815,13 +815,13 @@ def add_material(data: bytes, name, alpha, tex_name, tex_path, new_gtf: bytes, d
     return _with_material(data, lay, src, src_lay, block, textures)
 
 
-def texture_from_file(path, like: gtf.Gtf, flip=False):
+def texture_from_file(path, like: gtf.Gtf, flip=False, limit=0):
     """GTF bytes from a .gtf, a .dds (any DXT1/3/5 or BGRA size/mips) or a .png (any size, encoded in the
-    original's format with a new mip chain; flip: the PNG is upright, the game's textures are stored upside down);
-    the channel remap is taken from the original."""
+    original's format with a new mip chain; flip: the PNG is upright, the game's textures are stored upside down;
+    limit: a PNG is halved until no side is over it, gtf.shrink); the channel remap is taken from the original."""
     data = Path(path).read_bytes()
     if data[:4] == b'\x89PNG':
-        w, h, px = gtf.read_png(path)
+        w, h, px = gtf.shrink(*gtf.read_png(path), limit)
         return gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, px) if flip else px, like)
     if data[:4] == b'DDS ':
         return gtf.build_from_dds(data, like.remap)
@@ -1142,6 +1142,7 @@ def obj_materials(text, base_dir=None):
 
 
 _material_textures = {}     # (sha1 of the image or colour, size, alpha, upright) -> GTF bytes (one encoding per build)
+MAX_TEXTURE = 1024          # new materials' pictures are halved down to this size (gtf.shrink; 0: kept as they are)
 
 
 def material_texture(info):
@@ -1157,8 +1158,9 @@ def material_texture(info):
         px = bytes(info['color']) * 64
     alpha = info['alpha'] or any(a < 255 for a in px[3::4])
     upright = info.get('upright', False)
-    key = (hashlib.sha1(px).hexdigest(), w, h, alpha, upright)
+    key = (hashlib.sha1(px).hexdigest(), w, h, alpha, upright, MAX_TEXTURE)
     if key not in _material_textures:
+        w, h, px = gtf.shrink(w, h, px, MAX_TEXTURE)
         _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px),
                                                     kind='DXT5' if alpha else 'DXT1')
     return _material_textures[key], alpha
@@ -1181,6 +1183,15 @@ def missing_specular_maps(obj_text, base_dir):
     return out
 
 
+def _flat_8x8(w, h, px):
+    """(w, h, px), or an 8x8 picture of its one colour when every pixel is the same: a flat specular map the build
+    wrote for painting is stored the size of its texture (a 2048x2048 reflection map is 5.6 MB of the game's model
+    heap; four of them made the race load fault, 2026-12-12)."""
+    if px == px[:4] * (w * h):
+        return 8, 8, px[:4] * 64
+    return w, h, px
+
+
 def specular_texture(info):
     """GTF bytes (DXT1) of a material's specular map: its image ('spec_png'; with 'spec_from_alpha' the alpha
     channel as grey), else an 8x8 texture of its grey level; stored the way material_texture stores the colour."""
@@ -1192,12 +1203,14 @@ def specular_texture(info):
             out[0::4] = out[1::4] = out[2::4] = px[3::4]
             out[3::4] = b'\xff' * (w * h)
             px = bytes(out)
+        w, h, px = _flat_8x8(w, h, px)
     else:
         w = h = 8
         px = bytes((info.get('spec_level', 128),) * 3 + (255,)) * 64
     upright = info.get('upright', False)
-    key = ('spec', hashlib.sha1(px).hexdigest(), w, h, upright)
+    key = ('spec', hashlib.sha1(px).hexdigest(), w, h, upright, MAX_TEXTURE)
     if key not in _material_textures:
+        w, h, px = gtf.shrink(w, h, px, MAX_TEXTURE)
         _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px), kind='DXT1')
     return _material_textures[key]
 
@@ -1225,10 +1238,11 @@ def reflection_texture(info):
         px[3::4] = mask
     else:
         px[3::4] = px[0::4]
-    px = bytes(px)
+    w, h, px = _flat_8x8(w, h, bytes(px))
     upright = info.get('upright', False)
-    key = ('refl', hashlib.sha1(px).hexdigest(), w, h, upright)
+    key = ('refl', hashlib.sha1(px).hexdigest(), w, h, upright, MAX_TEXTURE)
     if key not in _material_textures:
+        w, h, px = gtf.shrink(w, h, px, MAX_TEXTURE)
         _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px), kind='DXT5')
     return _material_textures[key]
 
@@ -1773,6 +1787,22 @@ def node_paths(sg):
     return out
 
 
+def same_node(paths, path):
+    """The path in paths (node_paths of another model of the car) of the node at path: path itself, else the one path
+    with the same first two and last names whose names are path's with some added or left out (the BMW garage model
+    has carparts.lod0.nose where the race model has carparts.lod0.pitsnose.nose, at the same place); None when there
+    is none or more than one."""
+    if path in paths:
+        return path
+    a = path.split('.')
+
+    def within(x, y):
+        it = iter(y)
+        return all(n in it for n in x)
+    hits = [p for p in paths if (b := p.split('.'))[-1] == a[-1] and b[:2] == a[:2] and (within(a, b) or within(b, a))]
+    return hits[0] if len(hits) == 1 else None
+
+
 def clear_uv(sg, material):
     """A uv1 in a fully transparent 4x4 block of the material's decal sheet (BaseColour2), for new geometry with the
     livery material that should show no decals; None when the material has no readable sheet."""
@@ -1962,10 +1992,11 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             if only is not None and key not in only and path not in only:
                 continue
             if ref is not None:
-                if path not in tree_nodes or tree_nodes[path][0].mesh is None:
+                rpath = same_node(tree_nodes, path)
+                if rpath is None or tree_nodes[rpath][0].mesh is None:
                     log(f'{name}: not in the model the OBJ came from, skipped')
                     continue
-                world = tree_nodes[path][1]
+                world = tree_nodes[rpath][1]
             m = node.mesh
             if m.skinned:
                 try:
@@ -2004,10 +2035,11 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             target = f'{parent_path}.{parts[-1]}' if parent_path else parts[-1]
             if only is not None and key not in only and target not in only:
                 continue
-            if parent_path not in nodes:
+            own_path = same_node(nodes, parent_path)
+            if own_path is None:
                 log(f'{name}: no node {parent_path} in this model for the new part, skipped')
                 continue
-            parent, world = nodes[parent_path][0], tree_nodes[parent_path][1]
+            parent, world = nodes[own_path][0], tree_nodes[parent_path][1]
             groups = {}
             for i, mt in enumerate(obj[5]):
                 groups.setdefault(known(mt), []).append(i)
@@ -2067,12 +2099,13 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             else:
                 if scope and not scope.intersection(npath + (node.name,)):
                     continue
-                if only is not None and path not in only:
+                rpath = path if ref is None else same_node(tree_nodes, path)
+                if only is not None and rpath not in only:
                     continue
                 if ref is not None:
-                    if path not in tree_nodes or tree_nodes[path][0].mesh is None:
+                    if rpath is None or tree_nodes[rpath][0].mesh is None:
                         continue
-                    world = tree_nodes[path][1]
+                    world = tree_nodes[rpath][1]
             if m.skinned:
                 if not side:
                     log(f'{path}: not in the file, but skinned: kept')
