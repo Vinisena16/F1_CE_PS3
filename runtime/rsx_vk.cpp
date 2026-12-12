@@ -875,21 +875,6 @@ struct Program {
     u16 vc_lo = 0, vc_hi = 467;             // the vertex program constants it reads (vc_range)
 };
 std::unordered_map<u64, Program> g_programs;
-// the constants a vertex program's GLSL reads: C[lo..hi], or all of them when it indexes with an address register
-void vc_range(const std::string& vs, u16& lo, u16& hi) {
-    u32 l = 467, h = 0;
-    for (size_t i = vs.find("C["); i != std::string::npos; i = vs.find("C[", i + 2)) {
-        if (i && (isalnum((unsigned char)vs[i - 1]) || vs[i - 1] == '_')) continue;   // (CC[, FC[)
-        if (!isdigit((unsigned char)vs[i + 2])) { lo = 0; hi = 467; return; }       // C[clamp(n + A[..]..)]
-        const u32 n = (u32)atoi(vs.c_str() + i + 2);
-        if (n >= 468) continue;   // (the declaration)
-        l = std::min(l, n);
-        h = std::max(h, n);
-    }
-    if (l > h) l = h = 0;
-    lo = (u16)l;
-    hi = (u16)h;
-}
 std::unordered_map<u64, FPInfo> g_fp_cache;
 std::unordered_map<u64, std::string> g_vp_cache;
 VkPipelineCache g_pcache;
@@ -1128,17 +1113,7 @@ void precompile_programs() {
 }
 
 u32 g_vp_gen = 1;   // bumped by every write to vp_words: the vertex program hash of the last draw stays valid until then
-// Fragment programs by address (and the bits of their key): the guest bytes of the instruction blocks hash_fp read, inline
-// constants left out (the game patches those between draws). A program whose blocks still match takes its hash, size
-// and translation from here: hashing every word again cost ~0.5 us per draw.
-struct FpMemo { u32 ea = ~0u, bits = 0, size = 0; u64 fh = 0; const FPInfo* info = nullptr; std::vector<u32> blocks; std::vector<__m128i> bytes; };
-FpMemo g_fp_memo[4096];
-bool fp_memo_valid(const FpMemo& m) {
-    __m128i diff = _mm_setzero_si128();
-    for (size_t i = 0; i < m.blocks.size(); i++)
-        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128((const __m128i*)gmem(m.ea + m.blocks[i])), m.bytes[i]));
-    return _mm_testz_si128(diff, diff);
-}
+FpMemo g_fp_memo[4096];   // (see rsx_common.h)
 Program* get_program(std::vector<float>& fp_consts) {
     u32 vp_start = reg(0x1EA0) & 511;
     static u32 memo_gen = 0, memo_start = 0, vp_len = 0;

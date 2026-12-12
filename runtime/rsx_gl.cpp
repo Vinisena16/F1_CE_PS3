@@ -476,6 +476,7 @@ struct Program {
     u32 c_ver = 0;   // vp_ver when C[] was last uploaded to this program
     u64 fh = 0;      // fragment program hash (fp_<hash>.glsl with F1CE_DUMP_SHADERS)
     u32 tex_used = 0;   // texture units the fragment program samples
+    u16 vc_lo = 0, vc_hi = 467;   // the vertex program constants it reads (vc_range)
     std::shared_ptr<struct CompileJob> job;   // background link in progress (draws are skipped until done)
     GLint loc_c = -1, loc_fc = -1, loc_scale = -1, loc_offset = -1, loc_surface = -1, loc_alpha = -1, loc_fog = -1;
     GLint loc_tex[16];
@@ -498,6 +499,7 @@ std::unordered_map<u64, Program> g_programs;
 std::unordered_map<u64, std::pair<GLuint, FPInfo>> g_fp_cache;   // fp hash -> shader (compiled on first link)
 struct VPEntry { GLuint sh = 0; std::string glsl; };
 std::unordered_map<u64, VPEntry> g_vp_cache;
+FpMemo g_fp_memo[4096];   // (see rsx_common.h)
 
 u64 g_compile_us = 0, g_compiled = 0, g_cache_hits = 0, g_preload_hits = 0;
 
@@ -861,31 +863,46 @@ Program* get_program(std::vector<float>& fp_consts) {
     u32 fp_ctl = reg(0x08E4);
     u32 fp_ea = location_to_ea(fp_ctl & ~3u, (fp_ctl & 3) == 2);
     u32 shader_control = reg(0x1D60);
-    u32 fp_size;
-    u64 fh = hash_fp(fp_ea, fp_size) ^ ((u64)(shader_control & 0x4E) << 56);
     // units bound to cube maps (format bit 2) are declared samplerCube: a variant of the program per cube mask
     u32 cube_mask = 0;
     for (u32 u = 0; u < 16; u++)
         if ((reg(0x1A0C + u * 0x20) & 0x80000000) && (reg(0x1A04 + u * 0x20) & 4)) cube_mask |= 1u << u;
     static const bool no_cube = getenv("F1CE_NO_CUBE") != nullptr;   // debug
     if (no_cube) cube_mask = 0;
-    if (cube_mask) fh ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
-
-    auto fit = g_fp_cache.find(fh);
-    if (fit == g_fp_cache.end()) {
-        static const char* stop_hash = getenv("F1CE_FP_STOP_HASH");
-        g_fp_stop_here = !stop_hash || strtoull(stop_hash, nullptr, 16) == fh;
-        g_fp_hash_cur = fh;
-        FPInfo info = translate_fp(fp_ea, shader_control, cube_mask);
-        LOG_I("rsx: FP GLSL body (ctl %x):\n%s", shader_control, info.glsl.substr(info.glsl.find("void main")).c_str());
-        if (getenv("F1CE_DUMP_SHADERS")) {   // debug: full translated source per fragment program
-            char name[48];
-            snprintf(name, sizeof(name), "fp_%016llx.glsl", (unsigned long long)fh);
-            if (FILE* f = fopen(name, "w")) { fputs(info.glsl.c_str(), f); fclose(f); }
+    // fragment program memo (as under Vulkan): hashing every word again on each draw cost ~0.5 us per draw
+    const u32 bits = (shader_control & 0x4E) | cube_mask << 8;
+    FpMemo& fm = g_fp_memo[mix64((u64)fp_ea << 32 | bits) >> 52];
+    u32 fp_size;
+    u64 fh;
+    const FPInfo* fpp;
+    if (fm.info && fm.ea == fp_ea && fm.bits == bits && fp_memo_valid(fm)) {
+        fh = fm.fh; fp_size = fm.size; fpp = fm.info;
+        g_prof.fp_memo_hits++;
+    } else {
+        fm.blocks.clear();
+        fh = hash_fp(fp_ea, fp_size, &fm.blocks) ^ ((u64)(shader_control & 0x4E) << 56);
+        if (cube_mask) fh ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
+        auto fit = g_fp_cache.find(fh);
+        if (fit == g_fp_cache.end()) {
+            static const char* stop_hash = getenv("F1CE_FP_STOP_HASH");
+            g_fp_stop_here = !stop_hash || strtoull(stop_hash, nullptr, 16) == fh;
+            g_fp_hash_cur = fh;
+            FPInfo info = translate_fp(fp_ea, shader_control, cube_mask);
+            LOG_I("rsx: FP GLSL body (ctl %x):\n%s", shader_control, info.glsl.substr(info.glsl.find("void main")).c_str());
+            if (getenv("F1CE_DUMP_SHADERS")) {   // debug: full translated source per fragment program
+                char name[48];
+                snprintf(name, sizeof(name), "fp_%016llx.glsl", (unsigned long long)fh);
+                if (FILE* f = fopen(name, "w")) { fputs(info.glsl.c_str(), f); fclose(f); }
+            }
+            fit = g_fp_cache.emplace(fh, std::make_pair(0u, std::move(info))).first;
         }
-        fit = g_fp_cache.emplace(fh, std::make_pair(0u, std::move(info))).first;
+        fpp = &fit->second.second;
+        fm.ea = fp_ea; fm.bits = bits; fm.size = fp_size; fm.fh = fh; fm.info = fpp;
+        fm.bytes.resize(fm.blocks.size());
+        for (size_t i = 0; i < fm.blocks.size(); i++) fm.bytes[i] = _mm_loadu_si128((const __m128i*)gmem(fp_ea + fm.blocks[i]));
+        g_prof.fp_memo_miss++;
     }
-    const FPInfo& fpi = fit->second.second;
+    const FPInfo& fpi = *fpp;
     fp_consts.resize(std::max<size_t>(fpi.const_offsets.size(), 1) * 4);
     for (size_t i = 0; i < fpi.const_offsets.size(); i++)
         for (int k = 0; k < 4; k++) {
@@ -893,6 +910,16 @@ Program* get_program(std::vector<float>& fp_consts) {
             memcpy(&fp_consts[i * 4 + k], &v, 4);
         }
 
+    u64 key = vh * 31 + fh;
+    static u64 last_key = ~0ull;   // (programs are never erased: the pointer stays valid)
+    static Program* last = nullptr;
+    if (key == last_key) return last;
+    if (auto pit = g_programs.find(key); pit != g_programs.end()) {
+        last_key = key;
+        return last = &pit->second;
+    }
+    // a new program (its vertex program may be new too)
+    auto fit = g_fp_cache.find(fh);
     auto vit = g_vp_cache.find(vh);
     if (vit == g_vp_cache.end()) {
         VPInfo vpi = translate_vp(vp_start);
@@ -914,13 +941,11 @@ Program* get_program(std::vector<float>& fp_consts) {
         vit = g_vp_cache.emplace(vh, VPEntry{0, std::move(vpi.glsl)}).first;
     }
 
-    u64 key = vh * 31 + fh;
-    auto pit = g_programs.find(key);
-    if (pit != g_programs.end()) return &pit->second;
     db_record(vp_start, vp_len, fp_ea, fp_size, shader_control, cube_mask, vh, fh);
     Program p;
     p.fh = fh;
     p.tex_used = fpi.tex_used;
+    vc_range(vit->second.glsl, p.vc_lo, p.vc_hi);
     p.prog = glCreateProgram();
     u64 t_link = time_usec();
     // disk cache key: both sources and the renderer string
@@ -980,7 +1005,8 @@ Program* get_program(std::vector<float>& fp_consts) {
         g_compiled++;
         LOG_I("rsx: new program (vp %u instr @%u, fp %u bytes, %zu consts) vp_%016llx fp_%016llx: compiling in the background",
               vp_len, vp_start, fp_size, fpi.const_offsets.size(), (unsigned long long)vh, (unsigned long long)fh);
-        return &(g_programs[key] = p);
+        last_key = key;
+        return last = &(g_programs[key] = p);
     }
     if (!ok) {   // synchronous fallback: compile (shader objects are shared between programs), link, store the binary
         static u64 t_vs = 0, t_fs = 0, t_ln = 0, n_ln = 0;
@@ -1017,7 +1043,8 @@ Program* get_program(std::vector<float>& fp_consts) {
     }
     setup_program(p);
     LOG_I("rsx: new program (vp %u instr @%u, fp %u bytes, %zu consts) vp_%016llx fp_%016llx", vp_len, vp_start, fp_size, fpi.const_offsets.size(), (unsigned long long)vh, (unsigned long long)fh);
-    return &(g_programs[key] = p);
+    last_key = key;
+    return last = &(g_programs[key] = p);
 }
 
 // ------------------------------------------------------------------ textures
@@ -1092,7 +1119,7 @@ void evict_buffers() {
     if (!dead.empty()) glDeleteBuffers((GLsizei)dead.size(), dead.data());
 }
 
-struct TexEntry { GLuint tex = 0; u64 hash = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; };
+struct TexEntry { GLuint tex = 0; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; };
 std::unordered_map<u64, TexEntry> g_textures;
 // textures no draw has used for 3 minutes (evict_cutoff_frame; see rsx_vk.cpp): every track loaded used to keep its
 // textures until exit
@@ -1232,15 +1259,24 @@ GLuint upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     u32 size = dxt ? ((w + 3) / 4) * ((h + 3) / 4) * (base_fmt == 0x86 ? 8 : 16) : (linear && pitch ? pitch * h : w * h * bpp);
     u64 key = ((u64)ea << 32) ^ ((u64)fmt << 24) ^ ((u64)w << 12) ^ h;
     // the content is checked at most once per frame (a frame binds the same textures thousands of times)
-    // large static swizzled/compressed textures (unchanged for 60 frames: art) are re-checked every 8 frames only,
-    // staggered per texture; linear ones are always checked (video planes rewritten by the decoder flickered), except
-    // compressed ones (a 2.6 MB DXT5 of the race has the linear bit)
+    // Static swizzled/compressed textures (unchanged for 60 frames: art) are not read in full every frame, as under
+    // Vulkan: over 64 KB a full check every 32 frames (staggered per texture), a word per KB every 4 frames in between and
+    // nothing on the others; 16-64 KB a word per 256 bytes on 7 frames of 8. A texture streamed into the same memory
+    // rewrites nearly every line, so the sparse words see it. Linear ones are always checked (video planes rewritten by
+    // the decoder flickered), except compressed ones (a 2.6 MB DXT5 of the race has the linear bit).
     static const bool tex_noskip = getenv("F1CE_TEX_NOSKIP") != nullptr;   // debug: hash every bind
     if (auto it = g_textures.find(key); !tex_noskip && it != g_textures.end() && it->second.tex) {
         TexEntry& e = it->second;
         if (e.checked_frame == g_frame) return e.tex;
         static const bool tex_nostatic = getenv("F1CE_TEX_NOSTATIC") != nullptr;   // debug
-        if (!tex_nostatic && (!linear || dxt) && size > 65536 && g_frame - e.last_change > 60 && (g_frame + key) % 8 != 0) { e.checked_frame = g_frame; return e.tex; }
+        if (!tex_nostatic && (!linear || dxt) && size > 16384 && g_frame - e.last_change > 60) {
+            const bool big = size > 65536;
+            const u64 phase = (g_frame + key) % (big ? 32 : 8);
+            if (phase != 0) {
+                if (big && phase % 4 != 0) { e.checked_frame = g_frame; return e.tex; }
+                if (e.sentinel && (hash_range(gmem(ea), size, big ? 1024 : 256) | 1) == e.sentinel) { e.checked_frame = g_frame; return e.tex; }
+            }
+        }
     }
     // content hash (sparse for large textures)
     u32 step = size > 65536 ? 64 : 8;
@@ -1248,6 +1284,7 @@ GLuint upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     g_prof.tex_hashed += size / step * 8;
     TexEntry& te = g_textures[key];
     te.checked_frame = g_frame;
+    te.sentinel = (!linear || dxt) && size > 16384 ? hash_range(gmem(ea), size, size > 65536 ? 1024 : 256) | 1 : 0;
     if (te.tex && te.hash == hsh) return te.tex;
     te.last_change = g_frame;
     if (!te.tex) {
@@ -1775,11 +1812,13 @@ void apply_state() {
 
 void draw(bool indexed) {
     if (rsx::g_report_want.load(std::memory_order_relaxed)) zpass_service();   // the game waits for a report
-    u64 t0 = prof_usec();
+    static u32 calls = 0;
+    g_draw_timed = (++calls & 7) == 0;   // (the detailed timers: one draw in 8, scaled at the perf line)
+    u64 t0 = dt_usec();
     if (g_no_state_cache) { g_tgt_valid = g_state_valid = false; g_cur_prog = 0; }
     Surface* target = bind_target();
     if (!target || cube_face_skipped(g_cube_faces, target->offset, g_frame)) return;
-    std::vector<float> fp_consts;
+    static std::vector<float> fp_consts;
     Program* p = get_program(fp_consts);
     if (p->job) {
         if (!p->job->done) return;   // still compiling
@@ -1804,18 +1843,21 @@ void draw(bool indexed) {
             LOG_I("fc log frame %llu: FC0 = %g %g %g %g", (unsigned long long)g_frame, fp_consts[0], fp_consts[1], fp_consts[2], fp_consts[3]);
         }
     }
-    u64 t1 = prof_usec();
+    u64 t1 = dt_usec();
     g_prof.program += t1 - t0;
-    bool first_of_prog;
-    {
+    bool first_of_prog = false;
+    static GLuint seen_last = 0;   // (the program of the previous draw has been logged already)
+    if (p->prog != seen_last) {
+        seen_last = p->prog;
         static std::unordered_map<GLuint, int> seen;
-        first_of_prog = seen[p->prog] == 0;
-        if (seen[p->prog] == 0) {
+        int& n = seen[p->prog];
+        first_of_prog = n == 0;
+        if (n == 0) {
             std::string fc;
             for (size_t i = 0; i < fp_consts.size(); i++) { char b[24]; snprintf(b, sizeof(b), "%s%g", i % 4 ? "," : " | ", fp_consts[i]); fc += b; }
             LOG_I("rsx draw: prog %u fp @%08x hash %016llx consts:%s", p->prog, reg(0x08E4), (unsigned long long)p->fh, fc.c_str());
         }
-        if (seen[p->prog]++ < 3)
+        if (n++ < 3)
             LOG_I("rsx draw: prog %u -> surface %08x (%ux%u) blend=%x sf=%08x df=%08x cmask=%08x alpha_test=%x fc0=%g,%g,%g,%g", p->prog,
                   target->offset, target->width, target->height, reg(0x0310), reg(0x0314), reg(0x0318), reg(0x0324),
                   reg(0x0304), fp_consts.size() > 0 ? fp_consts[0] : 0.f, fp_consts.size() > 1 ? fp_consts[1] : 0.f,
@@ -1854,9 +1896,9 @@ void draw(bool indexed) {
                   fp_consts[44], fp_consts[45], fp_consts[46], fp_consts[48], fp_consts[49], fp_consts[50], fp_consts[52],
                   fp_consts[56], fp_consts[57], fp_consts[58]);
     }
-    if (p->loc_c >= 0 && p->c_ver != vp_ver) {
+    if (p->loc_c >= 0 && p->c_ver != vp_ver) {   // (only the constants the program reads: C[vc_lo..vc_hi])
         u32 lo = 468, hi = 0;
-        for (u32 k = 0; k < 468; k++)
+        for (u32 k = p->vc_lo; k <= p->vc_hi; k++)
             if (vp_slot_ver[k] > p->c_ver) { lo = std::min(lo, k); hi = k; }
         if (lo <= hi) glUniform4fv(p->loc_c + (GLint)lo, (GLsizei)(hi - lo + 1), vp_consts + lo * 4);
         p->c_ver = vp_ver;
@@ -1886,17 +1928,56 @@ void draw(bool indexed) {
         float ui = (target->scale_x != 1 || target->scale_y != 1) && !(reg(0x0A74) & 1) ? 1.0f : 0.0f;   // (see sample_unit: no depth test)
         if (p->loc_ui_clamp >= 0 && p->u_ui != ui) { p->u_ui = ui; glUniform1fv(p->loc_ui_clamp, 1, &p->u_ui); }
     }
-    u64 ta0 = prof_usec();
+    u64 ta0 = dt_usec();
     g_prof.t_pre += ta0 - t1;
     apply_state();
-    g_prof.t_apply += prof_usec() - ta0;
+    g_prof.t_apply += dt_usec() - ta0;
 
     // textures
     float flips[16] = {}, depth_funcs[16] = {}, tex_scale[32], remaps[16];
     std::fill(remaps, remaps + 16, (float)0xaae4);
     std::fill(tex_scale, tex_scale + 32, 1.0f);
-    u64 tu0 = prof_usec();   // (the whole unit loop: a clock read per unit cost ~1 ms per frame)
-    for (u32 u = 0; u < 16; u++) {
+    u64 tu0 = dt_usec();   // (the whole unit loop: a clock read per unit cost ~1 ms per frame)
+    static GLuint bound_cube[16];
+    // A draw with the previous draw's texture registers (two draws of three in a race), in the same frame and surface
+    // epoch, with the same program and no sampling state changed since, gets the same textures (as under Vulkan): only
+    // their bindings, surface resolves and cube maps are looked at again. Not after a unit whose texture is chosen per
+    // draw (a depth and a colour surface at its offset).
+    struct TexReuse {
+        u32 r[128 + 16]; u64 frame = ~0ull; u32 epoch = 0, pver = ~0u; const Program* p = nullptr; bool ok = false;
+        GLuint t[16]; float flip[16], scale[32], depth[16], remap[16];
+        u32 units = 0, surf_units = 0, cube_units = 0;
+    };
+    static TexReuse tr;
+    static const bool no_reuse = getenv("F1CE_TEX_NOMEMO") != nullptr;   // debug (with the unit memo below)
+    u32 tex_regs[128 + 16];
+    memcpy(tex_regs, &R[0x1A00 >> 2], 512);
+    memcpy(tex_regs + 128, &R[0x1840 >> 2], 64);
+    const bool reuse = !no_reuse && tr.ok && tr.frame == g_frame && tr.epoch == g_surf_epoch && tr.pver == g_texparam_ver &&
+                       tr.p == p && !memcmp(tr.r, tex_regs, sizeof(tex_regs));
+    if (reuse) {
+        g_prof.tex_same++;
+        memcpy(flips, tr.flip, sizeof(flips));
+        memcpy(tex_scale, tr.scale, sizeof(tex_scale));
+        memcpy(depth_funcs, tr.depth, sizeof(depth_funcs));
+        memcpy(remaps, tr.remap, sizeof(remaps));
+        for (u32 m = tr.units; m; m &= m - 1) {
+            const u32 u = (u32)__builtin_ctz(m);
+            const GLuint t = tr.t[u];
+            if ((tr.surf_units >> u & 1) && resolve_for(t)) bind_target();
+            if (g_bound_tex[u] != t) { active_unit(u); bind_tex2d(t); }
+        }
+        for (u32 m = tr.cube_units; m; m &= m - 1) {
+            const u32 u = (u32)__builtin_ctz(m);
+            active_unit(u);
+            GLuint ct = cube_texture(u);
+            if (bound_cube[u] != ct) { glBindTexture(GL_TEXTURE_CUBE_MAP, ct); bound_cube[u] = ct; }
+        }
+    } else {
+        tr.ok = true;
+        tr.units = tr.surf_units = tr.cube_units = 0;
+    }
+    if (!reuse) for (u32 u = 0; u < 16; u++) {   // (the full pass over the units)
         if (!(reg(0x1A0C + u * 0x20) & 0x80000000)) continue;   // texture control0 enable
         // the unit is selected only before GL calls on it (uploads and binds act on the active unit): with the memo
         // below, a unit whose texture is already bound costs no GL call
@@ -1914,11 +1995,11 @@ void draw(bool indexed) {
         }
         if ((reg(0x1A04 + u * 0x20) & 4) && !no_cube) {   // cube map: the program declares a samplerCube here
             if (!(p->tex_used >> u & 1)) continue;   // left enabled while the cube's own faces are rendered: see rsx_vk.cpp
-            static GLuint bound_cube[16];
             active_unit(u);
             GLuint ct = cube_texture(u);
             if (bound_cube[u] != ct) { glBindTexture(GL_TEXTURE_CUBE_MAP, ct); bound_cube[u] = ct; }
             remaps[u] = (float)((reg(0x1A10 + u * 0x20) & 0xFFFF) | (conv << 16));
+            tr.cube_units |= 1u << u;
             continue;
         }
         bool from_surface;
@@ -1927,11 +2008,23 @@ void draw(bool indexed) {
         // lookup went through the surface, depth and texture maps (and the wrap / filter maps below)
         struct UnitMemo { u32 r[7]; u64 frame = ~0ull; u32 epoch = 0, pver = ~0u; GLuint t = 0; bool surf = false; int dfunc = 0; };
         static UnitMemo memo[16];
+        // The result depends only on these seven registers, so a unit that alternates between textures finds the
+        // others' results here (by their registers, this frame and epoch), as under Vulkan
+        static UnitMemo shared[512];
         static const bool no_memo = getenv("F1CE_TEX_NOMEMO") != nullptr;   // debug
         UnitMemo& um = memo[u];
         const u32 ur[7] = {reg(0x1A00 + u * 0x20), reg(0x1A04 + u * 0x20), reg(0x1A08 + u * 0x20), reg(0x1A0C + u * 0x20),
                            reg(0x1A14 + u * 0x20), reg(0x1A18 + u * 0x20), reg(0x1840 + u * 4)};
         bool memo_hit = !no_memo && um.frame == g_frame && um.epoch == g_surf_epoch && memcmp(um.r, ur, sizeof(ur)) == 0;
+        UnitMemo* sm = nullptr;
+        if (!memo_hit && !no_memo) {
+            sm = &shared[(u32)(mix64(((u64)ur[0] << 32 | ur[1]) ^ ((u64)ur[2] << 32 | ur[3]) * 31 ^ ((u64)ur[4] << 32 | ur[5]) * 131 ^ ur[6]) >> 55)];
+            if (sm->frame == g_frame && sm->epoch == g_surf_epoch && memcmp(sm->r, ur, sizeof(ur)) == 0) {
+                um = *sm;
+                memo_hit = true;
+                g_prof.memo_shared++;
+            }
+        }
         GLuint t;
         if (memo_hit) g_prof.memo_hits++; else g_prof.memo_miss++;
         if (memo_hit) {
@@ -1942,12 +2035,17 @@ void draw(bool indexed) {
             t = upload_texture(u, &from_surface, &depth_func);
             // not kept when a depth and a colour surface share the offset (the newer one is chosen per draw)
             bool ambiguous = depth_func == 9 || (from_surface && (depth_func == 0 || depth_func == 12) && g_depths.count(ur[0]));
+            if (ambiguous) tr.ok = false;
             memcpy(um.r, ur, sizeof(ur));
             um.frame = ambiguous ? ~0ull : g_frame;
             um.epoch = g_surf_epoch;
             um.pver = ~0u;
             um.t = t; um.surf = from_surface; um.dfunc = depth_func;
+            if (sm) *sm = um;
         }
+        tr.t[u] = t;
+        tr.units |= 1u << u;
+        if (from_surface) tr.surf_units |= 1u << u;
         flips[u] = from_surface ? 1.0f : 0.0f;
         if (reg(0x1A04 + u * 0x20) & 0x4000) {   // CELL_GCM_TEXTURE_UN: coordinates in texels
             u32 rect = reg(0x1A18 + u * 0x20);
@@ -1988,10 +2086,13 @@ void draw(bool indexed) {
             static const int dump_prog = getenv("F1CE_DUMP_TEX_PROG") ? atoi(getenv("F1CE_DUMP_TEX_PROG")) : -1;
             static const std::string dump_hash = getenv("F1CE_DUMP_TEX_HASH") ? getenv("F1CE_DUMP_TEX_HASH") : "";
             static const long long tf = getenv("F1CE_TRACE_FRAME") ? atoll(getenv("F1CE_TRACE_FRAME")) : -1;
-            char fh[17];
-            snprintf(fh, sizeof(fh), "%016llx", (unsigned long long)p->fh);
-            if (((int)p->prog == dump_prog || (!dump_hash.empty() && dump_hash.find(fh) != std::string::npos)) &&
-                trace_on(tf)) {
+            // (the hash text only when asked for: formatting it for every unit of every draw cost ~2 ms per frame)
+            const auto hash_listed = [&] {
+                char fh[17];
+                snprintf(fh, sizeof(fh), "%016llx", (unsigned long long)p->fh);
+                return dump_hash.find(fh) != std::string::npos;
+            };
+            if (((int)p->prog == dump_prog || (!dump_hash.empty() && hash_listed())) && trace_on(tf)) {
                 active_unit(u);
                 GLint tw = 0, th = 0;
                 glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
@@ -2048,8 +2149,20 @@ void draw(bool indexed) {
             g_texparam_ver++;
         }
         um.pver = g_texparam_ver;
+        if (sm) sm->pver = um.pver;
     }
-    g_prof.t_upload += prof_usec() - tu0;
+    if (!reuse) {
+        memcpy(tr.r, tex_regs, sizeof(tex_regs));
+        tr.frame = g_frame;
+        tr.epoch = g_surf_epoch;
+        tr.pver = g_texparam_ver;
+        tr.p = p;
+        memcpy(tr.flip, flips, sizeof(flips));
+        memcpy(tr.scale, tex_scale, sizeof(tex_scale));
+        memcpy(tr.depth, depth_funcs, sizeof(depth_funcs));
+        memcpy(tr.remap, remaps, sizeof(remaps));
+    }
+    g_prof.t_upload += dt_usec() - tu0;
     static const bool skip_vtex = getenv("F1CE_SKIP_VTEX") != nullptr;   // debug: drop draws that use vertex textures
     if (skip_vtex && p->uses_vtex) return;
     static const std::string skip_progs = getenv("F1CE_SKIP_PROG") ? "," + std::string(getenv("F1CE_SKIP_PROG")) + "," : "";
@@ -2065,20 +2178,20 @@ void draw(bool indexed) {
     uniform_cached(p->loc_depth, p->u_depth, depth_funcs, glUniform1fv, 16);
     uniform_cached(p->loc_remap, p->u_remap, remaps, glUniform1fv, 16);
 
-    u64 t2 = prof_usec();
+    u64 t2 = dt_usec();
     g_prof.textures += t2 - t1;
     glBindVertexArray(g_vao);
     static const GLenum modes[11] = {0, GL_POINTS, GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP, GL_TRIANGLES,
                                      GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_TRIANGLES, GL_TRIANGLES, GL_TRIANGLE_FAN};
     if (g_prim < 1 || g_prim > 10) return;
     GLenum mode = modes[g_prim];
-    u64 ti0 = prof_usec();
+    u64 ti0 = dt_usec();
     DrawGeom geom;
     if (!gather_indices(indexed, geom)) return;
     const u32 min_v = geom.min_v, max_v = geom.max_v, idx_count = geom.idx_count;
     const GLintptr idx_offset = (GLintptr)geom.idx_offset;
     u32 nverts = max_v - min_v + 1;
-    g_prof.t_index += prof_usec() - ti0;
+    g_prof.t_index += dt_usec() - ti0;
 
     u32 vtx_shift = 0;
     u32 input_mask = reg(0x1FF0);
@@ -2086,10 +2199,10 @@ void draw(bool indexed) {
         int va[64];
         setup_attrs_gpu(min_v, max_v, va);
         if (p->loc_va >= 0 && (g_no_state_cache || memcmp(p->u_va, va, sizeof(va)) != 0)) {
-            u64 tb = prof_usec();
+            u64 tb = dt_usec();
             memcpy(p->u_va, va, sizeof(va));
             glUniform4iv(p->loc_va, 16, va);
-            g_prof.t_bind += prof_usec() - tb;
+            g_prof.t_bind += dt_usec() - tb;
             g_prof.binds++;
         }
     } else {
@@ -2146,20 +2259,20 @@ void draw(bool indexed) {
                 u32 ea = base_ea + first * stride, n = count * stride;
                 u64 memo_key = ((u64)ea << 32) ^ n ^ (1ull << 63);
                 for (u32 m = 0; m < nmemo; m++) if (memo[m].key == memo_key) return memo[m].h;
-                u64 th = prof_usec();
+                u64 th = dt_usec();
                 u64 h = hash_range(gmem(ea), n, n > 65536 ? 64 : 8);
-                g_prof.t_hash += prof_usec() - th;
+                g_prof.t_hash += dt_usec() - th;
                 g_prof.hashed += n;
                 if (nmemo < 16) memo[nmemo++] = {memo_key, h};
                 return h;
             };
             auto upload = [&](GLuint target, u32 first, u32 count, GLenum usage) {
-                u64 tc = prof_usec();
+                u64 tc = dt_usec();
                 std::vector<float> data((size_t)count * 4);
                 convert_attr(i, first, count, data.data());
                 glBindBuffer(GL_ARRAY_BUFFER, target);
                 glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(data.size() * 4), data.data(), usage);
-                g_prof.t_conv += prof_usec() - tc;
+                g_prof.t_conv += dt_usec() - tc;
                 g_prof.conv_verts += count;
             };
             bool covers = re.buf && min_v >= re.first && max_v < re.first + re.count;
@@ -2198,9 +2311,9 @@ void draw(bool indexed) {
                 re.seen_frame = g_frame;
                 ptrdiff_t roff;
                 if (u8* rp = ring_alloc(nverts * 16, &roff)) {
-                    u64 tc = prof_usec();
+                    u64 tc = dt_usec();
                     convert_attr(i, min_v, nverts, (float*)rp);
-                    g_prof.t_conv += prof_usec() - tc;
+                    g_prof.t_conv += dt_usec() - tc;
                     g_prof.conv_verts += nverts;
                     buf = g_ring.buf;
                     want_off[i] = roff;
@@ -2239,9 +2352,9 @@ void draw(bool indexed) {
             } else if (mit) {
                 h = mit->h;
             } else {
-                u64 th = prof_usec();
+                u64 th = dt_usec();
                 h = hash_range(p, bytes, step);
-                g_prof.t_hash += prof_usec() - th;
+                g_prof.t_hash += dt_usec() - th;
                 memo[nmemo++] = {memo_key, h};
                 g_prof.hashed += bytes / step * 8;
             }
@@ -2268,16 +2381,16 @@ void draw(bool indexed) {
         u8* rp = fresh && (streamed || !cacheable) && stride ? ring_alloc(nverts * 16, &roff) : nullptr;
         if (rp) {
             (cacheable ? g_prof.conv_verts : g_prof.conv_inst) += nverts;
-            u64 tc = prof_usec();
+            u64 tc = dt_usec();
             convert_attr(i, min_v, nverts, (float*)rp);
-            g_prof.t_conv += prof_usec() - tc;
+            g_prof.t_conv += dt_usec() - tc;
             buf = g_ring.buf;
             want_off[i] = roff;
             fresh = false;
         }
         if (fresh) {
             (cacheable ? g_prof.conv_verts : g_prof.conv_inst) += nverts;
-            u64 tc = prof_usec();
+            u64 tc = dt_usec();
             std::vector<float> data((size_t)nverts * 4);
             if (stride) convert_attr(i, min_v, nverts, data.data());
             else for (u32 v = 0; v < nverts; v++) fetch_attr(i, 0, &data[(size_t)v * 4]);
@@ -2287,7 +2400,7 @@ void draw(bool indexed) {
             static const bool no_subdata = getenv("F1CE_VTX_NOSUBDATA") != nullptr;   // debug
             if (cacheable && !streamed && same_size && !no_subdata) glBufferSubData(GL_ARRAY_BUFFER, 0, sz, data.data());
             else glBufferData(GL_ARRAY_BUFFER, sz, data.data(), cacheable && !streamed ? GL_STATIC_DRAW : GL_STREAM_DRAW);
-            g_prof.t_conv += prof_usec() - tc;
+            g_prof.t_conv += dt_usec() - tc;
         }
         want_buf[i] = buf;
         active |= 1u << i;
@@ -2311,9 +2424,9 @@ void draw(bool indexed) {
             if (want_buf[i] != attr_buf[i] || want_off[i] != g_attr_off[i]) { lo = std::min(lo, i); hi = i; }
         if (lo <= hi) {
             static const GLsizei strides[16] = {16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16};
-            u64 tb = prof_usec();
+            u64 tb = dt_usec();
             glBindVertexBuffers(lo, (GLsizei)(hi - lo + 1), want_buf + lo, want_off + lo, strides);
-            g_prof.t_bind += prof_usec() - tb;
+            g_prof.t_bind += dt_usec() - tb;
             g_prof.binds++;
             memcpy(attr_buf + lo, want_buf + lo, (hi - lo + 1) * sizeof(GLuint));
             memcpy(g_attr_off + lo, want_off + lo, (hi - lo + 1) * sizeof(GLintptr));
@@ -2341,7 +2454,7 @@ void draw(bool indexed) {
             LOG_I("   c[%u] = %g %g %g %g", k, vp_consts[k * 4], vp_consts[k * 4 + 1], vp_consts[k * 4 + 2], vp_consts[k * 4 + 3]);
         LOG_I("   shader_window(1d88)=%08x clip=%08x %08x", reg(0x1D88), reg(0x0200), reg(0x0204));
     }
-    u64 t3 = prof_usec();
+    u64 t3 = dt_usec();
     g_prof.vertices += t3 - t2;
     g_prof.draws++;
     g_prof.verts += nverts;
@@ -2395,18 +2508,18 @@ void draw(bool indexed) {
         static const u64 ds_n = ds3 ? strtoull(ds3 + 1, nullptr, 10) : 1;
         if (ds && g_frame >= ds_frame && g_frame < ds_frame + ds_n) sleep_usec(ds_us);
     }
-    u64 tdr = prof_usec();
+    u64 tdr = dt_usec();
     if (!gfx_skip_program(p->fh, reg(0x0310) & 1))
         glDrawElementsBaseVertex(mode, (GLsizei)idx_count, GL_UNSIGNED_INT, (const void*)idx_offset, g_vtx_gpu ? 0 : (GLint)vtx_shift - (GLint)min_v);
     if (g_idx_rebind) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iheap.buf); g_idx_rebind = false; }
-    g_prof.t_draw += prof_usec() - tdr;
+    g_prof.t_draw += dt_usec() - tdr;
     if (target->main_ea) target->wb_dirty = true;
     g_write_seq++;
     if (reg(0x0324)) target->write_seq = g_write_seq;   // colour mask
     if (target->ms_active) target->ms_dirty = true;
     if (reg(0x0324) && target->width == target->height) g_square_write_seq = g_write_seq;
     if (g_cur_depth && (reg(0x0A74) & 1) && (reg(0x0A70) & 1)) g_cur_depth->write_seq = g_write_seq;   // depth test + mask
-    g_prof.submit += prof_usec() - t3;
+    g_prof.submit += dt_usec() - t3;
     if (dump_now) { dump_surface(target->offset, "_out"); glBindFramebuffer(GL_FRAMEBUFFER, target->fbo); }
     {   // debug: F1CE_TRACE_FRAME=<n> logs every draw of frame n
         static const long long trace_frame = getenv("F1CE_TRACE_FRAME") ? atoll(getenv("F1CE_TRACE_FRAME")) : -1;
@@ -3116,17 +3229,19 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         if (time_usec() - window_start >= 5000000) {
             u64 now = time_usec(), wall = now - window_start;
             double nf = (double)window_frames;
+            const double ns = nf / 8;   // (frames per timed share: the detailed draw timers run on one draw in 8)
             window_frames = 0;
             static u64 idle_last = 0;
             u64 idle = g_rsx_idle_us - idle_last;
             idle_last = g_rsx_idle_us;
             LOG_I("perf vtx: converted %.0f cached-range verts + %.0f instanced verts per frame, hashed %.1f MB vertex + %.1f MB texture data (new %.0f, changed %.0f), %.0f indices rebuilt (region grow %.0f changed %.0f, old path %.0f) | ms: ring wait %.1f (%.0f segments) index %.1f hash %.1f convert+upload %.1f bind %.1f (%.0f calls) draw call %.1f",
                   g_prof.conv_verts / nf, g_prof.conv_inst / nf, g_prof.hashed / nf / 1e6, g_prof.tex_hashed / nf / 1e6,
-                  g_prof.conv_new / nf, g_prof.conv_changed / nf, g_prof.idx_built / nf, g_prof.ir_grow / nf, g_prof.ir_changed / nf, g_prof.idx_old / nf, g_prof.t_ringwait / nf / 1e3, g_prof.ring_segs / nf, g_prof.t_index / nf / 1e3, g_prof.t_hash / nf / 1e3, g_prof.t_conv / nf / 1e3, g_prof.t_bind / nf / 1e3, g_prof.binds / nf, g_prof.t_draw / nf / 1e3);
+                  g_prof.conv_new / nf, g_prof.conv_changed / nf, g_prof.idx_built / nf, g_prof.ir_grow / nf, g_prof.ir_changed / nf, g_prof.idx_old / nf, g_prof.t_ringwait / nf / 1e3, g_prof.ring_segs / nf, g_prof.t_index / ns / 1e3, g_prof.t_hash / ns / 1e3, g_prof.t_conv / ns / 1e3, g_prof.t_bind / ns / 1e3, g_prof.binds / nf, g_prof.t_draw / ns / 1e3);
             LOG_I("perf: %.1f fps | per frame ms: program %.1f textures %.1f (uniforms %.1f state %.1f uploads %.1f) vertices %.1f submit %.1f swap %.1f, fifo idle %.1f | %llu draws %llu verts",
-                  nf * 1e6 / wall, g_prof.program / nf / 1e3, g_prof.textures / nf / 1e3, g_prof.t_pre / nf / 1e3, g_prof.t_apply / nf / 1e3, g_prof.t_upload / nf / 1e3, g_prof.vertices / nf / 1e3, g_prof.submit / nf / 1e3,
+                  nf * 1e6 / wall, g_prof.program / ns / 1e3, g_prof.textures / ns / 1e3, g_prof.t_pre / ns / 1e3, g_prof.t_apply / ns / 1e3, g_prof.t_upload / ns / 1e3, g_prof.vertices / ns / 1e3, g_prof.submit / ns / 1e3,
                   g_prof.other / nf / 1e3, idle / nf / 1e3, (unsigned long long)(g_prof.draws / nf), (unsigned long long)(g_prof.verts / nf));
-            LOG_I("perf texture units: %.0f memo hits, %.0f misses per frame", g_prof.memo_hits / nf, g_prof.memo_miss / nf);
+            LOG_I("perf texture units: draws with the previous draw's textures %.0f, %.0f memo hits (%.0f of them another unit's), %.0f misses per frame; programs %.0f from the memo, %.0f hashed", g_prof.tex_same / nf, g_prof.memo_hits / nf, g_prof.memo_shared / nf,
+                  g_prof.memo_miss / nf, g_prof.fp_memo_hits / nf, g_prof.fp_memo_miss / nf);
             if (g_prof.tex_decoded)
                 LOG_I("perf textures: %.2f MB decoded per frame, %.2f ms (upload + dispatch)", g_prof.tex_decoded / nf / 1048576.0, g_prof.t_texdec / nf / 1e3);
             if (g_vtx_gpu)

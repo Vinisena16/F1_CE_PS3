@@ -98,6 +98,13 @@ extern u64 g_fp_hash_cur;     // hash of the program being translated (debug opt
 
 u64 hash_words(const u32* p, size_t n, u64 h = 1469598103934665603ull);
 u64 hash_fp(u32 ea, u32& size_out, std::vector<u32>* blocks = nullptr);
+// Fragment programs by address (and the bits of their key): the guest bytes of the instruction blocks hash_fp read, inline
+// constants left out (the game patches those between draws). A program whose blocks still match takes its hash, size
+// and translation from here: hashing every word again cost ~0.5 us per draw. (Each renderer keeps a table of them.)
+struct FpMemo { u32 ea = ~0u, bits = 0, size = 0; u64 fh = 0; const FPInfo* info = nullptr; std::vector<u32> blocks; std::vector<__m128i> bytes; };
+bool fp_memo_valid(const FpMemo& m);
+// the constants a vertex program's GLSL reads: C[lo..hi], or all of them when it indexes with an address register
+void vc_range(const std::string& vs, u16& lo, u16& hi);
 std::string shader_cache_dir();
 
 // ------------------------------------------------------------------ program database (see rsx_common.cpp)

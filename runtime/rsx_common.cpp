@@ -922,6 +922,28 @@ u64 hash_fp(u32 ea, u32& size_out, std::vector<u32>* blocks) {
     return h;
 }
 
+bool fp_memo_valid(const FpMemo& m) {
+    __m128i diff = _mm_setzero_si128();
+    for (size_t i = 0; i < m.blocks.size(); i++)
+        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128((const __m128i*)gmem(m.ea + m.blocks[i])), m.bytes[i]));
+    return _mm_testz_si128(diff, diff);
+}
+
+void vc_range(const std::string& vs, u16& lo, u16& hi) {
+    u32 l = 467, h = 0;
+    for (size_t i = vs.find("C["); i != std::string::npos; i = vs.find("C[", i + 2)) {
+        if (i && (isalnum((unsigned char)vs[i - 1]) || vs[i - 1] == '_')) continue;   // (CC[, FC[)
+        if (!isdigit((unsigned char)vs[i + 2])) { lo = 0; hi = 467; return; }       // C[clamp(n + A[..]..)]
+        const u32 n = (u32)atoi(vs.c_str() + i + 2);
+        if (n >= 468) continue;   // (the declaration)
+        l = std::min(l, n);
+        h = std::max(h, n);
+    }
+    if (l > h) l = h = 0;
+    lo = (u16)l;
+    hi = (u16)h;
+}
+
 // ------------------------------------------------------------------ program database
 // Program database (shader_cache/programs.bin): the guest microcode of every program pair the game has used (vertex
 // program slots, fragment program bytes, shader control, cube mask). At start-up, before the renderer runs its first
