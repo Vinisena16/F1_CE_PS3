@@ -15,6 +15,11 @@
 // by season_pack.py build), one "<USRDIR-relative file> <offset> <file in PATCHES/>" per line ('#': a comment). Each
 // patch replaces an embedded GTF texture: it is laid only where the file has one of the same size.
 //
+// Commentary: AUDIO/COMMENTARY/<set>/<clip id>.mp3 (set = the file stem: gbr06, ts_gbr06, ...; 0 bytes: silenced)
+// replace clips of USRDIR/audio/com/<set>.wad / com_ts/<set>.wad. The .idx (u32 count, per clip {i32 offset, u32
+// size}) is served with those ids pointing past the end of the .wad (or -1, the game's "no clip in this language"),
+// the .wad with the clips appended (2 KB aligned, as the game's); tools/audio.py has the rest of the format.
+//
 // Archives (tools/wad.py has the format): the game reads the header, then count x 16-byte entries {hash, offset,
 // size, stored} (Wad ctor 0x4A8E4) and opens an entry by its name hash (0x4A4B8); stored == size means raw. A
 // changed archive is served as a virtual file: a rebuilt table, the original file shifted behind it, then each pack
@@ -63,6 +68,7 @@ struct PackIndex {
     std::unordered_map<std::string, std::string> loose;                          // usrdir-relative, lower -> host
     std::unordered_map<std::string, std::map<u32, stdfs::path>> wads;            // archive file name, lower
     std::unordered_map<std::string, std::vector<Patch>> patches;                 // usrdir-relative, lower
+    std::unordered_map<std::string, std::map<u32, stdfs::path>> clips;           // commentary set (lower) -> clips
 };
 
 // PATCHES/patches.txt of a pack folder
@@ -101,6 +107,13 @@ void add_pack(PackIndex& ix, const char* env_name, const char* env_dir, const ch
         if (!it->is_regular_file(ec)) continue;
         std::vector<std::string> parts;
         for (const auto& c : it->path().lexically_relative(root)) parts.push_back(PATH_STR(c));
+        if (parts.size() == 4 && lower(parts[0]) == "audio" && lower(parts[1]) == "commentary") {
+            const std::string stem = PATH_STR(it->path().stem());
+            if (lower(PATH_STR(it->path().extension())) == ".mp3" && !stem.empty() &&
+                stem.find_first_not_of("0123456789") == std::string::npos)
+                ix.clips[lower(parts[2])][(u32)strtoul(stem.c_str(), nullptr, 10)] = it->path();
+            continue;
+        }
         for (size_t i = 0; i + 1 < parts.size(); i++) {
             std::string m = lower(parts[i]);
             std::string rest;
@@ -124,8 +137,10 @@ void add_pack(PackIndex& ix, const char* env_name, const char* env_dir, const ch
         }
     }
     const size_t n_patch = add_patches(ix, root);
-    LOG_I("mods: pack \"%s\": %zu archive entries in %zu archives, %zu loose files, %zu patches", pack, n_wad,
-          archives.size(), n_loose, n_patch);
+    size_t n_clip = 0;
+    for (const auto& [set, clips] : ix.clips) n_clip += clips.size();
+    LOG_I("mods: pack \"%s\": %zu archive entries in %zu archives, %zu loose files, %zu patches, %zu commentary clips",
+          pack, n_wad, archives.size(), n_loose, n_patch, n_clip);
 }
 
 stdfs::path season_pack_root() {
@@ -304,6 +319,104 @@ std::string usrdir_rel(const std::string& host_path) {
     std::string rel = PATH_STR(stdfs::path(stdfs::u8path(host_path).lexically_relative(usr).generic_string()));
     return rel.empty() || rel.rfind("..", 0) == 0 ? std::string() : rel;
 }
+
+// a commentary set with the pack's clips: the .idx as the game must see it, the clips appended to the .wad
+struct ClipSet {
+    std::vector<u8> idx;
+    u64 wad_size = 0, total = 0;
+    struct Added { u64 off, size; stdfs::path path; };
+    std::vector<Added> added;   // ascending offsets
+};
+// the set of a game path (audio/com/<set>.idx or .wad, audio/com_ts/...) when the pack changes clips of it
+std::shared_ptr<const ClipSet> clip_set(const std::string& host_path, bool* is_wad) {
+    const auto& ix = index();
+    if (ix.clips.empty()) return nullptr;
+    const std::string rel = lower(usrdir_rel(host_path));
+    if (rel.rfind("audio/com/", 0) != 0 && rel.rfind("audio/com_ts/", 0) != 0) return nullptr;
+    const stdfs::path rp = stdfs::u8path(rel);
+    const std::string ext = PATH_STR(rp.extension()), set = PATH_STR(rp.stem());
+    if (ext != ".idx" && ext != ".wad") return nullptr;
+    auto it = ix.clips.find(set);
+    if (it == ix.clips.end()) return nullptr;
+    *is_wad = ext == ".wad";
+    static std::mutex m;
+    static std::unordered_map<std::string, std::shared_ptr<const ClipSet>> sets;
+    std::lock_guard lk(m);
+    if (auto s = sets.find(set); s != sets.end()) return s->second;
+    auto cs = std::make_shared<ClipSet>();
+    const stdfs::path host = stdfs::u8path(host_path), idx = host.parent_path() / (host.stem().string() + ".idx"),
+                      wad = host.parent_path() / (host.stem().string() + ".wad");
+    std::error_code ec;
+    cs->wad_size = (u64)stdfs::file_size(wad, ec);
+    if (FILE* f = open_read(idx)) {
+        u8 buf[65536];
+        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) cs->idx.insert(cs->idx.end(), buf, buf + n);
+        fclose(f);
+    }
+    if (ec || cs->idx.size() < 4) {
+        LOG_W("mods: commentary set %s: the game's files cannot be read", set.c_str());
+        return sets[set] = nullptr;
+    }
+    const u32 count = be32(cs->idx.data());
+    u64 at = align_up(cs->wad_size);
+    size_t replaced = 0, silenced = 0;
+    for (const auto& [clip, path] : it->second) {
+        if (clip >= count || 4 + 8 * (size_t)clip + 8 > cs->idx.size()) continue;
+        u8* e = cs->idx.data() + 4 + 8 * clip;
+        const u64 size = (u64)stdfs::file_size(path, ec);
+        if (ec || size == 0) {
+            put_be32(e, 0xFFFFFFFF);
+            put_be32(e + 4, 0);
+            silenced++;
+            continue;
+        }
+        if (at + size > 0x7FFFFFFF) break;   // (i32 offsets)
+        put_be32(e, (u32)at);
+        put_be32(e + 4, (u32)size);
+        cs->added.push_back({at, size, path});
+        at = align_up(at + size);
+        replaced++;
+    }
+    cs->total = at;
+    LOG_I("mods: commentary %s: %zu clips replaced, %zu silenced", set.c_str(), replaced, silenced);
+    return sets[set] = cs;
+}
+
+struct MemFile final : mods::VirtualFile {
+    std::shared_ptr<const ClipSet> cs;
+    u64 size() const override { return cs->idx.size(); }
+    size_t read(u64 off, void* dst, size_t n) override {
+        if (off >= cs->idx.size()) return 0;
+        n = (size_t)std::min<u64>(n, cs->idx.size() - off);
+        memcpy(dst, cs->idx.data() + off, n);
+        return n;
+    }
+};
+// the game's .wad, then the pack's clips (zeros between them)
+struct AppendedFile final : mods::VirtualFile {
+    std::shared_ptr<const ClipSet> cs;
+    FILE* f = nullptr;
+    ~AppendedFile() override {
+        if (f) fclose(f);
+    }
+    u64 size() const override { return cs->total; }
+    size_t read(u64 off, void* dst, size_t n) override {
+        if (off >= cs->total) return 0;
+        n = (size_t)std::min<u64>(n, cs->total - off);
+        u8* out = (u8*)dst;
+        memset(out, 0, n);
+        if (off < cs->wad_size && seek(f, off)) fread(out, 1, (size_t)std::min<u64>(n, cs->wad_size - off), f);
+        for (const auto& a : cs->added) {
+            const u64 lo = std::max(a.off, off), hi = std::min(a.off + a.size, off + n);
+            if (lo >= hi) continue;
+            if (FILE* c = open_read(a.path)) {
+                if (seek(c, lo - a.off)) fread(out + (lo - off), 1, (size_t)(hi - lo), c);
+                fclose(c);
+            }
+        }
+        return n;
+    }
+};
 }  // namespace
 
 namespace mods {
@@ -337,6 +450,60 @@ std::string loose_override(const std::string& host_path) {
     if (it == ix.loose.end()) return {};
     LOG_I("mods: %s <- %s", rel.c_str(), it->second.c_str());
     return it->second;
+}
+
+std::unique_ptr<VirtualFile> open_commentary(const std::string& host_path) {
+    bool is_wad = false;
+    auto cs = clip_set(host_path, &is_wad);
+    if (!cs) return nullptr;
+    if (!is_wad) {
+        auto v = std::make_unique<MemFile>();
+        v->cs = cs;
+        return v;
+    }
+    auto v = std::make_unique<AppendedFile>();
+    v->cs = cs;
+    v->f = open_read(stdfs::u8path(host_path));
+    return v->f ? std::move(v) : nullptr;
+}
+
+// F1CE_COMMENTARY_LOG=1: each commentary clip the game starts reading (a read at a clip's offset in the .idx the game
+// sees), "commentary: <set> clip <id>" (tools/audio.py maps clips to their events)
+void commentary_read(const std::string& host_path, u64 off) {
+    static const bool on = getenv("F1CE_COMMENTARY_LOG") != nullptr;
+    if (!on) return;
+    const std::string rel = lower(usrdir_rel(host_path));
+    if ((rel.rfind("audio/com/", 0) != 0 && rel.rfind("audio/com_ts/", 0) != 0) || rel.size() < 4 ||
+        rel.compare(rel.size() - 4, 4, ".wad") != 0)
+        return;
+    const stdfs::path host = stdfs::u8path(host_path);
+    const std::string set = PATH_STR(stdfs::u8path(rel).stem());
+    static std::mutex m;
+    static std::unordered_map<std::string, std::unordered_map<u64, u32>> starts;   // set -> offset -> clip
+    std::lock_guard lk(m);
+    auto it = starts.find(set);
+    if (it == starts.end()) {
+        std::vector<u8> idx;
+        bool is_wad = false;
+        if (auto cs = clip_set(host_path, &is_wad)) idx = cs->idx;
+        else if (FILE* f = open_read(host.parent_path() / (host.stem().string() + ".idx"))) {
+            u8 buf[65536];
+            for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) idx.insert(idx.end(), buf, buf + n);
+            fclose(f);
+        }
+        auto& map = starts[set];
+        const u32 count = idx.size() >= 4 ? be32(idx.data()) : 0;
+        for (u32 c = 0; c < count && 4 + 8 * (size_t)c + 8 <= idx.size(); c++)
+            if (const u32 o = be32(idx.data() + 4 + 8 * c); o != 0xFFFFFFFF) map[o] = c;
+        it = starts.find(set);
+    }
+    if (auto c = it->second.find(off); c != it->second.end()) LOG_I("commentary: %s clip %u", set.c_str(), c->second);
+}
+
+s64 commentary_size(const std::string& host_path) {
+    bool is_wad = false;
+    auto cs = clip_set(host_path, &is_wad);
+    return !cs ? -1 : is_wad ? (s64)cs->total : (s64)cs->idx.size();
 }
 
 std::unique_ptr<VirtualFile> open_wad(const std::string& host_path) {
@@ -446,6 +613,28 @@ const mods::GridValues& mods::grid_values() {
         fclose(f);
         LOG_I("mods: Quick Race grid from the season pack: %zu teams, %zu drivers", g.teams.size(), g.drivers.size());
         return g;
+    }();
+    return v;
+}
+
+// DATABASE/engines.txt (season_pack.py build, from engines.json): "<team id> <engine number>" lines, '#' starts a
+// comment: the engine sound a team's cars use (runtime/lineup.cpp).
+const std::map<std::string, u32>& mods::engine_values() {
+    static const std::map<std::string, u32> v = [] {
+        std::map<std::string, u32> e;
+        stdfs::path root = season_pack_root();
+        FILE* f = root.empty() ? nullptr : open_read(root / "DATABASE" / "engines.txt");
+        if (!f) return e;
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            if (char* h = strchr(line, '#')) *h = 0;
+            char id[128];
+            unsigned n;
+            if (sscanf(line, "%127s %u", id, &n) == 2) e[id] = n;
+        }
+        fclose(f);
+        LOG_I("mods: engine sounds from the season pack: %zu teams", e.size());
+        return e;
     }();
     return v;
 }

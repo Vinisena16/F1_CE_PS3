@@ -110,6 +110,7 @@ s32 open(const std::string& path, s32 flags, u32 fd_out) {
         }
         std::shared_ptr<mods::VirtualFile> vf = mods::open_wad(host);
         if (!vf && repl.empty()) vf = mods::open_patched(host);   // (a file the pack replaces whole: no patches)
+        if (!vf && repl.empty()) vf = mods::open_commentary(host);
         if (vf) {
             std::lock_guard lk(g_fs_mutex);
             u32 fd = g_next_fd++;
@@ -143,6 +144,15 @@ s32 read(u32 fd, u32 buf, u64 size, u32 nread_out) {
     auto it = g_files.find(fd);
     if (it == g_files.end()) return CELL_EBADF;
     File& fl = it->second;
+    static const bool com_log = getenv("F1CE_COMMENTARY_LOG") != nullptr;
+    if (com_log && fl.path.find("/audio/com") != std::string::npos) {
+#ifdef _WIN32
+        const s64 pos = fl.vf ? (s64)fl.vpos : _ftelli64(fl.f);
+#else
+        const s64 pos = fl.vf ? (s64)fl.vpos : ftello(fl.f);
+#endif
+        mods::commentary_read(fs_host_path(fl.path), (u64)pos);
+    }
     size_t n;
     if (fl.vf) {
         n = fl.vf->read(fl.vpos, gmem(buf), (size_t)size);
@@ -205,7 +215,9 @@ s32 stat(const std::string& path, u32 out) {
         std::string env = environment_override(host, repl.empty() ? host : repl);
         if (!env.empty()) repl = env;
         if (!repl.empty()) hp = stdfs::u8path(host = repl);
-        if (s64 vs = mods::wad_size(host); vs >= 0) {
+        s64 vs = mods::wad_size(host);
+        if (vs < 0 && repl.empty()) vs = mods::commentary_size(host);
+        if (vs >= 0) {
             write_stat(out, false, (u64)vs);
             return CELL_OK;
         }

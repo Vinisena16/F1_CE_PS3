@@ -18,6 +18,7 @@ struct Mat {
     std::shared_ptr<Tex> base, decal;
     uint32_t colour = 0xffb4b4b4;
     bool blend = false, hidden = false;
+    uint8_t fade = 0;   // not 0: drawn see-through with this alpha (the car around the driver)
 };
 struct Vtx { float p[3], n[3], uv0[2], uv1[2]; };
 struct Prim { int mat; std::vector<uint32_t> idx; };

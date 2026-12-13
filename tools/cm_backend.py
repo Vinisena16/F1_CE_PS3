@@ -5,7 +5,8 @@ while it runs, as one JSON request per line on stdin and one reply per line on s
 
 Request: {"id": n, "cmd": "<name>", ...}. Reply: {"id": n, "ok": true, "result": ..., "log": [lines]} or
 {"id": n, "ok": false, "error": "...", "log": [...]}; "log" holds what the tools printed meanwhile. Requests are
-answered in order, except "backdrop" and "helmet_model" (seconds of work: a thread of their own, answered when done).
+answered in order, except "backdrop", "helmet_model" and "driver_model" (seconds of work: a thread of their own,
+answered when done).
 Commands:
   open      {game, pack}            a season pack's database and template, as the window shows them (older packs
                                     updated like the Python Content Manager did), the game's line-up and its problems
@@ -13,19 +14,33 @@ Commands:
   new_maker {pack, name, like}      a custom tyre maker: a copy of a maker's sidewall PNGs
   backdrop  {game, base}            the pre-race backdrop made from the game's photos: <base>.png and <base>.json
   helmet_model {game, dir}          the player profiles' helmet (Helmet0) as <dir>/Helmet0.glb, for the livery editor
+  driver_model {game, dir}          the in-car driver seated (sg.py posed glTF), for the car viewer's driver position:
+                                    <dir>/Body.glb, Helmet0-2, Vent0-5, Wheel_<team> (Dash_<team>), Head_<classic
+                                    team>, then <dir>/driver.json {version, wheels, dashes, heads} (written last)
+  music     {game, pack}            the game's music (tools/audio.py MUSIC): each piece's original and the pack's
+                                    replacement, with format and length
+  play      {path, start}           a preview of an audio file from start (seconds) on the sound output; stop {}
+  commentary {game, pack, lang}     the commentary of a language (gbr06, ...; its com and com_ts sets): per driver
+                                    (audio.DRIVER_SOUNDS) and team the lines about them, each {set, clip, state:
+                                    game / replaced / silenced / none}
+  clip_play {game, pack, set, clip, original}   a commentary clip played (the pack's, else the game's)
+  engine_play {game, folder}        an engine set's recording played (grainengine/<folder>)
 The long tasks (template, build, ...) run as season_pack.py processes of their own, not here.
 """
 import contextlib
 import copy
+import functools
 import io
 import json
 import shutil
 import sys
+import tempfile
 import threading
 import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import audio  # noqa: E402
 import gtf  # noqa: E402
 import season_pack  # noqa: E402
 from season_pack import entities  # noqa: E402
@@ -204,6 +219,21 @@ def fill_defaults(ents, original, log):
         log.append("Quick Race grid: the game's groups and pace 50 filled in (saved with the next Save)")
 
 
+def engine_cars(ents):
+    """The cars whose engine sound a team can have: [{id, number}] (cars sharing a number: ids joined by ' / ')."""
+    by_number = {}
+    for t in ents.get('teams', []):
+        n = season_pack.engine_number(ents, t.get('id'))
+        if n is not None:
+            by_number.setdefault(n, []).append(t['id'])
+    return [{'id': ids[0], 'label': ' / '.join(ids), 'number': n} for n, ids in sorted(by_number.items())]
+
+
+@functools.lru_cache(maxsize=2)
+def game_driver_positions(usr):
+    return season_pack.game_driver_positions(season_pack.Game(usr)) if usr else {}
+
+
 def cmd_open(a):
     pack, usr, log = Path(a['pack']), usrdir(a.get('game')), []
     ents = load_json(pack / 'DATABASE' / 'entities.json')
@@ -277,6 +307,11 @@ def cmd_open(a):
     points = ' '.join(x for line in (pts.read_text(encoding='utf-8').splitlines() if pts.exists() else [])
                       for x in line.split('#')[0].split())
     orig_rows = {s: {r['id']: r for r in (original or {}).get(s, [])} for s in ('drivers', 'teams')}
+    # the driver's place in each car: the pack's values over the game's (older packs have no file)
+    game_pos = game_driver_positions(usr)
+    pos = load_json(pack / season_pack.DRIVER_POSITIONS) or {}
+    driver_positions = {t: {k: pos.get(t, {}).get(k, p[k]) for k in season_pack.DRIVER_POSITION_KEYS}
+                        for t, p in game_pos.items()}
     return {
         'ents': ents, 'dyn': dyn, 'roles': roles, 'files': files, 'figures': figures,
         'has_template': bool(manifest), 'specular_maps': 'specular_maps' in manifest,
@@ -290,6 +325,8 @@ def cmd_open(a):
         'steering_teams': [t for t in season_pack.STEERING_MODELS if (pack / 'STEERING' / t).is_dir()],
         'crew_teams': [t for t in list(season_pack.TEAMS)[:11] + ['Shared'] if (pack / 'CREW' / t).is_dir()],
         'points_header': season_pack.POINTS_TXT.rsplit('\n', 2)[0],
+        'driver_positions': driver_positions, 'driver_positions_game': game_pos,
+        'engines': load_json(pack / audio.ENGINES_JSON) or {}, 'engine_cars': engine_cars(ents or original or {}),
         'log': log,
     }
 
@@ -360,8 +397,154 @@ def cmd_helmet_model(a):
     return {'file': str(out / 'Helmet0.glb')}
 
 
+def cmd_music(a):
+    usr = usrdir(a.get('game'))
+    replaced = audio.music_files(a['pack'])
+    out = []
+    for rel, label, note in audio.MUSIC:
+        orig = Path(usr) / 'audio' / rel if usr else None
+        repl = replaced.get(rel.lower())
+        out.append({'file': rel, 'label': label, 'note': note,
+                    'original': str(orig) if orig and orig.exists() else '',
+                    'original_info': audio.info(orig) if orig and orig.exists() else None,
+                    'replaced': str(repl) if repl else '',
+                    'replaced_rel': repl.relative_to(a['pack']).as_posix() if repl else '',
+                    'replaced_info': audio.info(repl) if repl and repl.suffix.lower() == '.mp3' else None})
+    return {'music': out, 'dir': str(Path(a['pack']) / audio.MUSIC_DIR)}
+
+
+PLAYER = audio.Player()
+
+
+def cmd_play(a):
+    return PLAYER.play(a['path'], float(a.get('start', 0)))
+
+
+def cmd_stop(a):
+    PLAYER.stop()
+    return True
+
+
+COMMENTARY = {}     # (usrdir, set) -> audio.Commentary
+TEMP = Path(tempfile.gettempdir()) / 'f1ce_content_manager'
+
+
+def commentary_set(usr, stem):
+    if (str(usr), stem) not in COMMENTARY:
+        COMMENTARY[str(usr), stem] = audio.Commentary(usr, stem)
+    return COMMENTARY[str(usr), stem]
+
+
+def cmd_commentary(a):
+    usr = usrdir(a.get('game'))
+    if not usr:
+        raise ValueError('the commentary needs the game folder')
+    lang = a['lang']
+    sets = [st for st in (lang, 'ts_' + lang) if (Path(usr) / 'audio' / ('com_ts' if st.startswith('ts_') else 'com')
+                                                   / f'{st}.idx').exists()]
+    out = {'drivers': [], 'teams': [], 'tracks': [], 'other': [], 'sets': sets}
+    packs = {st: audio.commentary_files(a['pack'], st) for st in sets}
+
+    def line(st, clip, event=None):
+        c, f = commentary_set(usr, st), packs[st].get(clip)
+        state = ('silenced' if f.stat().st_size == 0 else 'replaced') if f else \
+            'game' if c.clips[clip][0] >= 0 else 'none'
+        out = {'set': st, 'clip': clip, 'state': state, 'shared': c.uses.get(clip, 1) - 1}
+        if event is not None:
+            out['event'] = event
+        return out
+    for kind, ids, key in (('driver', audio.DRIVER_SOUNDS, 'drivers'), ('team', audio.TEAM_SOUNDS, 'teams'),
+                           ('track', audio.TRACK_SOUNDS, 'tracks')):
+        for k, sid in enumerate(ids):
+            out[key].append({'id': sid, 'lines': [line(st, clip) for st in sets
+                                                  for clip in commentary_set(usr, st).lines(kind, k)]})
+    # the race, session and general lines: one entry per event, its clips (the game picks one), the English
+    # transcript of its first clip as a hint (rough: Windows' speech recognizer, tools/commentary_gbr06.txt)
+    hints = transcripts()
+    for st in sets:
+        for e, clips in commentary_set(usr, st).other_events():
+            out['other'].append({'set': st, 'event': e, 'text': hints.get(e, '') if not st.startswith('ts_') else '',
+                                 'lines': [line(st, clip) for clip in clips]})
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def transcripts():
+    """{event: rough English text of its first clip} (tools/commentary_gbr06.txt: event, tab, text)."""
+    f = Path(__file__).parent / 'commentary_gbr06.txt'
+    out = {}
+    for row in f.read_text(encoding='utf-8').splitlines() if f.exists() else []:
+        e, _, t = row.partition('\t')
+        if e.isdigit():
+            out[int(e)] = t.strip()
+    return out
+
+
+def cmd_clip_play(a):
+    usr = usrdir(a.get('game'))
+    st, clip = a['set'], int(a['clip'])
+    f = None if a.get('original') else audio.commentary_files(a['pack'], st).get(clip)
+    if f is not None and f.stat().st_size:
+        return PLAYER.play(f)
+    data = commentary_set(usr, st).clip(clip) if usr else None
+    if not data:
+        raise ValueError(f'{st} has no clip {clip}')
+    TEMP.mkdir(exist_ok=True)
+    tmp = TEMP / f'{st}_{clip}.mp3'
+    tmp.write_bytes(data)
+    return PLAYER.play(tmp)
+
+
+def cmd_engine_play(a):
+    usr = usrdir(a.get('game'))
+    if not usr:
+        raise ValueError('the engine sounds need the game folder')
+    TEMP.mkdir(exist_ok=True)
+    tmp = TEMP / f'engine_{a["folder"]}.wav'
+    secs = audio.engine_wav(usr, a['folder'], tmp)
+    r = PLAYER.play(tmp)
+    r['secs'] = secs
+    return r
+
+
+DRIVER_MODEL_VERSION = 1
+
+
+def cmd_driver_model(a):
+    usr = usrdir(a.get('game'))
+    if not usr:
+        raise ValueError('the driver model needs the game folder')
+    game = season_pack.Game(usr)
+    out = Path(a['dir'])
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'driver.json').unlink(missing_ok=True)
+
+    def write(archive, path, name):
+        scene = game.scene(archive, path)
+        if scene is None:
+            return None
+        season_pack.sg.cmd_gltf(scene, out / f'{name}.glb', pose=True)
+        return f'{name}.glb'
+    write('offline.wad', 'Animations/Driver/Body/Body.sg', 'Body')
+    for n in ['Helmet0', 'Helmet1', 'Helmet2'] + [f'Vent{k}' for k in range(6)]:
+        write('offline.wad', f'Animations/Driver/Helmet/{n}.sg', n)
+    info = {'version': DRIVER_MODEL_VERSION, 'wheels': {}, 'dashes': {}, 'heads': {}}
+    for team, files in season_pack.STEERING_MODELS.items():
+        for archive, path, _ in files:
+            kind = 'dashes' if 'Dash' in path else 'wheels'
+            if f := write(archive, path, ('Dash_' if kind == 'dashes' else 'Wheel_') + team):
+                info[kind][team] = f
+            if '/Classics/' in path and kind == 'wheels':     # the classic cars' drivers wear their own head
+                if f := write(archive, path.rsplit('/', 1)[0] + '/Head.sg', 'Head_' + team):
+                    info['heads'][team] = f
+    (out / 'driver.json').write_text(json.dumps(info, indent=1), encoding='utf-8', newline='\n')
+    return info
+
+
 COMMANDS = {'open': cmd_open, 'rims': cmd_rims, 'new_maker': cmd_new_maker, 'backdrop': cmd_backdrop,
-            'helmet_model': cmd_helmet_model, 'ping': lambda a: 'pong'}
+            'helmet_model': cmd_helmet_model, 'driver_model': cmd_driver_model, 'commentary': cmd_commentary,
+            'clip_play': cmd_clip_play, 'engine_play': cmd_engine_play, 'music': cmd_music, 'play': cmd_play, 'stop': cmd_stop,
+            'ping': lambda a: 'pong'}
 
 
 def reply(msg):
@@ -421,7 +604,7 @@ def main():
             except ValueError as e:
                 reply({'id': None, 'ok': False, 'error': f'bad request: {e}', 'log': []})
                 continue
-            if req.get('cmd') in ('backdrop', 'helmet_model'):
+            if req.get('cmd') in ('backdrop', 'helmet_model', 'driver_model'):
                 threading.Thread(target=run, args=(req,), daemon=True).start()
             else:
                 run(req)

@@ -451,7 +451,119 @@ def det3(m):
             m[2] * (m[3] * m[7] - m[4] * m[6]))
 
 
-def cmd_gltf(sg, out_glb, only=None, texture_file=None):
+def skin_influences(img, bh, nv):
+    """[(bone, weight)] of each vertex of a skinned batch (bone: index in the mesh's bones list), from its skinning
+    block (the format the geometry job's op23 / op32 read, GEOMETRY_JOB.md). Block at batch +0x18: u16 groups (one
+    per 4 vertices, + 1 for the end code), u16 bytes of shared bone halfwords, of per-vertex halfwords, of weights;
+    u16 palette ranges, u16 0; ptr program (a code per group), ptr shared halfwords, ptr per-vertex halfwords, ptr
+    weights, u32 0, ptr palette ((first bone, count) u16 pairs, joined: the batch's bones). Codes: 4 one shared bone;
+    6 shared bones, each with a weight per vertex; 10 a bone per vertex (halfwords for vertices 1 0 3 2) with a weight
+    per vertex, repeated; 2 the same without weights; 0 the previous group's bones; 8 the end. A bone halfword is the
+    palette index * 0x30 (a 3x4 matrix), bit 2 set: another bone follows (code 10: vertex 2's halfword). Weights are
+    bytes / 255, a vertex's adding up to 255."""
+    rd = lambda o: struct.unpack_from('>I', img, o)[0]  # noqa: E731
+    S = rd(bh + 0x18)
+    groups = struct.unpack_from('>H', img, S)[0]
+    nranges = struct.unpack_from('>H', img, S + 8)[0]
+    prog, shared, per, weights = struct.unpack_from('>4I', img, S + 0xC)
+    pal_at = rd(S + 0x20)
+    palette = [first + k for i in range(nranges) for first, n in [struct.unpack_from('>HH', img, pal_at + 4 * i)]
+               for k in range(n)]
+    half = lambda at, i: struct.unpack_from('>H', img, at + 2 * i)[0]  # noqa: E731
+    bone = lambda h: palette[h // 0x30]  # noqa: E731
+    si = pi = wi = 0
+    out, prev = [], [[] for _ in range(4)]
+    for g in range(groups):
+        code = img[prog + g]
+        if code in (8, 12, 14):
+            break
+        cur = [[] for _ in range(4)]
+        if code == 4:
+            h = half(shared, si)
+            si += 1
+            for v in range(4):
+                cur[v].append((bone(h), 1.0))
+        elif code == 6:
+            while True:
+                h = half(shared, si)
+                si += 1
+                w = img[weights + wi:weights + wi + 4]
+                wi += 4
+                for v in range(4):
+                    cur[v].append((bone(h), w[v] / 255))
+                if not h & 4:
+                    break
+        elif code in (10, 2):
+            while True:
+                hs = [half(per, pi + k) for k in range(4)]
+                pi += 4
+                w = img[weights + wi:weights + wi + 4] if code == 10 else bytes([255] * 4)
+                wi += 4 if code == 10 else 0
+                for k, v in enumerate((1, 0, 3, 2)):
+                    cur[v].append((bone(hs[k]), w[v] / 255))
+                if code == 2 or not hs[2] & 4:     # (vertex 2's halfword: the third one)
+                    break
+        elif code == 0:
+            cur = prev
+        else:
+            raise ValueError(f'skinning code {code} not handled')
+        out += cur
+        prev = cur
+    return out[:nv]
+
+
+def posed(sg):
+    """{id(mesh node): (positions, normals)} in the scene's space with every skinned mesh skinned to the scene's own
+    skeleton in its rest pose (the in-car driver files carry the seated skeleton: Body.sg, helmets on 'neck',
+    steering wheels on 'wheel'); unskinned meshes by their node's world transform."""
+    world, homes = {}, {}
+
+    def walk(n, w):
+        w = mat_mul(n.matrix, w)
+        world[n.name] = w
+        homes[id(n)] = w
+        for c in n.children:
+            walk(c, w)
+    walk(sg.root, [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+    out = {}
+    for node in mesh_nodes(sg.root):
+        m = node.mesh
+        P, N = m.attrs.get('position'), m.attrs.get('normal') or []
+        if not P:
+            continue
+        if not (m.skinned and m.bones):
+            w = homes[id(node)]
+            out[id(node)] = ([xform(p, w) for p in P], [xform_dir(n, w) for n in N])
+            continue
+        mats = []
+        for name, ib in m.bones:     # the node's place, bind -> bone (4x4, row vectors), the bone in the skeleton
+            mats.append(mat_mul(homes[id(node)], mat_mul(list(ib[0:3]) + list(ib[4:7]) + list(ib[8:11]) +
+                                                         list(ib[12:15]),
+                                                         world.get(name, [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]))))
+        rd = lambda o: struct.unpack_from('>I', m.image, o)[0]  # noqa: E731
+        pos, nrm = [], []
+        for b, (first, nv, _, _) in enumerate(m.batches):
+            inf = skin_influences(m.image, rd(rd(0x30) + 4 * b), nv)
+            for v in range(nv):
+                blend = [0.0] * 12
+                for bi, w in inf[v] if v < len(inf) else [(0, 1.0)]:
+                    for k in range(12):
+                        blend[k] += w * mats[bi][k]
+                pos.append(xform(P[first + v], blend))
+                if N:
+                    nrm.append(xform_dir(N[first + v], blend))
+        out[id(node)] = (pos, nrm)
+    return out
+
+
+def mesh_nodes(node):
+    if node.mesh:
+        yield node
+    for c in node.children:
+        yield from mesh_nodes(c)
+
+
+def cmd_gltf(sg, out_glb, only=None, texture_file=None, pose=False):
     """glTF 2.0 binary: the scene tree below the root (node names and local matrices; with only, the branches that
     lead to the exported meshes), a mesh per mesh node, TEXCOORD_0 = uv0 (paint), TEXCOORD_1 = uv1 (decal sheet),
     the textures as upright PNG files (glTF v = 1 - v).
@@ -459,8 +571,11 @@ def cmd_gltf(sg, out_glb, only=None, texture_file=None):
     named in the material's extras (f1ce_decals: PNG path relative to the .glb, f1ce_base: the paint's), which
     Blender keeps as custom properties for tools/blender_decals.py.
     texture_file: optional function(Texture) -> Path of a shared or existing PNG to use (written only when missing),
-    or None for the default <out>_textures/<original path>.png (always written)."""
+    or None for the default <out>_textures/<original path>.png (always written).
+    pose: the meshes skinned to the file's own skeleton (posed()), one root node each with no transform (the in-car
+    driver seated, for the Content Manager's driver position preview)."""
     out_glb = Path(out_glb)
+    poses = posed(sg) if pose else {}
     tex_dir = out_glb.parent / (out_glb.stem + '_textures')
     mats = {m.name: m for m in sg.materials}
     texs = {t.name: t for t in sg.textures}
@@ -548,16 +663,16 @@ def cmd_gltf(sg, out_glb, only=None, texture_file=None):
         nonlocal nverts
         gl = {'name': safe(node.name)}
         mx = node.matrix
-        if list(mx) != [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]:
+        if list(mx) != [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] and not pose:
             gl['matrix'] = [mx[0], mx[1], mx[2], 0, mx[3], mx[4], mx[5], 0, mx[6], mx[7], mx[8], 0,
                             mx[9], mx[10], mx[11], 1]
         if exported(node, path):
             m = node.mesh
             n = m.nverts
-            attrs = {'POSITION': add('f', [c for p in m.attrs['position'] for c in p[:3]], n, 'VEC3', 34962,
-                                     minmax=True)}
-            if m.attrs.get('normal'):
-                attrs['NORMAL'] = add('f', [c for v in m.attrs['normal'] for c in _norm(v[:3])], n, 'VEC3', 34962)
+            P, N = poses[id(node)] if pose else (m.attrs['position'], m.attrs.get('normal'))
+            attrs = {'POSITION': add('f', [c for p in P for c in p[:3]], n, 'VEC3', 34962, minmax=True)}
+            if N:
+                attrs['NORMAL'] = add('f', [c for v in N for c in _norm(v[:3])], n, 'VEC3', 34962)
             for k, uv in enumerate((m.attrs.get('uv0'), m.attrs.get('uv1'))):
                 if uv:
                     attrs[f'TEXCOORD_{k}'] = add('f', [c for t in uv for c in (t[0], 1.0 - t[1])], n, 'VEC2', 34962)
@@ -569,12 +684,17 @@ def cmd_gltf(sg, out_glb, only=None, texture_file=None):
             nverts += n
         nodes.append(gl)
         at = len(nodes) - 1
+        if pose:
+            return at
         kids = [visit(c, path + (node.name,)) for c in node.children if wanted(c, path + (node.name,))]
         if kids:
             gl['children'] = kids
         return at
 
-    roots = [visit(c, ()) for c in sg.root.children if wanted(c, ())]
+    if pose:
+        roots = [visit(n, ()) for n in mesh_nodes(sg.root) if id(n) in poses and exported(n, ())]
+    else:
+        roots = [visit(c, ()) for c in sg.root.children if wanted(c, ())]
     doc = {'asset': {'version': '2.0', 'generator': 'F1 CE tools/sg.py'}, 'scene': 0,
            'scenes': [{'name': sg.root.name, 'nodes': roots}], 'nodes': nodes, 'meshes': meshes,
            'materials': materials, 'textures': textures, 'images': images, 'samplers': [],

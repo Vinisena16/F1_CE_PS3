@@ -209,6 +209,10 @@ void loaded(const Reply& r, int index) {
     s.specular_maps = res["specular_maps"].b;
     s.points = res.str("points");
     s.points_header = res.str("points_header");
+    if (const Json* v = res.get("driver_positions")) s.driver_pos = *v;
+    if (const Json* v = res.get("driver_positions_game")) s.driver_pos_game = *v;
+    if (const Json* v = res.get("engines")) s.engines = *v;
+    if (const Json* v = res.get("engine_cars")) s.engine_cars = *v;
     forms_reset();
     preview_reset();
     request_rims();
@@ -349,6 +353,10 @@ bool save() {
     if (A.season.ents.type == Json::OBJ && !A.season.ents.o.empty())
         ok &= write_file(join(db, "entities.json"), dump(A.season.ents, 1, false));
     if (A.season.dyn.type == Json::OBJ) ok &= write_file(join(db, "dynamics.json"), dump(A.season.dyn, 1, true));
+    if (A.season.driver_pos.type == Json::OBJ && !A.season.driver_pos.o.empty())
+        ok &= write_file(join(db, "driver_positions.json"), dump(A.season.driver_pos, 1, true));
+    if (A.season.engines.type == Json::OBJ && (!A.season.engines.o.empty() || exists(join(db, "engines.json"))))
+        ok &= write_file(join(db, "engines.json"), dump(A.season.engines, 1, false));
     if (!pts.empty()) {
         std::string line;
         for (const std::string& p : pts) line += (line.empty() ? "" : " ") + p;
