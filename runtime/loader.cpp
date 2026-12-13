@@ -17,6 +17,17 @@
 extern char** environ;
 #endif
 
+#ifdef _WIN32
+// Laptops with an integrated and a discrete GPU: NVIDIA Optimus and AMD switchable graphics run an unknown executable
+// on the integrated GPU, and NVIDIA's Vulkan driver then hides its own GPU from the game (F1CE_GPU cannot find it).
+// These exports ask for the discrete GPU; the drivers read their values when they load, so main() clears the one of
+// a vendor F1CE_GPU does not name.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 u32 g_tls_addr = 0, g_tls_filesz = 0, g_tls_memsz = 0;
 u32 g_malloc_pagesize = 0x100000;
 std::string g_game_dir;
@@ -164,6 +175,13 @@ void limit_cpus();   // core.cpp
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
+#ifdef _WIN32
+    unsigned gpu_vendor = 0, gpu_device = 0;
+    if (const char* g = getenv("F1CE_GPU"); g && sscanf(g, "%x:%x", &gpu_vendor, &gpu_device) == 2) {
+        if (gpu_vendor != 0x10de) NvOptimusEnablement = 0;
+        if (gpu_vendor != 0x1002) AmdPowerXpressRequestHighPerformance = 0;
+    }
+#endif
     limit_cpus();
     // Usage: f1ce [path/to/PS3_GAME] [--trace] [--guest-arg <argument>]...   or: f1ce_online --room (F1CE_NET_PORT)
     // (--guest-arg: the game's own arguments, passed by sys_game_process_exitspawn between f1ce and f1ce_online)

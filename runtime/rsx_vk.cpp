@@ -2761,18 +2761,25 @@ void create_device() {
     const char* want = getenv("F1CE_GPU");
     if (want && sscanf(want, "%x:%x", &want_vendor, &want_device) != 2) want_vendor = want_device = 0;
     int best = -1;
+    bool want_listed = false;
     for (VkPhysicalDevice d : devs) {
         VkPhysicalDeviceProperties pr;
         vkGetPhysicalDeviceProperties(d, &pr);
         LOG_I("rsx: GPU %04x:%04x %s, Vulkan %u.%u", pr.vendorID, pr.deviceID, pr.deviceName,
               VK_API_VERSION_MAJOR(pr.apiVersion), VK_API_VERSION_MINOR(pr.apiVersion));
+        if (pr.vendorID == want_vendor && pr.deviceID == want_device) want_listed = true;
         if (pr.apiVersion < VK_API_VERSION_1_3) continue;
         int score = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
         if (want_vendor && pr.vendorID == want_vendor && pr.deviceID == want_device) score = 3;
         if (score > best) { best = score; g_phys = d; g_props = pr; }
     }
     if (!g_phys) fatal("no GPU with Vulkan 1.3");
-    if (want_vendor && best != 3) LOG_W("rsx: F1CE_GPU=%s: no such GPU with Vulkan 1.3, using %s", want, g_props.deviceName);
+    if (want_vendor && best != 3 && want_listed)
+        LOG_W("rsx: F1CE_GPU=%s: that GPU lacks Vulkan 1.3 (update its driver), using %s", want, g_props.deviceName);
+    else if (want_vendor && best != 3)   // (NVIDIA Optimus hides its GPU from a game it assigns to the integrated one)
+        LOG_W("rsx: F1CE_GPU=%s: the driver does not list that GPU for Vulkan, using %s; set f1ce.exe to it in the "
+              "NVIDIA Control Panel (Manage 3D settings > Program settings) or Windows' Graphics settings",
+              want, g_props.deviceName);
     vkGetPhysicalDeviceMemoryProperties(g_phys, &g_memprops);
     vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &n, nullptr);
     std::vector<VkQueueFamilyProperties> qf(n);
