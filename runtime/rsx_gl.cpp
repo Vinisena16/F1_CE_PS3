@@ -2670,11 +2670,63 @@ void init() {
     // GL objects are created lazily on the RSX thread (first method call)
 }
 
+// What the renderer needs: GLSL 4.20 shaders, vertex attribute binding (4.3), glBufferStorage and glBindVertexBuffers
+// (4.4, or 4.3 with ARB_buffer_storage and ARB_multi_bind). Checked on the version, not only on the entry points:
+// drivers hand out pointers above their version (Intel HD 2500, OpenGL 4.0, returned all of them but one).
+// Returns what is missing, empty if nothing; logs the GPU and driver first, so every log names them.
+static std::string gl_missing(std::string& renderer, std::string& version) {
+    using GetString = const GLubyte*(APIENTRY*)(GLenum);
+    using GetStringi = const GLubyte*(APIENTRY*)(GLenum, GLuint);
+    using GetIntegerv = void(APIENTRY*)(GLenum, GLint*);
+    auto get_string = (GetString)host::gl_proc("glGetString");
+    auto get_stringi = (GetStringi)host::gl_proc("glGetStringi");
+    auto get_integerv = (GetIntegerv)host::gl_proc("glGetIntegerv");
+    if (!get_string || !get_integerv) return "OpenGL entry points";
+    auto str = [&](GLenum e) { const char* s = (const char*)get_string(e); return std::string(s ? s : "?"); };
+    renderer = str(GL_RENDERER);
+    version = str(GL_VERSION);
+    LOG_I("rsx: OpenGL %s | %s | %s", str(GL_VENDOR).c_str(), renderer.c_str(), version.c_str());
+    GLint major = 0, minor = 0;
+    get_integerv(GL_MAJOR_VERSION, &major);
+    get_integerv(GL_MINOR_VERSION, &minor);
+    if (major * 10 + minor >= 44) return "";
+    if (major * 10 + minor < 43 || !get_stringi) return "OpenGL 4.4";
+    std::set<std::string> exts;
+    GLint n = 0;
+    get_integerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; i++)
+        if (const char* s = (const char*)get_stringi(GL_EXTENSIONS, (GLuint)i)) exts.insert(s);
+    std::string missing;
+    for (const char* x : {"GL_ARB_buffer_storage", "GL_ARB_multi_bind"})
+        if (!exts.count(x)) missing += (missing.empty() ? "" : ", ") + std::string(x);
+    return missing;
+}
+
 static void gl_init_once() {
     static bool tried = false;
     if (tried) return;
     tried = true;
-    if (!host::gl_begin() || !load_gl()) {
+    // a GPU it cannot run on gets a message and the game ends: running on with rendering off was a black window
+    static const char* const TITLE = "F1CE: graphics card not supported";
+    if (!host::gl_begin()) {
+        host::fatal_error(TITLE, "OpenGL could not start on this graphics card or driver.\n\n"
+                                 "Update the graphics driver, or choose the Vulkan renderer in the launcher (Video tab). "
+                                 "F1CE needs a GPU with OpenGL 4.4 or Vulkan 1.3; if this one has neither, the game "
+                                 "cannot run on it.");
+        LOG_W("rsx: OpenGL unavailable, rendering disabled");
+        return;
+    }
+    std::string renderer = "?", version = "?", missing = gl_missing(renderer, version);
+    if (missing.empty() && !load_gl()) missing = "the OpenGL functions in the log above";
+    if (!missing.empty()) {
+        char msg[1024];
+        snprintf(msg, sizeof(msg),
+                 "The OpenGL renderer cannot run on this graphics card or driver.\n\n"
+                 "GPU: %s\nOpenGL: %s\nMissing: %s\n\n"
+                 "Update the graphics driver, or choose the Vulkan renderer in the launcher (Video tab). "
+                 "F1CE needs a GPU with OpenGL 4.4 or Vulkan 1.3; if this one has neither, the game cannot run on it.",
+                 renderer.c_str(), version.c_str(), missing.c_str());
+        host::fatal_error(TITLE, msg);
         LOG_W("rsx: OpenGL unavailable, rendering disabled");
         return;
     }

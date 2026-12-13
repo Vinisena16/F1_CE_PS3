@@ -105,6 +105,12 @@ bool g_list_restart = false;   // primitive restart on list topologies
 
 [[noreturn]] void fatal(const char* what) {
     LOG_E("rsx: Vulkan: %s (unset F1CE_RENDERER to use OpenGL)", what);
+    char msg[512];
+    snprintf(msg, sizeof(msg),
+             "The Vulkan renderer stopped: %s.\n\n"
+             "Update the graphics driver, or choose the OpenGL renderer in the launcher (Video tab). "
+             "F1CE needs a GPU with Vulkan 1.3 or OpenGL 4.4.", what);
+    host::fatal_error("F1CE: Vulkan renderer error", msg);   // (ends the process, except headless)
     fflush(stdout);
     fflush(stderr);
     _exit(1);

@@ -31,7 +31,7 @@ executable reads your own `PS3_GAME` folder at runtime.
 | `runtime/hle_frontend.cpp` | front-end additions as Lua source run in the game's own Lua state ("QUIT GAME" button), native Lua error unwinding |
 | `runtime/hle_gcm.cpp` | RSX FIFO front end (jumps/calls, semaphores, labels, reports, flips) |
 | `runtime/hle_gfxmem.cpp` | the game's graphics memory: its mapped-main surface heap made bigger, textures and buffers moved between the VRAM and main heaps when one runs short |
-| `runtime/rsx_gl.cpp` | OpenGL 3.3 renderer: RSX vertex/fragment programs → GLSL, textures, blending |
+| `runtime/rsx_gl.cpp` | OpenGL 4.4 renderer: RSX vertex/fragment programs → GLSL, textures, blending |
 | `runtime/rsx_vk.cpp`, `rsx_vk_spirv.cpp` | Vulkan renderer (`F1CE_RENDERER=vulkan`) |
 | `runtime/rsx_common.cpp`, `rsx_draw_shared.inl` | shared by both renderers: registers, microcode translators, hashes, index lists, vertex regions, render-target bookkeeping |
 | `runtime/hle_geom.cpp`, `geom_*.cpp` | the game's per-frame geometry SPU jobs (static, skinned) run natively on the host (`F1CE_GEOM_HLE`, on by default) |

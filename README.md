@@ -34,8 +34,9 @@ on gamepads, keyboards and steering wheels with force feedback.
 - A CPU with **SSE4.2** (Intel Core 1st generation "Nehalem" / AMD FX "Bulldozer" or newer). Processors with **AVX2**
   (Intel Core 4th generation "Haswell" / AMD Ryzen or newer) run the main build; older ones get `f1ce_compat`, the same
   game built without AVX2, which is slower. The launcher picks the right one. The game is CPU-heavy, the 60 fps mode
-  most of all.
-- A GPU with **OpenGL 3.3** or **Vulkan**.
+  most of all: 4 cores / 8 threads or more are recommended.
+- A GPU with **OpenGL 4.4** or **Vulkan 1.3**, with a current driver. Older ones, such as Intel HD 2000/2500/3000/4000
+  (Sandy Bridge / Ivy Bridge), cannot run it: the game then shows a message instead of starting.
 
 ## Installing
 

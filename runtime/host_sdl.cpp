@@ -469,11 +469,30 @@ void present(u32 ea, u32 pitch, u32 width, u32 height) {
     if (dump_frame_due()) dump_frame(img.data(), width, height);
 }
 
+void fatal_error(const char* title, const char* text) {
+    LOG_E("%s: %s", title, text);
+    // (SDL message boxes may be shown from any thread; the ui thread keeps pumping the owner window's messages)
+    if (!(getenv("F1CE_HIDDEN") && atoi(getenv("F1CE_HIDDEN")) != 0))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, text, g_window);
+    std::_Exit(1);
+}
+
 bool gl_begin() {
     std::unique_lock lk(g_win_mutex);
     g_win_cv.wait(lk, [] { return g_window || g_window_failed; });
     if (!g_window) return false;
+    // 4.4 asked for, the renderer's need: drivers report the version asked for (AMD: a 3.3 context says 3.3 on a 4.6
+    // GPU), so the renderer's version check only means something then. 3.3 if that fails: the context still starts
+    // and the check names what is missing (shared contexts, made later, keep these attributes)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 4);
     g_gl = SDL_GL_CreateContext(g_window);
+    if (!g_gl) {
+        LOG_W("OpenGL 4.4 context: %s; trying 3.3", SDL_GetError());
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        g_gl = SDL_GL_CreateContext(g_window);
+    }
     if (!g_gl) { LOG_E("OpenGL 3.3 context creation failed: %s", SDL_GetError()); return false; }
     SDL_GL_MakeCurrent(g_window, g_gl);
     // F1CE_VSYNC: 1 = wait for the display's vblank (no tearing; the game still paces itself on the guest vblank),

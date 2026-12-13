@@ -66,7 +66,11 @@ MouseState mouse_state();
 // Presents a guest framebuffer (A8R8G8B8 big-endian in guest memory). CPU path (no GPU renderer).
 void present(u32 ea, u32 pitch, u32 width, u32 height);
 
-// GPU path: makes an OpenGL 3.3 core context current on the calling thread (waits for the
+// The renderer cannot start (GPU or driver too old): logs the message, shows it in a message box (not in
+// F1CE_HIDDEN test runs) and ends the process, instead of a black window. Headless (no window) it only logs and returns.
+void fatal_error(const char* title, const char* text);
+
+// GPU path: makes an OpenGL 4.4 (else 3.3) core context current on the calling thread (waits for the
 // window). Returns false if no GL is available (headless).
 bool gl_begin();
 void* gl_proc(const char* name);

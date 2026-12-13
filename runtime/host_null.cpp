@@ -25,6 +25,7 @@ void present(u32 ea, u32 pitch, u32 width, u32 height) {
     static u32 frames = 0;
     if (++frames % 60 == 1) LOG_I("present #%u: fb %08x %ux%u pitch %u", frames, ea, width, height, pitch);
 }
+void fatal_error(const char* title, const char* text) { LOG_W("%s: %s", title, text); }
 bool gl_begin() { return false; }
 void* gl_proc(const char*) { return nullptr; }
 void gl_swap() {}
