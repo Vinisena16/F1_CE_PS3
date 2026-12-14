@@ -17,10 +17,13 @@
 #include <vector>
 void set_thread_name(const char* name);   // core.cpp
 void mfd_key_tyre(int delta);             // hle_mfd.cpp
+float exposure_step(int dir);             // hle_exposure.cpp: F9
+std::string exposure_label(float range);
 void mfd_key_tc();
 void mfd_key_abs();
 
 namespace host {
+void script_keys();   // F1CE_INPUT's F9 presses
 void wheel_poll();                      // wheel_sdl.cpp (UI thread)
 void wheel_close();
 bool wheel_owns(SDL_JoystickID id);
@@ -168,6 +171,7 @@ void ui_thread() {
     load_input();
     SDL_Gamepad* gp = nullptr;
     while (!g_quit) {
+        script_keys();
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) g_quit = true;
@@ -193,6 +197,9 @@ void ui_thread() {
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F9 && getenv("F1CE_TRACE_KEY")) {
                 rsx::trace_request();
                 g_dump_request = 2;
+            } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F9) {   // sun exposure range, held = repeats
+                const int dir = (e.key.mod & SDL_KMOD_CTRL) ? 0 : (e.key.mod & SDL_KMOD_SHIFT) ? +1 : -1;
+                if (dir || !e.key.repeat) overlay::show_note(exposure_label(exposure_step(dir)));
             }
             if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
                 e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
@@ -261,7 +268,8 @@ void init() {
 }
 
 // Scripted input for automated tests: F1CE_INPUT="12:cross,16.5:down,20:start" presses each button
-// for 200 ms at the given time (seconds since start); "60:r2:120" holds R2 for 120 s; "f8" = the F8 key (debug_keys).
+// for 200 ms at the given time (seconds since start); "60:r2:120" holds R2 for 120 s; "f8" = the F8 key (debug_keys);
+// "f9", "shift+f9", "ctrl+f9": one F9 key event (sun exposure, posted by script_keys).
 static std::atomic<u64> input_clock_start{0};
 void input_clock_reset() { input_clock_start = time_usec(); }
 double input_time() { return (time_usec() - input_clock_start.load()) / 1e6; }
@@ -277,6 +285,7 @@ std::vector<ScriptedPress> parse_script() {
         {"select", 1, D1_SELECT}, {"cross", 2, D2_CROSS}, {"circle", 2, D2_CIRCLE}, {"square", 2, D2_SQUARE},
         {"triangle", 2, D2_TRIANGLE}, {"l1", 2, D2_L1}, {"r1", 2, D2_R1}, {"l2", 2, D2_L2}, {"r2", 2, D2_R2},
         {"f8", 0, (u16)DK_AI_TOGGLE},   // word 0: a debug key
+        {"f9", 3, 0}, {"shift+f9", 3, SDL_KMOD_SHIFT}, {"ctrl+f9", 3, SDL_KMOD_CTRL},   // word 3: an F9 key event
     };
     std::string s = env;
     size_t pos = 0;
@@ -303,6 +312,23 @@ const std::vector<ScriptedPress>& script() {
     return s;
 }
 }  // namespace
+
+// the scripted F9 presses that are due, as key events (called by the window's event loop)
+void script_keys() {
+    static size_t next = 0;   // (the presses in script order: their times increase)
+    if (!input_clock_start.load()) return;
+    const double now = (time_usec() - input_clock_start.load()) / 1e6;
+    const std::vector<ScriptedPress>& s = script();
+    for (; next < s.size() && now >= s[next].t; next++) {
+        if (s[next].word != 3) continue;
+        SDL_Event e{};
+        e.type = SDL_EVENT_KEY_DOWN;
+        e.key.key = SDLK_F9;
+        e.key.mod = s[next].bit;
+        e.key.down = true;
+        SDL_PushEvent(&e);
+    }
+}
 
 u32 debug_keys() {
     u32 dk = g_debug_keys;

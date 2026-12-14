@@ -365,6 +365,12 @@ std::vector<Option> make_options() {
     v.push_back(toggle(VIDEO, "Stretch to fill", "F1CE_STRETCH",
                        "Stretch the picture to fill the window or the screen instead of keeping its aspect ratio "
                        "(black bars)."));
+    v.push_back(choice(VIDEO, "Sun exposure", "F1CE_EXPOSURE",
+                       {{"Original (PS3)", nullptr}, {"Balanced", "4"}, {"Bright", "2.5"},
+                        {"Custom (F9 in the game)", "custom"}},
+                       0, "How dark the picture may get when facing the sun or a bright sky. Original: as on the "
+                          "PS3. Balanced and Bright limit the darkening. In the game, F9 / Shift+F9 make it brighter / "
+                          "darker (Ctrl+F9: original); the value is kept as Custom."));
     v.push_back(header(VIDEO, "Frame rate"));
     v.push_back(choice(VIDEO, "Vertical sync", "F1CE_VSYNC", {{"On", nullptr}, {"Off", "0"}, {"Adaptive", "-1"}}, 0,
                        "On, Off or Adaptive (no wait when a frame is late)."));
@@ -951,6 +957,28 @@ bool dev_mode() { return g_dev_mode; }
 std::string ini_path() { return S(P(g_data_dir) / "f1ce_launcher.ini"); }
 std::string& game_path() { return g_game_path; }
 
+// the Sun exposure's Custom choice shows the range the game saved with F9 (F1CE_EXPOSURE_CUSTOM, 0 = unlimited)
+void exposure_custom_label(const Ini& ini) {
+    Option& o = *find("F1CE_EXPOSURE");
+    const std::string* v = ini.get("options", "F1CE_EXPOSURE_CUSTOM");
+    const float r = v ? (float)atof(v->c_str()) : -1.0f;
+    char b[64];
+    if (r < 0.0f) snprintf(b, sizeof(b), "Custom (F9 in the game)");
+    else if (r == 0.0f) snprintf(b, sizeof(b), "Custom: unlimited (F9 in the game)");
+    else snprintf(b, sizeof(b), "Custom: x%g (F9 in the game)", r);
+    for (Choice& ch : o.choices)
+        if (ch.value && !strcmp(ch.value, "custom")) ch.label = b;
+}
+
+void game_exited(Ini& ini) {
+    Ini file;
+    if (!file.load(ini_path())) return;
+    for (const char* k : {"F1CE_EXPOSURE", "F1CE_EXPOSURE_CUSTOM"})
+        if (const std::string* v = file.get("options", k)) ini.set("options", k, *v);
+    if (const std::string* v = ini.get("options", "F1CE_EXPOSURE")) select_value(*find("F1CE_EXPOSURE"), v->c_str());
+    exposure_custom_label(ini);
+}
+
 void load(const Ini& ini) {
     std::error_code ec;
     const fs::path def = fs::absolute(P(g_exe_dir).parent_path() / ".." / "F1_CE_PS3_og" / "PS3_GAME", ec).lexically_normal();
@@ -978,6 +1006,7 @@ void load(const Ini& ini) {
     // a named preset whose options were changed in the ini (or an ini from before presets) shows what matches
     Option& preset = *find("preset");
     if (preset.sel != PRESET_CUSTOM && matching_preset() != preset.sel) preset.sel = matching_preset();
+    exposure_custom_label(ini);
 }
 
 void save(Ini& ini) {
@@ -994,6 +1023,7 @@ void save(Ini& ini) {
         }
     }
     ini.erase("options", "F1CE_CUBE_STATIC");   // (now the Reflections choice)
+    // (F1CE_EXPOSURE_CUSTOM is the game's: an unknown key, kept as it is)
     if (find("preset")->sel == PRESET_CUSTOM) save_custom(ini);
 }
 

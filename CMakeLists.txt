@@ -70,6 +70,8 @@ set(RUNTIME_SOURCES
   runtime/hle_aspect.cpp
   runtime/hle_cubemap.cpp
   runtime/hle_environment.cpp
+  runtime/hle_exposure.cpp
+  launcher/ini.cpp
   runtime/hle_gfxopts.cpp
   runtime/hle_skipfn.cpp
   runtime/hle_joblist.cpp

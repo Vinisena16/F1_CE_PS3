@@ -68,6 +68,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x4EEC20: "gfx_local_alloc_hook"}
 # debug probes: runtime code called with the context before the instruction at that address
 PROBES = {0x1187EC: "probe_1187ec", 0x11B05C: "probe_11b05c",   # hle_physics.cpp
+          0x43EBA8: "exposure_probe",   # hle_exposure.cpp: the scene luminance's target, before its adaptation
           0x10E6F8: "engine_blowout_probe",  # scheduled failure sets engine power to zero
           0x249518: "shake_tick_probe", 0x249B38: "shake_tick_probe",   # hle_physics.cpp: before a main loop tick
           0x249550: "shake_frame_probe", 0x249B40: "shake_frame_probe",   # and after the frame's last tick
@@ -933,7 +934,8 @@ if __name__ == "__main__":
         # game loop 0x341e10 -> tick loop 0x1a192c (the main loop 0x1a2674 is not used): ticks per frame (hle_gcm.cpp),
         # shake filter before each tick and after the frame's last one
         PROBES = {0x342214: "online_ticks_probe", 0x1A1974: "shake_tick_probe", 0x1A19AC: "shake_frame_probe",
-                  0x1A26E4: "shake_tick_probe", 0x1A271C: "shake_frame_probe"}
+                  0x1A26E4: "shake_tick_probe", 0x1A271C: "shake_frame_probe",
+                  0x3FC1CC: "exposure_probe"}   # hle_exposure.cpp (EBOOT 0x43EBA8)
         SPIN_LOOPS = set()
         Recompiler(ps3elf.load(ROOT / "input" / "ONLINE.elf")).run()
     else:

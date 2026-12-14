@@ -52,6 +52,8 @@ void load(const Ini& ini);
 // the environment)
 bool dev_mode();
 void save(Ini& ini);
+// after the game exits: the settings it saved itself in the ini file (the Sun exposure set with F9) into ini
+void game_exited(Ini& ini);
 
 // presets: picking one sets its options; changing one of them makes it Custom (its values kept in the ini)
 void changed(Option& o, Ini& ini);

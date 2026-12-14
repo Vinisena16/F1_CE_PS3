@@ -1119,6 +1119,7 @@ int run() {
             default:
                 if (e.type == g_exit_event) {
                     g_game_running = false;
+                    opts::game_exited(g_ini);
                     if (!restore_renderer()) {
                         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "F1 CE", SDL_GetError(), nullptr);
                         g_quit = true;
