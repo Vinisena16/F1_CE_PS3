@@ -17,6 +17,14 @@ the runtime overrides (runtime/mods.cpp). The original game files are only read.
                                                                      made without --models
   python -I tools/season_pack.py share <USRDIR> <MODS/pack> <out.zip>  builds, then zips only what the game needs to run
                                                                      the pack (to give to other players)
+  python -I tools/season_pack.py music <USRDIR> <MODS/pack> <file> <audio file>   a piece of the game's music (<file>
+                                                                     as in tools/audio.py MUSIC, e.g. frontend22_0.mp3)
+                                                                     replaced by any MP3 / WAV / FLAC / OGG file
+  python -I tools/season_pack.py commentary <USRDIR> <MODS/pack> <set> <clip id,...> <audio file | mute | revert>
+                                                                     commentary clips of a set (gbr06, ts_gbr06, ...:
+                                                                     tools/audio.py) replaced, silenced or back to the
+                                                                     game's; <clip id> 'folder' and a folder: every
+                                                                     <clip id>.mp3 / .wav / .flac / .ogg in it
 
 template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton, ...)
   pack.ini                          name and description shown by the launcher / Content Manager
@@ -26,6 +34,10 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     pit lane, entry list); each of the 22 drivers needs exactly one seat
   DATABASE/dynamics.json            per-team car performance: aero, engine, gearbox, failure rates (tools/dynamics.py)
   DATABASE/points.txt               the points of 1st, 2nd, ... (read by the game itself, runtime/mods.cpp)
+  DATABASE/driver_positions.json    per team where the driver sits in the car: forward, up, side (cm) and recline
+                                    (degrees) of the car's AttachPoints.sg driverposition node (body, arms, helmet
+                                    and steering wheel move together; the cockpit camera stays): fit the driver to
+                                    a new car model; build writes the changed ones (CARS/<team>/offline.wad/...)
                                     entities.json also holds the Quick Race grid: teams grid_group (1 = front row
                                     group; the game's 1 1 1 3 2 2 3 2 4 4 4) and drivers grid_pace (0-100, 50
                                     neutral); build writes them to DATABASE/grid.txt (runtime/grid.cpp)
@@ -107,7 +119,16 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
   CREW/Shared/Garage_*.png          the parts of no team; template.json "garage": the sheet and the part's box
   COUNTRIES/<country>/*.png         flag, driver select picture (used for custom drivers)
   UI/<path>.png                     the other menu, HUD and TV overlay images whose paths are known
-  template.json                     what each editable file replaces, where the game uses it ("used_in": the race
+  AUDIO/MUSIC/USRDIR/audio/*.mp3    not written by template: the music the pack replaces (menu music, podium anthems
+                                    in music/atm_<country>.mp3; tools/audio.py lists them), added by the Content
+                                    Manager's Audio tab or the music command; the game plays them as they are, build
+                                    converts the ones not in its format (48 kHz MP3; or a .wav / .flac / .ogg of
+                                    the original's name dropped there)
+  AUDIO/COMMENTARY/<set>/<id>.mp3   not written by template: commentary clips the pack replaces (0 bytes: silenced),
+                                    set = the game's file (gbr06, ts_gbr06, ...); runtime/mods.cpp serves them
+  DATABASE/engines.json             not written by template: {team: the car whose engine sound it has}; build writes
+                                    DATABASE/engines.txt (engine numbers, read by runtime/lineup.cpp)
+  template.json                    what each editable file replaces, where the game uses it ("used_in": the race
                                     car in game, the garage / menu car, menus), its original checksum; "teams": the
                                     role of each team's livery and wheel files
 Where the textures are used: the race model (offline.wad CarParts.sg) is the car in races and time trials; the
@@ -130,6 +151,7 @@ same name used as it is, i.e. upside down; any size, encoded in the original's f
                                                           (and the custom tyre makers' new sidewall textures)
   WHEELS/model/<archive>.wad/models/wheels/...            edited wheel models
   STEERING/<team>/offline.wad/Animations/Driver/...       steering wheels / dashes (edited textures or model)
+  CARS/<team>/offline.wad/Models/<Model>/AttachPoints.sg  the driver's place in the car (driver_positions.json)
                                                           (PlayerNN/offline.wad/... in a helmet pack)
   DATABASE/offline.wad/entities.bin                       (the game reads offline.wad's copy, not update.wad's)
   DATABASE/offline.wad/dynamics.bin                       (likewise)
@@ -156,12 +178,14 @@ import configparser
 import functools
 import hashlib
 import json
+import math
 import struct
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import audio  # noqa: E402
 import dynamics  # noqa: E402
 import entities  # noqa: E402
 import gtf  # noqa: E402
@@ -566,6 +590,33 @@ def grid_defaults(ents):
     return n
 
 
+def write_engines(pack, ents):
+    """DATABASE/engines.txt from engines.json ({team: car whose engine sound it has}): "<team> <engine number>" (a 2006
+    team's index in audio.TEAM_SOUNDS, a classic car's driver order - 11), read by runtime/lineup.cpp."""
+    f, out = Path(pack) / audio.ENGINES_JSON, Path(pack) / 'DATABASE' / 'engines.txt'
+    choices = json.loads(f.read_text(encoding='utf-8')) if f.exists() else {}
+    lines = []
+    for team, src in choices.items():
+        n = engine_number(ents, src)
+        if team in audio.TEAM_SOUNDS and n is not None and n != audio.TEAM_SOUNDS.index(team):
+            lines.append(f'{team} {n}')
+    if lines:
+        out.write_text('# engine sound of each team: its number (DATABASE/engines.json)\n' + '\n'.join(lines) + '\n',
+                       encoding='utf-8', newline='\n')
+        print(f'DATABASE/engines.txt: {len(lines)} team(s) with another engine sound')
+    elif out.exists():
+        out.unlink()
+
+
+def engine_number(ents, car):
+    """The engine number of a car (team id): a 2006 team's sound index, a classic car's driver order - 11."""
+    if car in audio.TEAM_SOUNDS:
+        return audio.TEAM_SOUNDS.index(car)
+    team = next((t for t in ents.get('teams', []) if t.get('id') == car), None)
+    order = next((d.get('order') for d in ents.get('drivers', []) if team and d.get('id') == team.get('driver1')), None)
+    return order - 11 if isinstance(order, int) and order >= 22 else None
+
+
 def write_grid(pack, ents):
     """DATABASE/grid.txt from the grid values of entities.json (removed when there are none)."""
     lines = [f"team {t['id']} {float(t['grid_group']):g}" for t in ents.get('teams', [])
@@ -588,6 +639,76 @@ def write_grid(pack, ents):
 def car_of(ents, team):
     """A team's car record in entities.json (Honda -> Honda2006; the classics share the team id)."""
     return next((c for c in ents['cars'] if c['id'] in (team + '2006', team)), None)
+
+
+# ---------------------------------------------------------------------- the driver's place in the car
+# Each car model's AttachPoints.sg has a node "driverposition": where the game puts the driver. Body, arms, helmet and
+# steering wheel move with it, the cockpit camera does not; its rotation is applied too (tested 2026-12-13 with
+# a pack override: 30 cm up lifted the whole driver out of the Honda, 20 degrees about X reclined him). The 2006 cars
+# differ by a few cm, all with no rotation. DRIVER_POSITIONS: {team: {forward, up, side: cm (+ = to the front, up,
+# to the left), recline: degrees (+ = head back)}}; build writes the teams that differ from the game to
+# CARS/<team>/<archive>/Models/<Model>/AttachPoints.sg.
+DRIVER_POSITIONS = 'DATABASE/driver_positions.json'
+DRIVER_POSITION_KEYS = ('forward', 'up', 'side', 'recline')
+
+
+def attach_points(game, model):
+    """(archive, wad path) of a car model's AttachPoints.sg (the classics' are named in lower case), or None."""
+    for name in (f'Models/{model}/AttachPoints.sg', f'Models/{model}/attachpoints.sg'):
+        for archive in game.where(name):
+            return archive, name
+    return None
+
+
+def _driver_node(data):
+    """Offset of the driverposition node's matrix (12 floats: 3x3 rows, then the translation)."""
+    key = sg.pack_string('driverposition')
+    at = data.find(key)
+    if at < 0:
+        raise ValueError('no driverposition node')
+    return at + len(key)
+
+
+def driver_position(data):
+    m = struct.unpack_from('>12f', data, _driver_node(data))
+    return {'forward': round(m[11] * 100, 1), 'up': round(m[10] * 100, 1), 'side': round(m[9] * 100, 1),
+            'recline': round(math.degrees(math.atan2(-m[5], m[4])), 1) + 0.0}     # (+ 0.0: no -0.0)
+
+
+def with_driver_position(data, pos):
+    """AttachPoints.sg with the driver at pos (DRIVER_POSITION_KEYS; the rotation becomes the recline alone)."""
+    a = math.radians(pos['recline'])
+    c, s = math.cos(a), math.sin(a)
+    out = bytearray(data)
+    struct.pack_into('>12f', out, _driver_node(data), 1, 0, 0, 0, c, -s, 0, s, c,
+                     pos['side'] / 100, pos['up'] / 100, pos['forward'] / 100)
+    return bytes(out)
+
+
+def game_driver_positions(game):
+    """{team: driver position} of every car model (TEAMS) as the game has it."""
+    out = {}
+    for team, model in TEAMS.items():
+        if ap := attach_points(game, model):
+            out[team] = driver_position(game.get(*ap))
+    return out
+
+
+def build_driver_positions(game, pack, outputs, selected):
+    f = Path(pack) / DRIVER_POSITIONS
+    edits = json.loads(f.read_text(encoding='utf-8')) if f.exists() else {}
+    for team, pos in edits.items():
+        ap = attach_points(game, TEAMS[team]) if team in TEAMS else None
+        rel = f'CARS/{team}/{ap[0]}/{ap[1]}' if ap else None
+        if not rel or not selected(rel):
+            continue
+        data = game.get(*ap)
+        orig = driver_position(data)
+        new = {k: float(pos.get(k, orig[k])) for k in DRIVER_POSITION_KEYS}
+        changed = [k for k in DRIVER_POSITION_KEYS if abs(new[k] - orig[k]) >= 0.05]
+        if changed:
+            outputs[rel] = with_driver_position(data, new)
+            print(f'{team}: driver position ' + ', '.join(f'{k} {new[k]:g} (game {orig[k]:g})' for k in changed))
 
 
 def wheel_roles(ents, team, files):
@@ -1016,7 +1137,7 @@ def cmd_template(usrdir, pack, models):
         info['used_in'] = used_in(rel, info['targets'], team_roles.get(team))
     log(f'{write_reflection_masks(pack, manifest, reflections)} reflection masks (greyscale copies of the alpha)')
     log(f'{write_new_reflection_masks(game, pack, manifest)} new reflection masks (liveries without a reflection map)')
-    log('Database files: entities.json, dynamics.json, points.txt, grid.txt')
+    log('Database files: entities.json, dynamics.json, points.txt, grid.txt, driver_positions.json')
     db = pack / 'DATABASE'
     db.mkdir(parents=True, exist_ok=True)
     grid_defaults(ents)
@@ -1028,6 +1149,7 @@ def cmd_template(usrdir, pack, models):
     manifest['dynamics'] = sha1(db / 'dynamics.json')
     if not (db / 'points.txt').exists():
         (db / 'points.txt').write_text(POINTS_TXT, encoding='utf-8', newline='\n')
+    (pack / DRIVER_POSITIONS).write_text(json.dumps(game_driver_positions(game), indent=1), encoding='utf-8', newline='\n')
     finish_template(pack, manifest)
 
 
@@ -1271,14 +1393,14 @@ def share_files(pack):
     under an archive (*.wad) or USRDIR marker folder, DATABASE/points.txt and grid.txt, PATCHES/, the database the
     launcher's Quick Race driver list reads, and pack.ini: [pack relative paths]."""
     pack = Path(pack)
-    keep = {'pack.ini', 'DATABASE/points.txt', 'DATABASE/grid.txt', 'DATABASE/entities.json'}
+    keep = {'pack.ini', 'DATABASE/points.txt', 'DATABASE/grid.txt', 'DATABASE/engines.txt', 'DATABASE/entities.json'}
     out = []
     for f in sorted(pack.rglob('*')):
         if not f.is_file():
             continue
         rel = f.relative_to(pack).as_posix()
         parts = rel.split('/')
-        if (rel in keep or parts[0] == 'PATCHES' or
+        if (rel in keep or parts[0] == 'PATCHES' or parts[:2] == ['AUDIO', 'COMMENTARY'] or
                 any(p.lower().endswith('.wad') or p.lower() == 'usrdir' for p in parts[:-1])):
             out.append(rel)
     return out
@@ -1310,6 +1432,42 @@ def cmd_share(usrdir, pack, out_zip):
     tmp.replace(out_zip)
     print(f'{out_zip}: {len(files)} files of the pack ({total / 1e6:.1f} MB, '
           f'{out_zip.stat().st_size / 1e6:.1f} MB zipped): extract it into MODS/')
+    return 0
+
+
+def cmd_music(pack, name, src):
+    """A piece of the game's music (audio.MUSIC) replaced by an audio file, converted into the pack's AUDIO/MUSIC."""
+    known = {m[0].lower(): m for m in audio.MUSIC}
+    if name.lower() not in known:
+        print(f'{name}: not one of the game\'s music files (tools/audio.py MUSIC)')
+        return 1
+    rel, label, _ = known[name.lower()]
+    root = Path(pack) / audio.MUSIC_DIR
+    progress(0, 1, f'converting {Path(src).name}')
+    secs = audio.convert(src, root / rel)
+    progress(1, 1, 'done')
+    print(f'{label}: {Path(src).name} ({secs:.0f} s) -> {audio.MUSIC_DIR}/{rel}')
+    return 0
+
+
+def cmd_commentary(pack, stem, clips, src):
+    """Commentary clips (comma-separated ids) replaced by src, silenced ('mute') or back to the game's ('revert');
+    clips 'folder': every <id>.<audio> file of the folder src."""
+    if clips == 'folder':
+        files = sorted(f for f in Path(src).iterdir() if f.stem.isdigit() and f.suffix.lower() in audio.SOURCES)
+        for i, f in enumerate(files):
+            progress(i, len(files), f'converting {f.name}')
+            audio.set_clip(pack, stem, int(f.stem), f)
+        progress(len(files), max(1, len(files)), 'done')
+        print(f'{stem}: {len(files)} clip(s) imported from {src}')
+        return 0
+    ids = [int(c) for c in clips.split(',') if c.strip()]
+    for i, c in enumerate(ids):
+        progress(i, len(ids), f'clip {c}')
+        audio.set_clip(pack, stem, c, src)
+    progress(len(ids), max(1, len(ids)), 'done')
+    what = {'mute': 'silenced', 'revert': 'back to the game\'s'}.get(src, f'replaced by {Path(src).name}')
+    print(f'{stem}: {len(ids)} clip(s) {what}')
     return 0
 
 
@@ -1616,6 +1774,12 @@ def cmd_build(usrdir, pack, only=None):
             print('DATABASE/entities.json: the line-up is not valid, nothing built:\n  ' + '\n  '.join(problems) +
                   '\nOpen the pack in the Content Manager to repair it.')
             return 1
+    if selected(audio.MUSIC_DIR) or selected(audio.COMMENTARY_DIR):
+        try:
+            audio.fix(pack)
+            audio.fix_commentary(pack)
+        except RuntimeError as e:
+            print(f'WARNING: {e}')
     if 'teams' in manifest and not manifest.get('specular_maps'):
         # season packs made before 2026-11-17: name the specular maps and add the reflection mask PNGs
         reflections = set()
@@ -1774,6 +1938,7 @@ def cmd_build(usrdir, pack, only=None):
         generated = manifest.get('generated', {})
     if selected('PATCHES'):
         build_garage(game, pack, manifest, outputs)
+    build_driver_positions(game, pack, outputs, selected)
     db = pack / 'DATABASE' / 'entities.json'
     database = selected('DATABASE/entities.json')
     if database and db.exists() and sha1(db) != manifest.get('database'):
@@ -1794,6 +1959,7 @@ def cmd_build(usrdir, pack, only=None):
     db = pack / 'DATABASE' / 'entities.json'
     if database and db.exists():
         write_grid(pack, read_entities(db))
+        write_engines(pack, read_entities(db))
     for rel in manifest.get('built', []):
         if (selected(rel) or rel == sheet_out) and rel not in outputs and (pack / rel).exists():
             (pack / rel).unlink()
@@ -1894,6 +2060,10 @@ def main(argv):
         cmd_helmetmodels(argv[1], argv[2])
     elif argv[0] == 'share' and len(argv) > 3:
         return cmd_share(argv[1], argv[2], argv[3])
+    elif argv[0] == 'music' and len(argv) > 4:
+        return cmd_music(argv[2], argv[3], argv[4])
+    elif argv[0] == 'commentary' and len(argv) > 5:
+        return cmd_commentary(argv[2], argv[3], argv[4], argv[5])
     elif argv[0] == 'tyremaker':
         like = argv[argv.index('--like') + 1] if '--like' in argv else 'Bridgestone'
         for f in new_tyre_maker(argv[1], argv[2], like):

@@ -38,6 +38,9 @@ const Fields TEAM_FIELDS = {{"name", "Name"}, {"full_name", "Full name"}, {"name
 const char* const PERF_FIELDS[][3] = {{"aero", "drag", "Drag"}, {"aero", "downforce", "Downforce"},
                                       {"engine", "peak_torque_nm", "Peak torque (Nm)"}, {"engine", "rev_limit_rad_s", "Rev limit (rad/s)"},
                                       {"engine", "failure_rates", "Failure rates"}, {"gearbox", "ratios", "Gear ratios"}};
+// DATABASE/driver_positions.json (season_pack.py DRIVER_POSITIONS)
+const Fields DRIVER_POS_FIELDS = {{"forward", "Forward (cm)"}, {"up", "Up (cm)"}, {"side", "To the left (cm)"},
+                                  {"recline", "Recline (degrees, + = head back)"}};
 const std::map<std::string, std::string> EXTRA_DRIVERS = {{"playerdriver", "Player"}, {"scdriver", "Safety car"}, {"ghostdriver", "Ghost car"}};
 const char* USED_LEGEND =
     "Where the game uses each picture: \"in game\" = the car in races and time trials; \"garage\" = the car in the menus "
@@ -46,7 +49,7 @@ const char* USED_LEGEND =
     "(white = reflective, black = matte); the cars that had one reflectivity all over get a white mask, which Build adds to "
     "the car once it is edited.";
 const char* NAMES[SECTIONS] = {"TEAMS", "DRIVERS", "RIMS & TYRES", "STEERING WHEELS", "PIT CREWS & GARAGE",
-                               "CLASSIC CARS", "EXTRA DRIVERS", "DRIVER PREVIEWS", "POINTS", "PLAYER HELMETS", "LIVERY EDITOR"};
+                               "CLASSIC CARS", "EXTRA DRIVERS", "DRIVER PREVIEWS", "POINTS", "AUDIO", "PLAYER HELMETS", "LIVERY EDITOR"};
 
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 
@@ -705,6 +708,37 @@ void team_detail(int s, Json& t) {
                    [tid, group, key](Json v) { A.season.dyn["teams"][tid][group][key] = std::move(v); });
     }
     grid_end(g2);
+    if (const Json* game = A.season.driver_pos_game.get(id); game && A.season.driver_pos.type == Json::OBJ) {
+        group_title("Driver in the car", "Where the driver sits in this car: body, arms, helmet and steering wheel move together (the "
+                                         "cockpit camera stays where it is). For fitting the driver to a new car model. Save, then Build.");
+        Grid g3 = grid_begin(4, 200);
+        for (const auto& [key, label] : DRIVER_POS_FIELDS) {
+            const std::string k = key;
+            edit_field(g3, prefix + "drvpos." + k, label,
+                       [id, k]() -> const Json* {
+                           const Json* t = A.season.driver_pos.get(id);
+                           return t ? t->get(k) : nullptr;
+                       },
+                       [id, k](Json v) { A.season.driver_pos[id][k] = std::move(v); });
+        }
+        grid_end(g3);
+        std::string orig;
+        bool moved = false;
+        const Json* now = A.season.driver_pos.get(id);
+        for (const auto& [key, label] : DRIVER_POS_FIELDS) {
+            const Json *a = game->get(key), *b = now ? now->get(key) : nullptr;
+            orig += std::string(orig.empty() ? "" : ",   ") + key + " " + fmt(a);
+            moved |= !a || !b || std::fabs(a->num() - b->num()) >= 0.05;
+        }
+        Row r3;
+        if (r3("drvpos_reset", "Game position", Btn::LIGHT, "Back to the game's position for this car", moved)) {
+            A.season.driver_pos[id] = *game;
+            forms_reset();
+            mark_dirty();
+        }
+        ImGui::SameLine(0, 14 * S);
+        note("The game's position: " + orig);
+    }
     group_title("Livery and pictures", USED_LEGEND);
     Row row;
     if (row("livery", "Open livery folder")) open_sub(t, "livery");
@@ -1091,6 +1125,527 @@ void points_page() {
         }
 }
 
+// ---------------------------------------------------------------- audio: the game's music (tools/audio.py)
+struct Music {
+    int pack = -2;                  // the pack the list is of
+    bool loading = false;
+    Json items = Json::array();     // cm_backend.py "music": {file, label, note, original(_info), replaced(_info)}
+    std::string dir;                // the pack's AUDIO/MUSIC/USRDIR/audio
+    std::string playing;            // the file being previewed
+    Uint64 play_end = 0;            // when it ends (SDL ticks)
+};
+Music g_music;
+
+void music_load() {
+    g_music.loading = true;
+    g_music.pack = A.cur;
+    Json req = Json::object();
+    req["cmd"] = Json::string("music");
+    req["game"] = Json::string(A.game_dir);
+    req["pack"] = Json::string(pack()->path);
+    const int index = A.cur;
+    backend::request(req, [index](const Reply& r) {
+        g_music.loading = false;
+        if (index != A.cur) return;
+        for (const std::string& l : r.log) log(l);
+        if (!r.ok) return log("music: " + r.error);
+        if (const Json* m = r.result.get("music")) g_music.items = *m;
+        g_music.dir = r.result.str("dir");
+    });
+}
+
+void music_stop() {
+    if (g_music.playing.empty()) return;
+    g_music.playing.clear();
+    Json req = Json::object();
+    req["cmd"] = Json::string("stop");
+    backend::request(req, [](const Reply&) {});
+}
+
+// a preview (one at a time): key names what plays (a file, a clip, an engine set) for the Play / Stop buttons
+void preview(Json req, const std::string& key) {
+    backend::request(req, [key](const Reply& r) {
+        if (!r.ok) return message("Play", r.error);
+        const Json* secs = r.result.get("secs");
+        g_music.playing = key;
+        g_music.play_end = SDL_GetTicks() + (Uint64)((secs && secs->num() > 0 ? secs->num() : 600) * 1000) + 500;
+    });
+}
+void music_play(const std::string& path) {
+    Json req = Json::object();
+    req["cmd"] = Json::string("play");
+    req["path"] = Json::string(path);
+    preview(req, path);
+}
+
+std::string music_info(const Json* i) {
+    if (!i || i->type != Json::OBJ) return "Not an MP3 the game can play as it is: Build converts it.";
+    const int secs = (int)std::lround(i->get("secs") ? i->get("secs")->num() : 0);
+    char len[16];
+    snprintf(len, sizeof len, "%d:%02d", secs / 60, secs % 60);
+    const Json* kb = i->get("kbps");
+    const std::string kbps = kb && kb->a.size() == 2 ? kb->a[0].text() + (kb->a[0].num() != kb->a[1].num() ? "-" + kb->a[1].text() : "") : "?";
+    const double rate = i->get("rate") ? i->get("rate")->num() : 0;
+    std::string t = std::string(len) + "   " + kbps + " kbps   " + (rate == 44100 ? "44.1" : std::to_string((int)rate / 1000)) + " kHz   " +
+                    (i->get("channels") && i->get("channels")->num() == 1 ? "mono" : "stereo");
+    const Json* ok = i->get("ok");
+    if (ok && !ok->b) t += "   (not 48 kHz MPEG-1: Build converts it)";
+    return t;
+}
+
+void music_replace(const std::string& file, const std::string& src) {
+    if (src.empty()) return;
+    music_stop();   // (the file may be the one playing: it is written over)
+    run_task({"music", pack()->path, file, src}, [] {
+        g_music.pack = -2;
+        toast("Music replaced");
+    });
+}
+
+void music_page(float x0, float y0, float x1, float y1) {
+    if (g_music.pack != A.cur && !g_music.loading) {
+        music_stop();
+        music_load();
+    }
+    if (!g_music.playing.empty() && SDL_GetTicks() > g_music.play_end) g_music.playing.clear();
+    const float lw = std::clamp((x1 - x0) * 0.22f, 230 * S, 320 * S), gap = 22 * S;
+    std::vector<ListRow> rows;
+    std::vector<std::string> ids;
+    for (const Json& m : g_music.items.a) {
+        ids.push_back(m.str("file"));
+        rows.push_back({m.str("label"), m.str("file"), m.str("replaced").empty() ? "" : "NEW"});
+    }
+    const int sel = left_list(AUDIO, rows, ids, x0, y0, x0 + lw, y1, nullptr,
+                              "NEW: replaced in this pack.");
+    if (!detail_begin("detail", x0 + lw + gap, y0, x1, y1)) return detail_end();
+    if (sel < 0) {
+        empty_page(g_music.loading ? "Loading..." : "No music found (choose the game folder: FOLDERS, top right)");
+        return detail_end();
+    }
+    const Json& m = g_music.items.a[sel];
+    const std::string file = m.str("file"), orig = m.str("original"), repl = m.str("replaced");
+    ImGui::PushID(file.c_str());
+    detail_header(m.str("label"), m.str("note") + "   Game file: USRDIR/audio/" + file);
+    auto play_button = [](Row& row, const char* id, const std::string& path) {
+        const bool on = !path.empty() && g_music.playing == path;
+        if (row(id, on ? "Stop" : "Play", on ? Btn::PRIMARY : Btn::DARK, on ? "Stop the preview" : "Listen to it here", !path.empty())) {
+            if (on) music_stop();
+            else music_play(path);
+        }
+    };
+    group_title("Original");
+    note(orig.empty() ? "Not found in the game folder." : music_info(m.get("original_info")));
+    {
+        Row row;
+        play_button(row, "play_orig", orig);
+    }
+    ImGui::Dummy(ImVec2(0, 10 * S));
+    group_title("This pack");
+    note(repl.empty() ? "Not replaced: the game plays the original." : music_info(m.get("replaced_info")) + "\n" + m.str("replaced_rel"));
+    {
+        Row row;
+        play_button(row, "play_repl", repl);
+        if (row("replace", "Replace...", Btn::PRIMARY, "Choose an MP3, WAV, FLAC or OGG file (or drop one on this page)"))
+            pick_file("Music for " + m.str("label"), {{"Audio files", "mp3;wav;flac;ogg"}},
+                      [file](const std::string& src) { music_replace(file, src); });
+        if (row("revert", "Revert", Btn::LIGHT, "Remove the pack's file: the original plays again", !repl.empty()))
+            confirm("Revert", "Remove the pack's " + m.str("label") + " (" + file_name(repl) + ")? The game plays the original again.", "Remove",
+                    [repl] {
+                        music_stop();
+                        remove_file(repl);
+                        g_music.pack = -2;
+                    });
+        if (row("folder", "Open folder", Btn::LIGHT, "The pack's music folder", !g_music.dir.empty())) {
+            fs::create_directories(P(g_music.dir));
+            open_in_shell(repl.empty() ? g_music.dir : parent(repl));
+        }
+    }
+    ImGui::Dummy(ImVec2(0, 10 * S));
+    note("Any length: the game loops the whole piece. The file is converted to the game's format (48 kHz MP3, 192 kbps; the game plays "
+         "every file at 48 kHz, so a 44.1 kHz one would be fast and high). No Build needed: the game plays the pack's file as soon as the "
+         "pack is selected. Files copied into the folder by hand (MP3, or WAV / FLAC / OGG with the original's name) are converted by Build.");
+    ImGui::PopID();
+    // a file dropped anywhere on the page replaces this piece
+    const ImVec2 wa = ImGui::GetWindowPos(), wb = ImVec2(wa.x + ImGui::GetWindowWidth(), wa.y + ImGui::GetWindowHeight());
+    drop_target(wa, wb, [file](const std::string& src) { music_replace(file, src); });
+    if (drop_hover(wa, wb)) ImGui::GetWindowDrawList()->AddRect(wa, wb, RED, 0, 0, 3 * S);
+    detail_end();
+}
+
+// ---------------------------------------------------------------- audio: the commentary (tools/audio.py Commentary)
+// Per driver (the game's 22, by database id: a renamed driver keeps the lines of the driver whose id he has) and per
+// team, the lines that name them, in the chosen language; each clip replaced, silenced or back to the game's.
+const char* const LANGUAGES[][2] = {{"gbr06", "English"}, {"ita06", "Italian"}, {"fre06", "French"}, {"ger06", "German"},
+                                    {"esp06", "Spanish"}, {"por06", "Portuguese"}, {"fin06", "Finnish"}};
+struct Commentary {
+    int pack = -2;
+    std::string lang = "gbr06", loaded;
+    bool loading = false;
+    Json data;   // cm_backend.py "commentary"
+};
+Commentary g_com;
+
+void com_load() {
+    g_com.loading = true;
+    g_com.pack = A.cur;
+    g_com.loaded = g_com.lang;
+    Json req = Json::object();
+    req["cmd"] = Json::string("commentary");
+    req["game"] = Json::string(A.game_dir);
+    req["pack"] = Json::string(pack()->path);
+    req["lang"] = Json::string(g_com.lang);
+    const int index = A.cur;
+    backend::request(req, [index](const Reply& r) {
+        g_com.loading = false;
+        if (index != A.cur) return;
+        for (const std::string& l : r.log) log(l);
+        if (!r.ok) return log("commentary: " + r.error);
+        g_com.data = r.result;
+    });
+}
+// a commentary task per set of the clips (one after the other), then the list again
+void com_task(std::vector<std::pair<std::string, std::string>> sets_ids, const std::string& src, const std::string& done) {
+    if (sets_ids.empty()) {
+        g_com.pack = -2;
+        if (!done.empty()) toast(done);
+        return;
+    }
+    music_stop();
+    auto [set, ids] = sets_ids.front();
+    sets_ids.erase(sets_ids.begin());
+    run_task({"commentary", pack()->path, set, ids, src}, [sets_ids, src, done] { com_task(sets_ids, src, done); });
+}
+// the lines' clip ids by set ("a,b,c"), those that match the filter
+std::vector<std::pair<std::string, std::string>> com_ids(const Json& lines, const std::function<bool(const Json&)>& keep) {
+    std::map<std::string, std::string> by;
+    for (const Json& l : lines.a)
+        if (keep(l)) by[l.str("set")] += (by[l.str("set")].empty() ? "" : ",") + l.get("clip")->text();
+    return {by.begin(), by.end()};
+}
+std::string com_name(const std::string& kind, const std::string& id) {
+    if (kind == "d") {
+        const Json* d = find_row("drivers", id);
+        return d ? d->str("display_name", id) : id;
+    }
+    if (kind == "r") {
+        const Json* t = find_row("tracks", id);
+        return t ? t->str("display_name", id) : id;
+    }
+    const Json* t = find_row("teams", id);
+    return t ? team_name(*t) : id;
+}
+
+// one line of the commentary: its clip, state and buttons (l: {set, clip, state, shared}); y: where it goes
+void com_line(const Json& l, const std::string& label, int i, float w, float rh) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const std::string set = l.str("set"), state = l.str("state"), c = l.get("clip") ? l.get("clip")->text() : "";
+    const int shared = l.get("shared") ? (int)l.get("shared")->num() : 0;
+    const std::string key = set + "/" + c;
+    ImGui::PushID(i);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + rh - 4 * S), i % 2 ? PANEL : LIGHT);
+    text(dl, F.xbold, 14, ImVec2(p.x + 10 * S, p.y + 10 * S), INK, label);
+    text(dl, F.medium, 13, ImVec2(p.x + 90 * S, p.y + 4 * S), GREY, "clip " + c + (set.rfind("ts_", 0) == 0 ? "  (ts set)" : ""));
+    if (shared > 0)
+        text(dl, F.medium, 11, ImVec2(p.x + 90 * S, p.y + 20 * S), G(110),
+             "also in " + std::to_string(shared) + " other line" + (shared > 1 ? "s" : ""));
+    const ImU32 col = state == "replaced" ? RED : state == "silenced" ? G(120) : GREY;
+    text(dl, F.xbold, 12, ImVec2(p.x + 220 * S, p.y + 12 * S), col,
+         state == "game" ? "GAME" : state == "replaced" ? "NEW RECORDING" : state == "silenced" ? "SILENCED" : "NO CLIP IN THIS LANGUAGE");
+    ImGui::SetCursorScreenPos(ImVec2(p.x + 400 * S, p.y + 2 * S));
+    Row row;
+    auto play = [&](const char* id, const char* label, bool original, const std::string& k, Btn style) {
+        const bool on = g_music.playing == k;
+        if (!row(id, on ? "Stop" : label, on ? Btn::PRIMARY : style, original ? "Listen to the game's clip" : "Listen to it")) return;
+        if (on) return music_stop();
+        Json req = Json::object();
+        req["cmd"] = Json::string("clip_play");
+        req["game"] = Json::string(A.game_dir);
+        req["pack"] = Json::string(pack()->path);
+        req["set"] = Json::string(set);
+        req["clip"] = Json::integer(atoi(c.c_str()));
+        if (original) req["original"] = Json::boolean(true);
+        preview(req, k);
+    };
+    if (state == "game" || state == "replaced") play("play", "Play", false, key, Btn::DARK);
+    if (state == "replaced" || state == "silenced") play("orig", "Game's", true, key + "/game", Btn::LIGHT);
+    const std::string warn = shared > 0 ? " (the clip is also in " + std::to_string(shared) + " other lines: they change too)" : "";
+    if (row("replace", "Replace...", Btn::LIGHT, ("Any MP3, WAV, FLAC or OGG recording (converted to the game's 48 kHz mono)" + warn).c_str()))
+        pick_file("Commentary line", {{"Audio files", "mp3;wav;flac;ogg"}},
+                  [set, c](const std::string& src) { if (!src.empty()) com_task({{set, c}}, src, "Line replaced"); });
+    if (state != "silenced" && state != "none" && row("mute", "Silence", Btn::LIGHT, ("The game skips this line" + warn).c_str()))
+        com_task({{set, c}}, "mute", "");
+    if ((state == "replaced" || state == "silenced") && row("revert", "Revert", Btn::LIGHT, "Back to the game's clip"))
+        com_task({{set, c}}, "revert", "");
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rh));
+    ImGui::Dummy(ImVec2(w, 0));
+    ImGui::PopID();
+}
+
+std::string g_com_search;   // the race / session lines' filter
+
+void commentary_page(float x0, float y0, float x1, float y1) {
+    if ((g_com.pack != A.cur || g_com.loaded != g_com.lang) && !g_com.loading) com_load();
+    const float lw = std::clamp((x1 - x0) * 0.22f, 230 * S, 320 * S), gap = 22 * S;
+    std::vector<ListRow> rows;
+    std::vector<std::string> ids;
+    for (const char* kind : {"drivers", "teams", "tracks"})
+        if (const Json* list = g_com.data.get(kind))
+            for (const Json& e : list->a) {
+                const std::string k = kind[0] == 'd' ? "d" : kind[1] == 'e' ? "t" : "r", id = e.str("id");
+                int changed = 0;
+                if (const Json* ls = e.get("lines"))
+                    for (const Json& l : ls->a) changed += l.str("state") == "replaced" || l.str("state") == "silenced";
+                ids.push_back(k + ":" + id);
+                rows.push_back({com_name(k, id), (k == "d" ? "driver " : k == "t" ? "team " : "track ") + id, changed ? std::to_string(changed) : ""});
+            }
+    if (const Json* other = g_com.data.get("other")) {
+        int changed = 0;
+        for (const Json& e : other->a)
+            for (const Json& l : e.get("lines")->a) changed += l.str("state") == "replaced" || l.str("state") == "silenced";
+        ids.push_back("o:other");
+        rows.push_back({"Race, session and other lines", std::to_string(other->a.size()) + " lines: starts, sessions, incidents...",
+                        changed ? std::to_string(changed) : ""});
+    }
+    const int sel = left_list(AUDIO, rows, ids, x0, y0, x0 + lw, y1, nullptr, "Number: lines changed in this pack.");
+    if (!detail_begin("detail", x0 + lw + gap, y0, x1, y1)) return detail_end();
+    std::vector<std::string> langs;
+    int li = 0;
+    for (int i = 0; i < 7; i++) {
+        langs.push_back(LANGUAGES[i][1]);
+        if (g_com.lang == LANGUAGES[i][0]) li = i;
+    }
+    if (sel < 0) {
+        empty_page(g_com.loading ? "Loading..." : "No commentary found (choose the game folder: FOLDERS, top right)");
+        return detail_end();
+    }
+    const std::string kind = ids[sel].substr(0, 1), id = ids[sel].substr(2);
+    auto language = [&] {
+        Grid g = grid_begin(3, 240);
+        grid_cell(g);
+        int l2 = li;
+        if (field_combo("##lang", "Language", langs, l2) && l2 != li) g_com.lang = LANGUAGES[l2][0];
+        grid_end(g);
+    };
+    ImGui::PushID(ids[sel].c_str());
+    const float w = ImGui::GetContentRegionAvail().x, rh = 40 * S;
+    if (kind == "o") {
+        // the race, session and general lines: per event (one line to say) its clips, found by number or words
+        detail_header("Race, session and other lines",
+                      "Everything the commentator says that names no driver, team or track: race starts and finishes, sessions, "
+                      "pit stops, incidents, weather... The game picks one clip of a line each time. The text under a line is a "
+                      "rough automatic English transcript of its first clip (to find lines by their words: welcome, qualifying, "
+                      "practice, lap...); listen to be sure. No Build needed.");
+        language();
+        input_text("##comsearch", g_com_search, std::min(w, 600 * S), "Search: words of the transcript, or a line number");
+        ImGui::Dummy(ImVec2(0, 8 * S));
+        // flattened rows: a line's header, then its clips
+        struct R { const Json* e; int clip; };
+        std::vector<R> flat;
+        const std::string f = lower(g_com_search);
+        if (const Json* other = g_com.data.get("other"))
+            for (const Json& e : other->a) {
+                const std::string ev = e.get("event") ? e.get("event")->text() : "";
+                if (!f.empty() && lower(e.str("text")).find(f) == std::string::npos && ev != f) continue;
+                flat.push_back({&e, -1});
+                for (int c = 0; c < (int)e.get("lines")->a.size(); c++) flat.push_back({&e, c});
+            }
+        if (flat.empty()) empty_page(g_com.loading ? "Loading..." : "No line matches");
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImGuiListClipper clip;
+        clip.Begin((int)flat.size(), rh);
+        while (clip.Step())
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+                const R& r = flat[(size_t)i];
+                if (r.clip < 0) {
+                    const ImVec2 p = ImGui::GetCursorScreenPos();
+                    const std::string ev = r.e->get("event")->text(), t = r.e->str("text");
+                    const size_t n = r.e->get("lines")->a.size();
+                    text(dl, F.black, 15, ImVec2(p.x, p.y + 14 * S), INK,
+                         "LINE " + ev + (r.e->str("set").rfind("ts_", 0) == 0 ? " (TS SET)" : "") + "   ·   " + std::to_string(n) + " clip" + (n > 1 ? "s" : ""));
+                    if (!t.empty()) {
+                        const float tx = p.x + text_w(F.black, 15, "LINE 0000 (TS SET)   ·   000 CLIPS") + 20 * S;
+                        dl->PushClipRect(ImVec2(tx, p.y), ImVec2(p.x + w, p.y + rh), true);
+                        text(dl, F.medium, 13, ImVec2(tx, p.y + 16 * S), HELP, "\"" + t + "\"");
+                        dl->PopClipRect();
+                    }
+                    ImGui::Dummy(ImVec2(w, rh));
+                } else {
+                    com_line(r.e->get("lines")->a[(size_t)r.clip], "CLIP " + std::to_string(r.clip + 1), i, w, rh);
+                }
+            }
+        ImGui::PopID();
+        return detail_end();
+    }
+    const Json* entry = nullptr;
+    if (const Json* list = g_com.data.get(kind == "d" ? "drivers" : kind == "t" ? "teams" : "tracks"))
+        for (const Json& e : list->a)
+            if (e.str("id") == id) entry = &e;
+    if (!entry || !entry->get("lines")) {
+        ImGui::PopID();
+        return detail_end();
+    }
+    const Json& lines = *entry->get("lines");
+    const std::string what = kind == "d" ? "this driver (the game's " + id + ": a driver keeps the lines of the database id he has)"
+                             : kind == "t" ? "this team (" + id + ")"
+                                           : "this track (" + id + "): the weekend's introduction, its corners in incident lines";
+    detail_header(com_name(kind, id), "Lines of the race commentary about " + what +
+                                          ". The name is said inside each sentence: replace a line with a recording that says the new name, or "
+                                          "silence it (the game then skips it). A clip also used by other lines changes for them too. No Build needed.");
+    language();
+    int changed = 0, game = 0;
+    for (const Json& l : lines.a) {
+        changed += l.str("state") == "replaced" || l.str("state") == "silenced";
+        game += l.str("state") == "game";
+    }
+    group_title(std::to_string(lines.a.size()) + " lines   ·   " + std::to_string(changed) + " changed");
+    {
+        Row row;
+        const std::string who = com_name(kind, id);
+        if (row("silenceall", "Silence all", Btn::DARK, "Silence every line of this list (the commentator does not talk about them)", game > 0))
+            confirm("Silence", "Silence the " + std::to_string(game) + " lines about " + who + " in " + langs[li] + "?", "Silence",
+                    [lines] { com_task(com_ids(lines, [](const Json& l) { return l.str("state") == "game"; }), "mute", "Lines silenced"); });
+        if (row("revertall", "Back to the game's", Btn::LIGHT, "Every line of this list as the game has it", changed > 0))
+            confirm("Back to the game's", "Remove the pack's " + std::to_string(changed) + " changed lines about " + who + "?", "Remove",
+                    [lines] {
+                        com_task(com_ids(lines, [](const Json& l) { return l.str("state") == "replaced" || l.str("state") == "silenced"; }),
+                                 "revert", "Lines back to the game's");
+                    });
+        if (row("import", "Import folder...", Btn::LIGHT,
+                "A folder of recordings named by clip id (992.wav, 970.mp3, ...): each replaces that clip of the main set"))
+            pick_folder("", [](const std::string& dir) {
+                if (!dir.empty()) com_task({{g_com.lang, "folder"}}, dir, "Clips imported");
+            });
+        if (row("comfolder", "Open folder", Btn::LIGHT, "The pack's commentary folder of this language")) {
+            const std::string d = pack_path("AUDIO/COMMENTARY/" + g_com.lang);
+            fs::create_directories(P(d));
+            open_in_shell(d);
+        }
+    }
+    ImGui::Dummy(ImVec2(0, 6 * S));
+    ImGuiListClipper clip;
+    clip.Begin((int)lines.a.size(), rh);
+    while (clip.Step())
+        for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) com_line(lines.a[(size_t)i], "LINE " + std::to_string(i + 1), i, w, rh);
+    ImGui::PopID();
+    detail_end();
+}
+
+// ---------------------------------------------------------------- audio: the engine sounds
+// Each 2006 team's cars can have another car's engine sound (DATABASE/engines.json, built into engines.txt for
+// runtime/lineup.cpp); the game's recordings can be listened to here.
+const char* const ENGINE_SETS[][2] = {
+    {"ferrari_onboard", "Ferrari (onboard)"}, {"williams_onboard", "Williams (onboard)"}, {"mclaren_onboard", "McLaren (onboard)"},
+    {"renault_onboard", "Renault (onboard)"}, {"honda_onboard", "Honda (onboard)"}, {"toyota_onboard", "Toyota (onboard)"},
+    {"torrorosso_onboard", "Toro Rosso (onboard)"}, {"ferrari_external", "Ferrari (outside)"}, {"williams_external", "Williams (outside)"},
+    {"mclaren_external", "McLaren (outside)"}, {"renault_external", "Renault (outside)"}, {"honda_external", "Honda (outside)"},
+    {"toyota_external", "Toyota (outside)"}, {"t51_onboard", "Cooper T51"}, {"fw06_onboard", "Williams FW06"},
+    {"fw18_onboard", "Williams FW18"}, {"rs01_onboard", "Renault RS01"}, {"ra272_onboard", "Honda RA272"},
+    {"alfa158_onboard", "Alfa Romeo 158"}};
+
+void engines_page(float x0, float y0, float x1, float y1) {
+    const float lw = std::clamp((x1 - x0) * 0.22f, 230 * S, 320 * S), gap = 22 * S;
+    std::vector<ListRow> rows;
+    std::vector<std::string> ids;
+    for (const std::string& t : A.season.race_teams) {
+        const Json* r = find_row("teams", t);
+        const std::string src = A.season.engines.str(t);
+        ids.push_back(t);
+        rows.push_back({r ? team_name(*r) : t, t, !src.empty() && src != t ? "SWAP" : ""});
+    }
+    const int sel = left_list(AUDIO, rows, ids, x0, y0, x0 + lw, y1, nullptr, "SWAP: the team has another car's engine sound.");
+    if (!detail_begin("detail", x0 + lw + gap, y0, x1, y1)) return detail_end();
+    if (sel < 0) {
+        empty_page("No teams");
+        return detail_end();
+    }
+    const std::string team = ids[sel];
+    ImGui::PushID(team.c_str());
+    detail_header(com_name("t", team), "The engine sound of the team's cars, onboard and outside. Save, then Build.");
+    std::vector<std::string> items = {"Its own"};
+    std::vector<std::string> cars = {""};
+    int cur = 0;
+    const std::string now = A.season.engines.str(team);
+    for (const Json& c : A.season.engine_cars.a) {
+        const std::string cid = c.str("id");
+        if (cid == team) continue;
+        std::string label;
+        size_t k = 0;
+        const std::string all = c.str("label");
+        while (k <= all.size()) {   // the cars' names as the pack has them
+            size_t e = all.find(" / ", k);
+            if (e == std::string::npos) e = all.size();
+            label += (label.empty() ? "" : " / ") + com_name("t", all.substr(k, e - k));
+            k = e + 3;
+        }
+        items.push_back("Like " + label);
+        cars.push_back(cid);
+        if (cid == now) cur = (int)cars.size() - 1;
+    }
+    {
+        Grid g = grid_begin(2, 320);
+        grid_cell(g);
+        int c2 = cur;
+        if (field_combo("##engine", "Engine sound", items, c2) && c2 != cur) {
+            if (A.season.engines.type != Json::OBJ) A.season.engines = Json::object();
+            if (cars[(size_t)c2].empty()) A.season.engines.erase(team);
+            else A.season.engines[team] = Json::string(cars[(size_t)c2]);
+            mark_dirty();
+        }
+        grid_end(g);
+    }
+    note("The game gives every car an engine number (a 2006 team its own, a classic car its own) that picks the onboard and the "
+         "outside recording; a team can take another car's. Seen in game on the player's car.");
+    ImGui::Dummy(ImVec2(0, 10 * S));
+    group_title("The game's recordings", "Each set is the grains the game mixes by engine speed, played back to back");
+    Row row;
+    int n = 0;
+    for (const auto& es : ENGINE_SETS) {
+        const std::string key = std::string("engine/") + es[0];
+        const bool on = g_music.playing == key;
+        if (n++ % 4 == 0) row = Row{};
+        if (row(es[0], on ? std::string("Stop ") + es[1] : es[1], on ? Btn::PRIMARY : Btn::DARK, "Listen to this recording")) {
+            if (on) music_stop();
+            else {
+                Json req = Json::object();
+                req["cmd"] = Json::string("engine_play");
+                req["game"] = Json::string(A.game_dir);
+                req["folder"] = Json::string(es[0]);
+                preview(req, key);
+            }
+        }
+        if (n % 4 == 0) ImGui::Dummy(ImVec2(0, 4 * S));
+    }
+    ImGui::PopID();
+    detail_end();
+}
+
+// the AUDIO tab: music, commentary or engines (each its own selected row)
+int g_audio_mode = 0;
+std::string g_audio_sel[3];
+void audio_page(float x0, float y0, float x1, float y1) {
+    static const bool test_mode = [] {   // F1CE_CM_AUDIO_MODE=0|1|2 (tests: the mode to start in)
+        if (const char* m = SDL_getenv("F1CE_CM_AUDIO_MODE")) g_audio_mode = std::clamp(atoi(m), 0, 2);
+        return true;
+    }();
+    (void)test_mode;
+    ImGui::SetCursorScreenPos(ImVec2(x0, y0));
+    static const char* const MODES[3] = {"Music", "Commentary", "Engines"};
+    Row row;
+    for (int m = 0; m < 3; m++)
+        if (row(MODES[m], MODES[m], m == g_audio_mode ? Btn::PRIMARY : Btn::LIGHT) && m != g_audio_mode) {
+            g_audio_sel[g_audio_mode] = A.sel[AUDIO];
+            g_audio_mode = m;
+            A.sel[AUDIO] = g_audio_sel[m];
+            A.filter.clear();
+            music_stop();
+        }
+    y0 += 52 * S;
+    if (g_audio_mode == 0) music_page(x0, y0, x1, y1);
+    else if (g_audio_mode == 1) commentary_page(x0, y0, x1, y1);
+    else engines_page(x0, y0, x1, y1);
+}
+
 void helmets_page(float x0, float y0, float x1, float y1) {
     if (!detail_begin("helmets", x0, y0, x1, y1)) return detail_end();
     detail_header(pack()->name, "Player helmet designs: the helmets of the profiles (Drivers/Players/Player00-44). Edit a PNG (or paint one "
@@ -1175,6 +1730,17 @@ void page_keys(int s) {
     if (s == STEERING) ids = A.season.steering_teams;
     else if (s == CREW) ids = A.season.crew_teams;
     else if (s == PREVIEW) return;   // (its own list)
+    else if (s == AUDIO && g_audio_mode == 0)
+        for (const Json& m : g_music.items.a) ids.push_back(m.str("file"));
+    else if (s == AUDIO && g_audio_mode == 2)
+        ids = A.season.race_teams;
+    else if (s == AUDIO) {
+        for (const char* kind : {"drivers", "teams", "tracks"})
+            if (const Json* list = g_com.data.get(kind))
+                for (const Json& e : list->a)
+                    ids.push_back(std::string(kind[0] == 'd' ? "d:" : kind[1] == 'e' ? "t:" : "r:") + e.str("id"));
+        ids.push_back("o:other");
+    }
     else
         for (const Json* r : rows_of(s)) ids.push_back(r->str("id"));
     if (ids.empty()) return;
@@ -1185,10 +1751,12 @@ void page_keys(int s) {
 }
 
 void page(int s, float x0, float y0, float x1, float y1) {
+    if (s != AUDIO) music_stop();   // (a preview stops when the section is left)
     if (s == HELMETS) return helmets_page(x0, y0, x1, y1);
     if (s == LIVERY) return livery_page(x0, y0, x1, y1);
     if (!season_open()) return;
     if (s == PREVIEW) return preview_page(x0, y0, x1, y1);
+    if (s == AUDIO) return audio_page(x0, y0, x1, y1);
     if (s == POINTS) {
         if (detail_begin("points", x0, y0, x1, y1)) points_page();
         return detail_end();

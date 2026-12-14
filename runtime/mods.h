@@ -22,6 +22,12 @@ std::unique_ptr<VirtualFile> open_wad(const std::string& host_path);
 std::unique_ptr<VirtualFile> open_patched(const std::string& host_path);
 // Size of that virtual archive (stat), or -1 when the pack changes nothing in it.
 s64 wad_size(const std::string& host_path);
+// A commentary set's .idx or .wad with the pack's clips (AUDIO/COMMENTARY), or nullptr when the pack has none for it.
+std::unique_ptr<VirtualFile> open_commentary(const std::string& host_path);
+// Its size (stat), or -1.
+s64 commentary_size(const std::string& host_path);
+// F1CE_COMMENTARY_LOG: logs the clip a read of a commentary .wad at this offset starts.
+void commentary_read(const std::string& host_path, u64 off);
 
 // Name hash of the game's Wad lookup (0x1DA20).
 u32 name_hash(const std::string& path);
@@ -32,5 +38,8 @@ struct GridValues {
     std::map<std::string, double> teams, drivers;
 };
 const GridValues& grid_values();
+
+// DATABASE/engines.txt of the season pack: the engine number (0x4C5E60) of the teams whose engine sound it changes.
+const std::map<std::string, u32>& engine_values();
 
 }  // namespace mods

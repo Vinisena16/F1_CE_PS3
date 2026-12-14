@@ -20,6 +20,7 @@
 #include <functional>
 #include <set>
 
+#include "backend.h"
 #include "cm.h"
 #include "fs.h"
 #include "images.h"
@@ -390,6 +391,7 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
 struct Part {   // one model file (obj: used when newer than the glb)
     std::string glb, obj;
     Rules rules;   // its pictures and the nodes left out
+    bool driver = false;   // the in-car driver (moved by the driver position), after the car's parts
 };
 struct View {
     bool on = false;
@@ -410,8 +412,15 @@ struct View {
     int tw = 0, th = 0;
     std::vector<uint32_t> color, big;
     std::vector<float> depth;
+    // the driver in the car (CAR): his vertices (from drv_v0, materials from drv_m0) as posed in the cache files,
+    // placed by the team's driver position each time it changes
+    size_t drv_v0 = SIZE_MAX, drv_m0 = SIZE_MAX;
+    std::vector<Vtx> drv_rest;
+    bool drv_show = true, see_through = false;
+    std::string drv_state;   // "" ready (or no driver), else what the panel says instead of the controls
 };
 View g_mv;
+bool g_driver_requested = false;   // the driver model cache was asked for in this session
 
 std::string newest(const Part& p) {
     const bool g = exists(p.glb), o = !p.obj.empty() && exists(p.obj);
@@ -433,6 +442,104 @@ void reset_camera() {
     g_mv.dirty = true;
 }
 
+// ---------------------------------------------------------------- the driver in the car
+// The cache (cm_backend.py driver_model, made once from the game files, next to the launcher): the in-car driver
+// seated, his body, helmet shapes, vents, each team's steering wheel and the classic cars' heads, in the driver's own
+// space (origin = the car's driverposition node). Shown with the pack's pictures: the team's in-car overalls and
+// arms, its steering wheel, the first driver's helmet.
+std::string driver_dir() { return join(A.launcher_dir, "content_manager_driver"); }
+const int DRIVER_MODEL_VERSION = 1;   // (cm_backend.py)
+bool driver_info(Json& info) {
+    std::string t;
+    return read_file(join(driver_dir(), "driver.json"), t) && parse(t, info) && info.get("version") &&
+           (int)info.get("version")->num() == DRIVER_MODEL_VERSION;
+}
+// a pack picture: the first of these files that exists ("" when none)
+std::string first_file(std::initializer_list<std::string> rels) {
+    for (const std::string& r : rels)
+        if (exists(pack_path(r))) return pack_path(r);
+    return {};
+}
+std::vector<Part> driver_parts(const std::string& team) {
+    Json info;
+    if (!driver_info(info)) return {};
+    const std::string dir = driver_dir();
+    auto part = [&](const std::string& file, Rules rules) {
+        Part p{join(dir, file), "", std::move(rules)};
+        p.driver = true;
+        return p;
+    };
+    std::vector<Part> out;
+    const std::string arms = first_file({"CARS/" + team + "/driver/InCarArmsHiRes.png", "CARS/" + team + "/driver/InCarArms.png"}),
+                      suit = first_file({"CARS/" + team + "/driver/InCarOverallsHiRes.png", "CARS/" + team + "/driver/InCarOveralls.png"});
+    Rules body;
+    body.base = [arms, suit](const std::string&, const std::string& image) {
+        const std::string i = lower(image);
+        return i.find("arms") != std::string::npos ? arms : i.find("lowbody") != std::string::npos ? suit : std::string();
+    };
+    out.push_back(part("Body.glb", body));
+    // the head: a classic car's own, else the first driver's helmet shape, vent and paint
+    const Json* heads = info.get("heads");
+    if (heads && heads->get(team)) {
+        out.push_back(part(heads->str(team), {}));
+    } else {
+        const Json* t = find_row("teams", team);
+        const Json* d = t ? find_row("drivers", t->str("driver1")) : nullptr;
+        const int shape = d && d->get("helmet_model") ? std::clamp((int)d->get("helmet_model")->num(), 0, 2) : 0;
+        const int vent = d && d->get("helmet_vent") ? (int)d->get("helmet_vent")->num() : -1;
+        const std::string colour = d ? first_file({"DRIVERS/" + d->str("id") + "/Helmet/Colour.png"}) : std::string();
+        Rules helmet;
+        helmet.base = [colour](const std::string&, const std::string& image) { return lower(image) == "colour" ? colour : std::string(); };
+        out.push_back(part("Helmet" + std::to_string(shape) + ".glb", helmet));
+        if (vent >= 0 && vent <= 5) out.push_back(part("Vent" + std::to_string(vent) + ".glb", helmet));
+    }
+    // the steering wheel, its colour picture from the pack's STEERING/<team>
+    const Json* wheels = info.get("wheels");
+    const std::string wteam = wheels && wheels->get(team) ? team : "Generic";
+    std::string wheel_c;
+    for (const std::string& f : list_files(pack_path("STEERING/" + wteam)))
+        if (lower(f).size() > 6 && lower(f).compare(lower(f).size() - 6, 6, "_c.png") == 0) wheel_c = pack_path("STEERING/" + wteam + "/" + f);
+    Rules wheel;
+    wheel.base = [wheel_c](const std::string& material, const std::string& image) {
+        return image.empty() && lower(material).find("steeringwheel") != std::string::npos ? wheel_c : std::string();
+    };
+    if (wheels && wheels->get(wteam)) out.push_back(part(wheels->str(wteam), wheel));
+    return out;
+}
+
+// the driver at the team's position (DATABASE/driver_positions.json as edited now), the car see-through or not
+void place_driver() {
+    View& v = g_mv;
+    for (size_t i = 0; i < v.model.mats.size(); i++) {
+        Mat& mt = v.model.mats[i];
+        const bool drv = i >= v.drv_m0;
+        mt.fade = !drv && v.see_through ? 70 : 0;
+        if (drv) mt.hidden = !v.drv_show;
+    }
+    if (v.drv_v0 == SIZE_MAX) return;
+    float p[4] = {0, 0, 0, 0};   // forward, up, side (cm), recline (degrees)
+    const Json* pos = A.season.driver_pos.get(v.id);
+    if (!pos) pos = A.season.driver_pos_game.get(v.id);
+    const char* keys[4] = {"forward", "up", "side", "recline"};
+    for (int k = 0; k < 4; k++)
+        if (const Json* x = pos ? pos->get(keys[k]) : nullptr) p[k] = (float)x->num();
+    const float a = p[3] * 3.14159265f / 180, c = std::cos(a), s = std::sin(a);
+    // rows of the node's matrix (season_pack.py with_driver_position): [1 0 0] [0 c -s] [0 s c], then the place
+    for (size_t i = 0; i < v.drv_rest.size(); i++) {
+        const Vtx& r = v.drv_rest[i];
+        Vtx& o = v.model.v[v.drv_v0 + i];
+        o.p[0] = r.p[0] + p[2] / 100;
+        o.p[1] = r.p[1] * c + r.p[2] * s + p[1] / 100;
+        o.p[2] = -r.p[1] * s + r.p[2] * c + p[0] / 100;
+        o.n[0] = r.n[0];
+        o.n[1] = r.n[1] * c + r.n[2] * s;
+        o.n[2] = -r.n[1] * s + r.n[2] * c;
+    }
+    v.dirty = true;
+    v.fine = false;
+    v.moved = SDL_GetTicks();
+}
+
 void load_model() {
     View& v = g_mv;
     v.model = Model{};
@@ -440,7 +547,9 @@ void load_model() {
     v.note.clear();
     v.watched.clear();
     std::map<std::string, std::shared_ptr<Tex>> cache;
+    v.drv_v0 = v.drv_m0 = SIZE_MAX;
     for (const Part& part : v.parts) {
+        if (part.driver && v.drv_v0 == SIZE_MAX) v.drv_v0 = v.model.v.size(), v.drv_m0 = v.model.mats.size();
         const std::string file = newest(part);
         if (file.empty()) {
             v.error = "No 3D model file " + pack_rel(part.glb) + " in this pack";
@@ -488,6 +597,9 @@ void load_model() {
         if (!part.obj.empty()) v.watched.push_back(part.obj);
     }
     for (const auto& [path, t] : cache) v.watched.push_back(path);
+    v.drv_rest.clear();
+    if (v.drv_v0 != SIZE_MAX) v.drv_rest.assign(v.model.v.begin() + (long)v.drv_v0, v.model.v.end());
+    place_driver();
     v.stamps.clear();
     for (const std::string& f : v.watched) v.stamps.push_back(mtime(f));
     v.loaded = true;
@@ -634,6 +746,7 @@ void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>
                     const uint32_t d = sample(*mt.decal, ld, a * va.uv1[0] + b * vb.uv1[0] + c * vc.uv1[0], a * va.uv1[1] + b * vb.uv1[1] + c * vc.uv1[1]);
                     texel = (texel & 0xff000000u) | (mix(texel, d, (int)(d >> 24)) & 0xffffffu);
                 }
+                if (mt.fade) texel = (texel & 0xffffffu) | (uint32_t)mt.fade << 24;
                 const uint32_t lit = shade(texel, a * A.light + b * B.light + c * C.light);
                 uint32_t& out = col[(size_t)y * W + x];
                 if (blend) {
@@ -656,7 +769,7 @@ void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>
         const Mat& mt = m.mats[std::min((size_t)p.mat, m.mats.size() - 1)];
         if (mt.hidden) continue;
         for (size_t i = 0; i + 2 < p.idx.size(); i += 3) {
-            if (mt.blend) {
+            if (mt.blend || mt.fade) {
                 blended.push_back({p.idx[i], p.idx[i + 1], p.idx[i + 2], p.mat, std::max({vz[p.idx[i]], vz[p.idx[i + 1]], vz[p.idx[i + 2]]})});
                 continue;
             }
@@ -733,6 +846,38 @@ Part tyre_part(const std::string& id, std::string* sub) {
     return part;
 }
 
+// the cache made by the backend (seconds, once); the viewer, when still open on a car, gets the driver then
+void request_driver_model() {
+    if (g_driver_requested) {
+        g_mv.drv_state = "Making the driver model from the game files (once)...";
+        return;
+    }
+    g_driver_requested = true;
+    g_mv.drv_state = "Making the driver model from the game files (once)...";
+    Json req = Json::object();
+    req["cmd"] = Json::string("driver_model");
+    req["game"] = Json::string(A.game_dir);
+    req["dir"] = Json::string(driver_dir());
+    backend::request(req, [](const Reply& r) {
+        for (const std::string& l : r.log) log(l);
+        View& v = g_mv;
+        if (!r.ok) {
+            g_driver_requested = false;
+            log("driver model: " + r.error);
+            if (v.on) v.drv_state = "The driver model could not be made: " + r.error;
+            return;
+        }
+        if (!v.on || v.kind != Model3D::CAR) return;
+        std::vector<Part> d = driver_parts(v.id);
+        v.drv_state = d.empty() ? "No driver model for this car" : "";
+        v.parts.insert(v.parts.end(), d.begin(), d.end());
+        const float yaw = v.yaw, pitch = v.pitch, dist = v.dist, t[3] = {v.tgt[0], v.tgt[1], v.tgt[2]};
+        load_model();
+        v.yaw = yaw, v.pitch = pitch, v.dist = dist;
+        memcpy(v.tgt, t, sizeof(t));
+    });
+}
+
 void open_model(Model3D kind, const std::string& id) {
     View& v = g_mv;
     v = View{};
@@ -750,6 +895,12 @@ void open_model(Model3D kind, const std::string& id) {
             std::string tyres;
             v.parts.push_back(tyre_part(id, &tyres));
             v.sub = "With the race tyres (WHEELS/model, for reference)   ·   " + tyres;
+        }
+        // the driver in his seat, placed by the team's driver position (the panel on the left edits it)
+        if (A.season.driver_pos_game.get(id)) {
+            std::vector<Part> d = driver_parts(id);
+            if (d.empty()) request_driver_model();
+            v.parts.insert(v.parts.end(), d.begin(), d.end());
         }
     } else if (kind == Model3D::HELMET) {
         const Json* d = find_row("drivers", id);
@@ -793,6 +944,72 @@ bool m3d::load_glb(const std::string& path, const Rules& rules, Model& m, std::s
 }
 
 // ---------------------------------------------------------------- the overlay
+// the driver position panel (a car with a driverposition node): the same values as the team page's "Driver in the
+// car" fields (DATABASE/driver_positions.json), the driver moved as they change
+void driver_panel(float x, float y) {
+    View& v = g_mv;
+    const Json* game = A.season.driver_pos_game.get(v.id);
+    if (!game) return;
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(20, 20, 20, 225));
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(230, 230, 230, 255));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * S, 12 * S));
+    ImGui::BeginChild("drvpanel", ImVec2(320 * S, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float w = ImGui::GetContentRegionAvail().x;
+    text(dl, F.black, 17, ImGui::GetCursorScreenPos(), WHITE, "DRIVER IN THE CAR");
+    ImGui::Dummy(ImVec2(0, 26 * S));
+    if (!v.drv_state.empty()) {
+        const ImVec2 q = ImGui::GetCursorScreenPos();
+        text(dl, F.medium, 13, q, IM_COL32(190, 190, 190, 255), v.drv_state, w);
+        ImGui::Dummy(ImVec2(w, text_h(F.medium, 13, v.drv_state, w) + 4 * S));
+    } else {
+        bool view = ImGui::Checkbox("Driver", &v.drv_show);
+        ImGui::SameLine(0, 20 * S);
+        view |= ImGui::Checkbox("See-through car", &v.see_through);
+        ImGui::Dummy(ImVec2(0, 4 * S));
+        if (A.season.driver_pos.type != Json::OBJ) A.season.driver_pos = Json::object();
+        Json& pos = A.season.driver_pos[v.id];
+        if (pos.type != Json::OBJ) pos = *game;
+        const char* rows[4][3] = {{"forward", "Forward", "%.1f cm"}, {"up", "Up", "%.1f cm"}, {"side", "To the left", "%.1f cm"},
+                                  {"recline", "Recline (head back)", "%.1f deg"}};
+        bool edited = false;
+        for (const auto& r : rows) {
+            float f = pos.get(r[0]) ? (float)pos.get(r[0])->num() : 0;
+            ImGui::SetNextItemWidth(w * 0.5f);
+            if (ImGui::DragFloat(r[1], &f, 0.1f, r[0][0] == 'r' ? -60.0f : -150.0f, r[0][0] == 'r' ? 60.0f : 150.0f, r[2])) {
+                pos[r[0]] = Json::number(std::round(f * 10) / 10);
+                edited = true;
+            }
+        }
+        bool moved = false;
+        for (const auto& r : rows) {
+            const Json *a = game->get(r[0]), *b = pos.get(r[0]);
+            moved |= !a || !b || std::fabs(a->num() - b->num()) >= 0.05;
+        }
+        ImGui::Dummy(ImVec2(0, 4 * S));
+        if (button("drvgame", "Game position", Btn::LIGHT, 0, nullptr, moved, "Back to the game's position for this car")) {
+            pos = *game;
+            edited = true;
+        }
+        const char* help = "Drag a value (or Ctrl+click to type it). Save, then Build: the game shows the driver there. The cockpit "
+                           "camera stays where it is.";
+        ImGui::Dummy(ImVec2(0, 4 * S));
+        const ImVec2 q = ImGui::GetCursorScreenPos();
+        text(dl, F.medium, 12, q, IM_COL32(170, 170, 170, 255), help, w);
+        ImGui::Dummy(ImVec2(w, text_h(F.medium, 12, help, w)));
+        if (edited) {
+            mark_dirty();
+            forms_reset();   // (the team page's fields read the values again)
+        }
+        if (edited || view) place_driver();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+}
+
 void model_viewer() {
     View& v = g_mv;
     if (!v.on) return;
@@ -862,6 +1079,7 @@ void model_viewer() {
         const char* hint = "Export the 3D models first (the button next to 3D view), or Build-ready files from Blender.";
         text(dl, F.medium, 14, ImVec2((ds.x - text_w(F.medium, 14, hint)) / 2, ds.y / 2 - 8 * S), IM_COL32(170, 170, 170, 255), hint);
     }
+    if (v.kind == Model3D::CAR && v.error.empty()) driver_panel(16 * S, top + 12 * S);
     // top: title, files, buttons
     carbon(dl, ImVec2(0, 0), ImVec2(ds.x, top - 8 * S), 1);
     chrome(dl, 0, ds.x, top - 8 * S, true);

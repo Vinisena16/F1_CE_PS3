@@ -105,17 +105,23 @@ struct LineReader {
     }
 };
 
-bool write_all(SDL_IOStream* io, const std::string& s) {
+// out: the output is read meanwhile (its lines added to got): the backend does not read its input while it writes a
+// long reply, so both sides would wait for each other (a request sent while one with a big reply runs). No
+// SDL_FlushIO: the pipe has no buffer of SDL's, and on Windows it is FlushFileBuffers, which waits until the backend
+// has read everything (the same wait for each other: the Audio tab's request right after the tyres one hung both)
+bool write_all(SDL_IOStream* io, const std::string& s, LineReader* out = nullptr, std::vector<std::string>* got = nullptr) {
     size_t at = 0;
     for (int tries = 0; at < s.size() && tries < 5000; tries++) {
         const size_t n = SDL_WriteIO(io, s.data() + at, s.size() - at);
         at += n;
         if (at < s.size()) {
             if (n == 0 && SDL_GetIOStatus(io) != SDL_IO_STATUS_NOT_READY) return false;
+            if (out)
+                for (std::string& l : out->read()) got->push_back(std::move(l));
             SDL_Delay(1);
         }
     }
-    return at == s.size() && SDL_FlushIO(io);
+    return at == s.size();
 }
 
 // ---------------------------------------------------------------- the backend process
@@ -209,13 +215,15 @@ void backend_thread() {
             std::lock_guard l(g_out_m);
             send.swap(g_out);
         }
+        std::vector<std::string> lines;
         for (const std::string& s : send) {
             Json m;
             if (parse(s, m)) waiting.push_back((int)m["id"].i);
-            write_all(SDL_GetProcessInput(proc), s + "\n");
+            write_all(SDL_GetProcessInput(proc), s + "\n", &rd, &lines);
         }
         // replies
-        for (const std::string& line : rd.read()) {
+        for (std::string& l : rd.read()) lines.push_back(std::move(l));
+        for (const std::string& line : lines) {
             Json m;
             if (line.empty() || line[0] != '{' || !parse(line, m) || !m.has("id")) {
                 noise.push_back(line);

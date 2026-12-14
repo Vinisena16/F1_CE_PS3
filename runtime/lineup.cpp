@@ -82,10 +82,21 @@ void lineup_speech(PPUContext& c) {
     c.r[0] = sounds().team[order];
 }
 
-// 0x4C71CC in 0x4C7168 (a car's engine sound): r3 = the driver's order, about to be halved into the sound's number
+// 0x4C71CC in 0x4C7168 (a car's engine sound): r3 = the driver's order, about to be made into the engine number
+// (0x4C5E60: order / 2 below 22, else order - 11). The season pack's DATABASE/engines.txt gives a team another
+// car's engine number (a classic car's: its driver's order - 11, so r3 = number + 11).
 void lineup_engine(PPUContext& c) {
     const u32 order = (u32)c.r[3];
-    if (order < RACE_DRIVERS) c.r[3] = sounds().team[order] * 2;
+    if (order >= RACE_DRIVERS) return;
+    const u32 team = sounds().team[order];
+    c.r[3] = team * 2;
+    const auto& engines = mods::engine_values();
+    if (auto it = engines.find(TEAM_IDS[team]); it != engines.end()) {
+        c.r[3] = it->second < RACE_TEAMS ? it->second * 2 : it->second + RACE_TEAMS;
+        static std::array<bool, RACE_DRIVERS> logged{};
+        if (!logged[order]) LOG_I("lineup: car %u (%s) gets engine sound %u", order, TEAM_IDS[team], it->second);
+        logged[order] = true;
+    }
 }
 
 // 0x4BE910 in 0x4BE1C0 (the race's sounds): r0 = the order of the player's driver, about to be stored
