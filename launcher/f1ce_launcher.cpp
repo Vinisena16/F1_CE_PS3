@@ -223,11 +223,11 @@ Combo g_combos[] = {
      L"Off prevents oil slicks from spawning while keeping engine smoke and retirements intact."},
     {L"On-track MFD", L"F1CE_ONTRACK_MFD",
      {{L"Off (original)", nullptr},
-      {L"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", L"1"},
+      {L"Integrated MFD (Tyres, Bias, TC, ABS, Fuel, Wing)", L"1"},
       {L"Quick D-Pad (Tyres only)", L"quick"},
       {L"Keyboard only (F5/F6/F7)", L"keyboard"}}, 0, GAME,
-     L"On-track MFD while driving (menus/pause stay normal). Integrated MFD: 1st D-Pad tap opens the 5-row Car MFD "
-     L"(Pit Tyre, Brake Bias, TC, ABS, Fuel), Up/Down selects, Left/Right adjusts. Quick D-Pad: 1-tap pit tyres. "
+     L"On-track MFD while driving (menus/pause stay normal). Integrated MFD: 1st D-Pad tap opens the 6-row Car MFD "
+     L"(Pit Tyre, Brake Bias, TC, ABS, Fuel, Wing), Up/Down selects, Left/Right adjusts. Quick D-Pad: 1-tap pit tyres. "
      L"Keyboard: F5 tyres, F6 TC, F7 ABS."},
     {L"Engine telemetry (MFD)", L"F1CE_ENGINE_HUD",
      {{L"Off", nullptr},

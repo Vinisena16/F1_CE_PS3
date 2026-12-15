@@ -293,11 +293,11 @@ std::vector<Option> make_options() {
                        "engine smoke and retirements intact."));
     v.push_back(choice(AI, "On-track MFD", "F1CE_ONTRACK_MFD",
                        {{"Off (original)", nullptr},
-                        {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel)", "1"},
+                        {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel, Wing)", "1"},
                         {"Quick D-Pad (Tyres only)", "quick"},
                         {"Keyboard only (F5/F6/F7)", "keyboard"}}, 0,
                        "On-track MFD while driving (menus, pause and replays stay normal). "
-                       "Integrated MFD: 1st D-Pad press opens a 5-row Car MFD (Pit Tyre, Brake Bias, Traction Control, ABS, Fuel); "
+                       "Integrated MFD: 1st D-Pad press opens a 6-row Car MFD (Pit Tyre, Brake Bias, Traction Control, ABS, Fuel, Wing); "
                        "Up/Down selects the row, Left/Right adjusts live, auto-hides after 5 s. "
                        "Quick D-Pad: 1-tap pit tyres (Up=SOFT, Down=HARD, Left=INTER, Right=WET). "
                        "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));

@@ -1345,16 +1345,25 @@ static OilMode oil_mode() {
     return mode;
 }
 
+bool hle_tyre_rule_enabled();   // forward decl
+void hle_tyre_rule_observe_human(u32 phys, float orig_hi);   // hle_mfd.cpp
+bool hle_mfd_has_replay_events();                            // hle_mfd.cpp
+void hle_mfd_replay_tick(u32 phys);                          // hle_mfd.cpp
+
 // 0x113F90(car): updates tyre temperature, per-wheel wear (car + 0x8B0), and final 4-wheel tyre grip (car + 0x4D0).
 bool tyre_wear_hook(PPUContext& c) {
     static thread_local bool inside = false;
     const TyreWearConfig& cfg = tyre_wear_config();
     const float s_boost = soft_grip_boost();
+    const bool mfd_replay = hle_mfd_has_replay_events();
     if (inside || (cfg.mode == TyreWearMode::original && s_boost <= 1.0005f && !ai_compounds_enabled() &&
-                   oil_mode() != OilMode::fair))
+                   !hle_tyre_rule_enabled() && oil_mode() != OilMode::fair && !mfd_replay))
         return false;
 
     const u32 car = (u32)c.r[3];
+    if (mfd_replay && ld8(car + 0x2E0) == 0) {
+        hle_mfd_replay_tick(car);
+    }
     // Bit 1 of car + 0x1148 is SET when tyre wear is active (0x114988 runs when (flags & 2) != 0)
     const bool wear_active = (cfg.mode != TyreWearMode::original) && ((ld32(car + 0x1148) & 0x2u) != 0);
 
@@ -1371,6 +1380,9 @@ bool tyre_wear_hook(PPUContext& c) {
     // Dry compounds have orig_hi < 0.20 (hard 0.070, soft 0.085); inter (0.35) and wet (0.7875) already wear fast.
     const bool is_dry = orig_hi > 0.001f && orig_hi < 0.20f;
     const bool is_soft = is_dry && orig_hi >= 0.080f;
+    if (ld8(car + 0x2E0) == 0 && hle_tyre_rule_enabled()) {
+        hle_tyre_rule_observe_human(car, orig_hi);
+    }
     const bool apply_soft_boost = is_soft && s_boost > 1.0005f;
     const bool need_ai_soft_track = ai_compounds_enabled() && (ld8(car + 0x2E0) != 0);
 

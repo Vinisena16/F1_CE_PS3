@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -29,8 +30,11 @@
 #include "kernel.h"
 #include "overlay.h"
 
-// (weak: f1ce_online is translated from ONLINE.BIN without this EBOOT-only function)
+// (weak: f1ce_online is translated from ONLINE.BIN without these EBOOT-only functions)
 __attribute__((weak)) void sub_0010D3E8(PPUContext& __restrict c);
+__attribute__((weak)) void sub_00109BF4(PPUContext& __restrict c);
+__attribute__((weak)) void sub_0010FB48(PPUContext& __restrict c);
+__attribute__((weak)) void sub_005F833C(PPUContext& __restrict c);
 bool hle_tyre_rule_enabled();   // hle_ai.cpp (F1CE_TYRE_RULE=2007)
 bool hle_2006_tyres_enabled();
 
@@ -102,6 +106,34 @@ bool is_replaying() {
     const u32 sess = ld32(kPlayerMgrPtr);
     if (!sess || (sess & 3) || !mem::readable(sess + 0x2C, 4)) return false;
     return ld32(sess + 0x28) != 0;
+}
+
+// Replay engine's exact absolute tick coordinate (matches hle_replay.cpp):
+//   - Recording (state == 1): replay_obj + 0x14 (ticks recorded so far)
+//   - Playing   (state == 2): rec - play_len + play_pos (+0x14 - +0x18 + +0x1C)
+bool get_replay_tick(u32& out_tick, bool& out_playing) {
+    out_tick = 0;
+    out_playing = false;
+    if (!mem::readable(kPlayerMgrPtr, 4)) return false;
+    const u32 sess = ld32(kPlayerMgrPtr);
+    if (!sess || (sess & 3) || !mem::readable(sess + 0x2C, 4)) return false;
+    const u32 obj = ld32(sess + 0x10);
+    if (!obj || (obj & 3) || !mem::readable(obj, 0x34)) return false;
+    const u32 state = ld32(obj + 0x2C);
+    const u32 rec = ld32(obj + 0x14);
+    if (state == 2 && ld32(sess + 0x28) != 0) {
+        const u32 len = ld32(obj + 0x18);
+        const u32 pos = ld32(obj + 0x1C);
+        out_tick = (rec >= len) ? (rec - len + pos) : pos;
+        out_playing = true;
+        return true;
+    }
+    if (state == 1) {
+        out_tick = rec;
+        out_playing = false;
+        return true;
+    }
+    return false;
 }
 
 bool is_human_car(u32 car) {
@@ -208,10 +240,14 @@ struct MfdStateLocal {
     u8 dpad_hold_dir = 0;
     u64 dpad_hold_since_us = 0;
     u64 dpad_zero_since_us = 0;
-    int cursor = 0;            // 0=PIT TYRE, 1=BRAKE BIAS, 2=TRACTION, 3=ABS, 4=FUEL
+    u8 fuel_repeat_dir = 0;
+    u64 fuel_repeat_next_us = 0;
+    int cursor = 0;            // 0=PIT TYRE, 1=BRAKE BIAS, 2=TRACTION, 3=ABS, 4=FUEL, 5=WING
     bool bias_logged = false;
     NextTyre next_tyre = NextTyre::Auto;
-    int next_fuel_percent = 0; // 0=AUTO, otherwise target total tank level after service.
+    int next_fuel_laps = 0;    // 0=AUTO, otherwise target total fuel in laps after pit service.
+    bool next_wing_repair = false; // true = repair partial/broken front wing (parts 4 & 6) on next pit stop
+    bool wing_detached_for_pit = false; // true = marked parts 4 & 6 detached in pit lane so native nosecone swap runs
     bool interactive_fuel_active = false;
     float fuel_ref_kg = 0.0f;
     float fuel_ref_odo = 0.0f;
@@ -239,6 +275,50 @@ std::atomic<float> g_user_tc_val{0.0f};
 std::atomic<u8> g_user_tc_slot{0};
 std::atomic<bool> g_user_abs_override{false};
 std::atomic<bool> g_user_abs_on{false};
+
+// Per-tick MFD aid timeline for deterministic replay playback (kind: 0=bias, 1=tc, 2=abs).
+// F1 CE replays re-simulate physics from saved pad inputs + keyframes without recording direct MFD
+// writes to phys+2396/2400/1520, so replaying those exact changes on their recorded replay tick
+// keeps Instant Replay / Post-Race Replay / Advanced Replay Mode in sync with live driving.
+struct AidReplayEvent {
+    u32 tick = 0;
+    u8 kind = 0;   // 0=bias, 1=tc, 2=abs
+    u8 slot = 0;
+    float val = 0.0f;
+};
+std::mutex g_aid_hist_mu;
+std::vector<AidReplayEvent> g_aid_history;
+std::atomic<bool> g_aid_history_nonempty{false};
+
+void clear_aid_replay_history() {
+    std::lock_guard<std::mutex> lk(g_aid_hist_mu);
+    g_aid_history.clear();
+    g_aid_history_nonempty.store(false, std::memory_order_relaxed);
+}
+
+void record_aid_replay_event(u8 kind, u8 prev_slot, float prev_val, u8 new_slot, float new_val) {
+    u32 rtick = 0;
+    bool playing = false;
+    if (!get_replay_tick(rtick, playing) || playing) return;
+
+    std::lock_guard<std::mutex> lk(g_aid_hist_mu);
+    bool has_kind = false;
+    for (const auto& ev : g_aid_history) {
+        if (ev.kind == kind) { has_kind = true; break; }
+    }
+    if (!has_kind) {
+        // Record pre-change baseline at tick 0 so rewinding before the first MFD change restores it.
+        g_aid_history.push_back({0u, kind, prev_slot, prev_val});
+    }
+    if (g_aid_history.size() >= 512) {
+        // Drop the oldest non-baseline event to keep memory bounded in long races.
+        for (auto it = g_aid_history.begin(); it != g_aid_history.end(); ++it) {
+            if (it->tick > 0) { g_aid_history.erase(it); break; }
+        }
+    }
+    g_aid_history.push_back({rtick, kind, new_slot, new_val});
+    g_aid_history_nonempty.store(true, std::memory_order_relaxed);
+}
 
 void push_tyre_overlay(const std::string& note, u64 popup_ms) {
     g_mfd.ov.visible = true;
@@ -349,7 +429,11 @@ void reset_mfd_session(u32 tl, u32 car) {
     g_mfd.cursor = 0;
     g_mfd.bias_logged = false;
     g_mfd.next_tyre = NextTyre::Auto;
-    g_mfd.next_fuel_percent = 0;
+    g_mfd.next_fuel_laps = 0;
+    g_mfd.fuel_repeat_dir = 0;
+    g_mfd.fuel_repeat_next_us = 0;
+    g_mfd.next_wing_repair = false;
+    g_mfd.wing_detached_for_pit = false;
     g_mfd.interactive_fuel_active = false;
     g_mfd.fuel_ref_kg = 0.0f;
     g_mfd.fuel_ref_odo = 0.0f;
@@ -361,6 +445,7 @@ void reset_mfd_session(u32 tl, u32 car) {
     g_kb_tyre_delta.store(0);
     g_kb_tc_step.store(0);
     g_kb_abs_toggle.store(0);
+    clear_aid_replay_history();
     overlay::set_mfd_state({});
     if (tl != g_rule.track_logic) reset_tyre_rule(tl);
 }
@@ -403,9 +488,11 @@ void sync_mfd_live_values(u32 car, u32 phys) {
         g_mfd.ov.tc_on = (pct > 1);
     }
 
-    // Live ABS (phys + 1520 bit 0x10)
+    // Live ABS (car + 0x144 bit 0x10000000 -> phys + 1520 bit 0x10)
     if (g_user_abs_override.load()) {
         g_mfd.ov.abs_on = g_user_abs_on.load();
+    } else if (car && mem::readable(car + 0x144, 4)) {
+        g_mfd.ov.abs_on = (ld32(car + 0x144) & 0x10000000u) != 0;
     } else if (phys && mem::readable(phys + 1520, 4)) {
         g_mfd.ov.abs_on = (ld32(phys + 1520) & 0x10u) != 0;
     }
@@ -461,34 +548,70 @@ std::string format_engine_telemetry(u32 phys) {
     return buf;
 }
 
+float estimate_fuel_kg_per_lap(u32 phys) {
+    if (g_mfd.fuel_kg_per_lap > 0.2f && std::isfinite(g_mfd.fuel_kg_per_lap)) {
+        return g_mfd.fuel_kg_per_lap;
+    }
+    float cap = 90.0f;
+    if (phys && mem::readable(phys + 4220, 4)) {
+        const float c = ldf(phys + 4220);
+        if (std::isfinite(c) && c > 10.0f && c < 300.0f) cap = c;
+    }
+    // Estimate scaled fuel burn from race distance (50% races burn ~2x per lap, etc.)
+    float dist_scale = 1.0f;
+    const u32 tl = g_mfd.track_logic;
+    if (tl && mem::readable(tl + 0x1A24, 4) && mem::readable(tl + 0x7FC, 4)) {
+        const u32 race_laps = ld32(tl + 0x1A24);
+        const u32 track_len = ld32(tl + 0x7FC);
+        if (race_laps >= 3 && race_laps <= 100 && track_len >= 1500 && track_len <= 12000) {
+            const float full_laps = 305000.0f / (float)track_len;
+            dist_scale = std::clamp(full_laps / (float)race_laps, 1.0f, 5.0f);
+        }
+    }
+    return std::max(0.3f, (cap / 42.0f) * dist_scale);
+}
+
+int max_fuel_laps(u32 phys) {
+    float cap = 90.0f;
+    if (phys && mem::readable(phys + 4220, 4)) {
+        const float c = ldf(phys + 4220);
+        if (std::isfinite(c) && c > 10.0f && c < 300.0f) cap = c;
+    }
+    const float burn = estimate_fuel_kg_per_lap(phys);
+    return std::clamp((int)std::ceil(cap / burn), 1, 80);
+}
+
+float compute_fuel_target_kg(u32 phys, float capacity) {
+    if (g_mfd.next_fuel_laps <= 0 || !std::isfinite(capacity) || capacity <= 0.0f) return 0.0f;
+    const float burn = estimate_fuel_kg_per_lap(phys);
+    return std::min(capacity, (float)g_mfd.next_fuel_laps * burn);
+}
+
 std::string format_fuel_label(u32 phys) {
-    if (g_mfd.next_fuel_percent <= 0) return "AUTO";
+    if (g_mfd.next_fuel_laps <= 0) return "AUTO";
     if (phys && mem::readable(phys + 4220, 4)) {
         const float cap = ldf(phys + 4220);
         if (std::isfinite(cap) && cap > 10.0f && cap < 300.0f) {
-            const float target_kg = cap * (float)g_mfd.next_fuel_percent / 100.0f;
-            float burn = g_mfd.fuel_kg_per_lap;
-            if (burn <= 0.2f) {
-                // Estimate scaled fuel burn from race distance (50% races burn ~2x per lap, etc.)
-                float dist_scale = 1.0f;
-                const u32 tl = g_mfd.track_logic;
-                if (tl && mem::readable(tl + 0x1A24, 4) && mem::readable(tl + 0x7FC, 4)) {
-                    const u32 race_laps = ld32(tl + 0x1A24);
-                    const u32 track_len = ld32(tl + 0x7FC);
-                    if (race_laps >= 3 && race_laps <= 100 && track_len >= 1500 && track_len <= 12000) {
-                        const float full_laps = 305000.0f / (float)track_len;
-                        dist_scale = std::clamp(full_laps / (float)race_laps, 1.0f, 5.0f);
-                    }
-                }
-                burn = (cap / 42.0f) * dist_scale;
-            }
-            const int laps = std::max(1, (int)std::lround(target_kg / burn));
+            const float target_kg = compute_fuel_target_kg(phys, cap);
+            const int pct = std::clamp((int)std::lround(target_kg / cap * 100.0f), 1, 100);
             char buf[32];
-            snprintf(buf, sizeof(buf), "%d%% (~%dL)", g_mfd.next_fuel_percent, laps);
+            snprintf(buf, sizeof(buf), "%d %s (%d%%)", g_mfd.next_fuel_laps,
+                     g_mfd.next_fuel_laps == 1 ? "LAP" : "LAPS", pct);
             return buf;
         }
     }
-    return std::to_string(g_mfd.next_fuel_percent) + "% TANK";
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%d %s", g_mfd.next_fuel_laps, g_mfd.next_fuel_laps == 1 ? "LAP" : "LAPS");
+    return buf;
+}
+
+const char* current_tyre_label(u32 phys) {
+    if (!phys || !mem::readable(phys + 0x37C, 4)) return nullptr;
+    const float hi = ldf(phys + 0x37C);
+    if (!std::isfinite(hi) || hi <= 0.001f) return nullptr;
+    if (hi >= 0.55f) return "WET";
+    if (hi >= 0.20f) return "INTER";
+    return (hi >= 0.080f) ? "SOFT" : "HARD";
 }
 
 void push_menu_overlay(u32 car, u32 phys, const char* custom_note, u64 popup_ms) {
@@ -497,16 +620,33 @@ void push_menu_overlay(u32 car, u32 phys, const char* custom_note, u64 popup_ms)
     g_mfd.ov.menu_mode = true;
     g_mfd.ov.cursor = g_mfd.cursor;
     g_mfd.ov.fuel_label = format_fuel_label(phys);
+    g_mfd.ov.wing_repair = g_mfd.next_wing_repair;
     if (custom_note && *custom_note) {
         g_mfd.ov.note = custom_note;
     } else {
         const std::string eng = format_engine_telemetry(phys);
+        const char* cur = current_tyre_label(phys);
         const char* need = (hle_tyre_rule_enabled() && g_rule.pit_stops_active) ? missing_compound_label() : nullptr;
         if (!eng.empty()) {
-            g_mfd.ov.note = eng;
+            if (cur && engine_hud_mode() == 1) {
+                char buf[64];
+                if (need) snprintf(buf, sizeof(buf), "%s | %s (Need %s)", eng.c_str(), cur, need);
+                else snprintf(buf, sizeof(buf), "%s | TYRE: %s", eng.c_str(), cur);
+                g_mfd.ov.note = buf;
+            } else {
+                g_mfd.ov.note = eng;
+            }
+        } else if (cur && need) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "TYRE: %s | Need %s", cur, need);
+            g_mfd.ov.note = buf;
         } else if (need) {
             char buf[64];
             snprintf(buf, sizeof(buf), "2007 Rule: need %s", need);
+            g_mfd.ov.note = buf;
+        } else if (cur) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "TYRE: %s", cur);
             g_mfd.ov.note = buf;
         } else {
             g_mfd.ov.note = "U/D Select   L/R Adjust";
@@ -563,9 +703,14 @@ void apply_bias_delta(u32 car, u32 phys, int delta) {
     }
     const int next_idx = std::clamp(idx + delta, 0, (int)steps.size() - 1);
     const BiasStep& chosen = steps[next_idx];
+    const u8 prev_slot = mem::readable(car + 0x180, 1) ? ld8(car + 0x180) : (u8)std::clamp(steps[idx].slot, 0, 2);
+    const u8 new_slot = (u8)std::clamp(chosen.slot, 0, 2);
 
     stf(phys + 2396, chosen.val);
-    if (mem::readable(car + 0x180, 1)) st8(car + 0x180, (u8)std::clamp(chosen.slot, 0, 2));
+    if (mem::readable(car + 0x180, 1)) st8(car + 0x180, new_slot);
+    if (std::fabs(chosen.val - cur) > 1e-5f || new_slot != prev_slot) {
+        record_aid_replay_event(0, prev_slot, cur, new_slot, chosen.val);
+    }
     LOG_I("mfd: brake bias -> %s (slot=%d val=%.3f)", chosen.label.c_str(), chosen.slot, chosen.val);
 }
 
@@ -589,13 +734,18 @@ void apply_tc_delta(u32 car, u32 phys, int delta, bool wrap, bool show_toast) {
         next_idx = std::clamp(next_idx, 0, (int)steps.size() - 1);
     }
     const TcStep& chosen = steps[next_idx];
+    const u8 prev_slot = mem::readable(car + 0x181, 1) ? ld8(car + 0x181) : (u8)std::clamp(steps[idx].slot, 0, 2);
+    const u8 new_slot = (u8)std::clamp(chosen.slot, 0, 2);
 
     g_user_tc_val.store(chosen.val);
-    g_user_tc_slot.store((u8)std::clamp(chosen.slot, 0, 2));
+    g_user_tc_slot.store(new_slot);
     g_user_tc_override.store(true);
     stf(phys + 2400, chosen.val);
-    if (mem::readable(car + 0x181, 1)) st8(car + 0x181, (u8)std::clamp(chosen.slot, 0, 2));
+    if (mem::readable(car + 0x181, 1)) st8(car + 0x181, new_slot);
     if (mem::readable(car + 444, 1)) st8(car + 444, 0);
+    if (std::fabs(chosen.val - cur) > 1e-5f || new_slot != prev_slot) {
+        record_aid_replay_event(1, prev_slot, cur, new_slot, chosen.val);
+    }
 
     const int pct = (int)std::lround(chosen.val * 100.0f);
     char val[32];
@@ -605,26 +755,43 @@ void apply_tc_delta(u32 car, u32 phys, int delta, bool wrap, bool show_toast) {
     if (show_toast) push_aid_toast("TC", val, pct > 1, 3000);
 }
 
-void apply_abs_toggle(u32 player_ctrl, u32 phys, bool show_toast) {
+// Synchronize ABS across all three native locations:
+//   - phys + 1520 bit 0x10 (braking physics flag)
+//   - car + 0x144 bit 0x10000000 (copied per tick by 0x122ABC into the control sample, read by 0x112818)
+//   - aids + 8 bit 0x4 (driving aids struct at player_ctrl + 536)
+void write_abs_state(u32 player_ctrl, u32 car, u32 phys, bool on) {
+    if (phys && mem::readable(phys + 1520, 4)) {
+        const u32 f = ld32(phys + 1520);
+        const u32 nf = on ? (f | 0x10u) : (f & ~0x10u);
+        if (nf != f) st32(phys + 1520, nf);
+    }
+    if (car && !(car & 3) && mem::readable(car + 0x144, 4)) {
+        const u32 cf = ld32(car + 0x144);
+        const u32 ncf = on ? (cf | 0x10000000u) : (cf & ~0x10000000u);
+        if (ncf != cf) st32(car + 0x144, ncf);
+    }
+    if (player_ctrl && mem::readable(player_ctrl + 536, 4)) {
+        const u32 aids = ld32(player_ctrl + 536);
+        if (aids && !(aids & 3) && mem::readable(aids + 8, 2)) {
+            const u16 bits = ld16(aids + 8);
+            const u16 nb = on ? (u16)(bits | 0x4u) : (u16)(bits & ~0x4u);
+            if (nb != bits) st16(aids + 8, nb);
+        }
+    }
+}
+
+void apply_abs_toggle(u32 player_ctrl, u32 car, u32 phys, bool show_toast) {
     if (!phys || !mem::readable(phys + 1520, 4)) return;
-    u32 flags = ld32(phys + 1520);
-    const bool cur_on = g_user_abs_override.load() ? g_user_abs_on.load() : ((flags & 0x10u) != 0);
+    const bool live_on = (car && !(car & 3) && mem::readable(car + 0x144, 4))
+                             ? ((ld32(car + 0x144) & 0x10000000u) != 0)
+                             : ((ld32(phys + 1520) & 0x10u) != 0);
+    const bool cur_on = g_user_abs_override.load() ? g_user_abs_on.load() : live_on;
     const bool new_on = !cur_on;
     g_user_abs_on.store(new_on);
     g_user_abs_override.store(true);
 
-    flags = new_on ? (flags | 0x10u) : (flags & ~0x10u);
-    st32(phys + 1520, flags);
-
-    if (player_ctrl && mem::readable(player_ctrl + 536, 4)) {
-        const u32 aids = ld32(player_ctrl + 536);
-        if (aids && !(aids & 3) && mem::readable(aids + 8, 2)) {
-            // sub_00153C7C / sub_001546D8 / sub_00154980: (aids+8 & 0x4) != 0 -> phys+1520 |= 0x10 (ABS ON)
-            u16 bits = ld16(aids + 8);
-            bits = new_on ? (u16)(bits | 0x4u) : (u16)(bits & ~0x4u);
-            st16(aids + 8, bits);
-        }
-    }
+    write_abs_state(player_ctrl, car, phys, new_on);
+    record_aid_replay_event(2, cur_on ? 1 : 0, cur_on ? 1.0f : 0.0f, new_on ? 1 : 0, new_on ? 1.0f : 0.0f);
 
     LOG_I("mfd: ABS -> %s", new_on ? "ON" : "OFF");
     if (show_toast) push_aid_toast("ABS", new_on ? "ON" : "OFF", new_on, 3000);
@@ -639,7 +806,7 @@ void mfd_controller_tick(u32 ctl, bool driving) {
     if (driving) g_driven_in_session.store(true);
 
     const MfdMode mode = mfd_mode();
-    if (!driving || mode == MfdMode::off) return;
+    if (!driving || is_replaying() || mode == MfdMode::off) return;
 
     // Suppress the game's native in-car TC (0x80) and Brake Bias (0x100) quick-change actions in ctl+0x168
     // whenever our D-Pad MFD owns them, and keep the native quick-change HUD popup (ctl+0x16C/0x170) cleared.
@@ -662,21 +829,59 @@ void mfd_controller_tick(u32 ctl, bool driving) {
                 stf(phys + 2400, g_user_tc_val.load());
                 if (mem::readable(car + 0x181, 1)) st8(car + 0x181, g_user_tc_slot.load());
             }
-            if (g_user_abs_override.load() && mem::readable(phys + 1520, 4)) {
-                const bool on = g_user_abs_on.load();
-                const u32 f = ld32(phys + 1520);
-                const u32 nf = on ? (f | 0x10u) : (f & ~0x10u);
-                if (nf != f) st32(phys + 1520, nf);
-                if (pctrl && mem::readable(pctrl + 536, 4)) {
-                    const u32 aids = ld32(pctrl + 536);
-                    if (aids && !(aids & 3) && mem::readable(aids + 8, 2)) {
-                        const u16 bits = ld16(aids + 8);
-                        const u16 nb = on ? (u16)(bits | 0x4u) : (u16)(bits & ~0x4u);
-                        if (nb != bits) st16(aids + 8, nb);
-                    }
+            if (g_user_abs_override.load()) {
+                write_abs_state(pctrl, car, phys, g_user_abs_on.load());
+            }
+        }
+    }
+}
+
+bool hle_mfd_has_replay_events() {
+    return g_aid_history_nonempty.load(std::memory_order_relaxed);
+}
+
+bool hle_get_replay_tick(u32& out_tick, bool& out_playing) {
+    return get_replay_tick(out_tick, out_playing);
+}
+
+// Called per physics tick from tyre_wear_hook (0x113F90, hle_ai.cpp) for the human car.
+// Completely dormant unless the player changed Brake Bias / TC / ABS via MFD AND a replay is playing.
+void hle_mfd_replay_tick(u32 phys) {
+    if (!g_aid_history_nonempty.load(std::memory_order_relaxed)) return;
+    if (!phys || (phys & 3)) return;
+    u32 rtick = 0;
+    bool playing = false;
+    if (!get_replay_tick(rtick, playing) || !playing) return;
+
+    bool has_ev[3] = {false, false, false};
+    AidReplayEvent latest[3] = {};
+    {
+        std::lock_guard<std::mutex> lk(g_aid_hist_mu);
+        for (const auto& ev : g_aid_history) {
+            if (ev.kind < 3 && ev.tick <= rtick) {
+                if (!has_ev[ev.kind] || ev.tick >= latest[ev.kind].tick) {
+                    latest[ev.kind] = ev;
+                    has_ev[ev.kind] = true;
                 }
             }
         }
+    }
+    if (!has_ev[0] && !has_ev[1] && !has_ev[2]) return;
+
+    const u32 pctrl = find_player_ctrl();
+    const u32 car = pctrl ? ld32(pctrl + 544) : 0;
+    const bool car_matches = (car && !(car & 3) && mem::readable(car + 28, 4) && ld32(car + 28) == phys);
+
+    if (has_ev[0] && mem::readable(phys + 2396, 4)) {
+        stf(phys + 2396, latest[0].val);
+        if (car_matches && mem::readable(car + 0x180, 1)) st8(car + 0x180, latest[0].slot);
+    }
+    if (has_ev[1] && mem::readable(phys + 2400, 4)) {
+        stf(phys + 2400, latest[1].val);
+        if (car_matches && mem::readable(car + 0x181, 1)) st8(car + 0x181, latest[1].slot);
+    }
+    if (has_ev[2]) {
+        write_abs_state(car_matches ? pctrl : 0, car_matches ? car : 0, phys, latest[2].val >= 0.5f);
     }
 }
 
@@ -725,7 +930,7 @@ void mfd_pad_filter(host::PadState& s) {
     }
 
     if (tick != g_mfd.last_tick) {
-        if (g_mfd.last_tick > 60 && tick + 30 < g_mfd.last_tick) reset_mfd_session(tl, car);
+        if (!is_replaying() && g_mfd.last_tick > 60 && tick + 30 < g_mfd.last_tick) reset_mfd_session(tl, car);
         g_mfd.last_tick = tick;
         if (tick > 0) g_mfd.last_tick_us = now;
     }
@@ -735,14 +940,47 @@ void mfd_pad_filter(host::PadState& s) {
     const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
     const bool finished_or_dnf = ((c104 & 0x0C000000u) != 0) || ((f0 & 0x8000u) != 0);
 
+    // Manual front-wing repair (Option A): once the player is committed inside the pit lane (pit_state == 2)
+    // with WING: REPAIR armed and the front wing still attached, mark parts 4 & 6 detached in phys+2432 / dmg
+    // so the game's native pit-crew nosecone replacement (animation + extra stop time) triggers automatically.
+    // Safety net: if the car exits the pit lane without stopping (e.g. drive-through penalty), restore them.
+    if (phys && !finished_or_dnf && !is_replaying() && mem::readable(phys + 2432, 4)) {
+        if (pit_state == 2 && g_mfd.next_wing_repair && !g_mfd.wing_detached_for_pit) {
+            const u32 mask = ld32(phys + 2432);
+            if ((mask & 0x50u) == 0x50u) {
+                st32(phys + 2432, mask & ~0x50u);
+                const u32 dmg = mem::readable(phys + 320, 4) ? ld32(phys + 320) : 0;
+                if (dmg && mem::readable(dmg, 0x30)) {
+                    st32(dmg + 0x10 + 4 * 4, 1u);
+                    st32(dmg + 0x10 + 6 * 4, 1u);
+                }
+                g_mfd.wing_detached_for_pit = true;
+                LOG_I("mfd: armed native nosecone swap in pit lane (phys+2432 0x%X->0x%X)",
+                      mask, mask & ~0x50u);
+            }
+        } else if (g_mfd.wing_detached_for_pit && (pit_state == 5 || pit_state == 0)) {
+            if (g_mfd.next_wing_repair) {
+                const u32 mask = ld32(phys + 2432);
+                st32(phys + 2432, mask | 0x50u);
+                const u32 dmg = mem::readable(phys + 320, 4) ? ld32(phys + 320) : 0;
+                if (dmg && mem::readable(dmg, 0x30)) {
+                    st32(dmg + 0x10 + 4 * 4, 0u);
+                    st32(dmg + 0x10 + 6 * 4, 0u);
+                }
+                LOG_I("mfd: restored front wing bits after pit pass-through without stop");
+            }
+            g_mfd.wing_detached_for_pit = false;
+        }
+    }
+
     // Reset interactive pit-fuel state on pit-box exit (keep whatever the hose actually pumped)
     // and track live fuel burn per lap on track.
     if (phys && mem::readable(phys + 4220, 4)) {
         const float cur_fuel = ldf(phys + 2408);
         const float cap_fuel = ldf(phys + 4220);
         if (g_mfd.interactive_fuel_active && (pit_state == 5 || pit_state == 0)) {
-            LOG_I("mfd: interactive pit fuel finalized -> %.2f / %.2f kg (target %d%%)",
-                  cur_fuel, cap_fuel, g_mfd.next_fuel_percent);
+            LOG_I("mfd: interactive pit fuel finalized -> %.2f / %.2f kg (target %dL)",
+                  cur_fuel, cap_fuel, g_mfd.next_fuel_laps);
             g_mfd.interactive_fuel_active = false;
             g_mfd.fuel_ref_kg = 0.0f;
         }
@@ -875,7 +1113,7 @@ void mfd_pad_filter(host::PadState& s) {
     }
     if (int n = g_kb_abs_toggle.exchange(0); n > 0) {
         if (n & 1) {
-            apply_abs_toggle(player_ctrl, phys, !is_menu);
+            apply_abs_toggle(player_ctrl, car, phys, !is_menu);
             if (is_menu) { g_mfd.cursor = 3; push_menu_overlay(car, phys, nullptr, 4500); }
         }
     }
@@ -892,6 +1130,8 @@ void mfd_pad_filter(host::PadState& s) {
         if (gp == 0) {
             g_mfd.dpad_hold_dir = 0;
             g_mfd.dpad_hold_since_us = 0;
+            g_mfd.fuel_repeat_dir = 0;
+            g_mfd.fuel_repeat_next_us = 0;
             if (!g_mfd.dpad_armed) {
                 if (g_mfd.dpad_zero_since_us == 0) g_mfd.dpad_zero_since_us = now;
                 else if (now - g_mfd.dpad_zero_since_us >= 45000ull) {
@@ -922,7 +1162,20 @@ void mfd_pad_filter(host::PadState& s) {
                     g_mfd.dpad_armed = false;
                     g_mfd.dpad_hold_dir = 0;
                     g_mfd.dpad_hold_since_us = 0;
+                    if (mode == MfdMode::menu && g_mfd.cursor == 4 && (gp & 0xA0u)) {
+                        g_mfd.fuel_repeat_dir = gp;
+                        g_mfd.fuel_repeat_next_us = now + 350000ull;
+                    }
                 }
+            } else if (g_mfd.fuel_repeat_dir && gp == g_mfd.fuel_repeat_dir &&
+                       mode == MfdMode::menu && g_mfd.cursor == 4) {
+                if (now >= g_mfd.fuel_repeat_next_us) {
+                    fired = gp;
+                    g_mfd.fuel_repeat_next_us = now + 90000ull;
+                }
+            } else {
+                g_mfd.fuel_repeat_dir = 0;
+                g_mfd.fuel_repeat_next_us = 0;
             }
         }
 
@@ -933,10 +1186,10 @@ void mfd_pad_filter(host::PadState& s) {
                     // 1st press wakes up the Car MFD safely without changing any setting accidentally
                     push_menu_overlay(car, phys, nullptr, 5000);
                 } else if (fired & 0x10u) {          // D-Pad Up -> previous row
-                    g_mfd.cursor = (g_mfd.cursor + 4) % 5;
+                    g_mfd.cursor = (g_mfd.cursor + 5) % 6;
                     push_menu_overlay(car, phys, nullptr, 5000);
                 } else if (fired & 0x40u) {          // D-Pad Down -> next row
-                    g_mfd.cursor = (g_mfd.cursor + 1) % 5;
+                    g_mfd.cursor = (g_mfd.cursor + 1) % 6;
                     push_menu_overlay(car, phys, nullptr, 5000);
                 } else if (fired & 0xA0u) {          // D-Pad Left (0x80) / Right (0x20) -> adjust selected row
                     const int d = (fired & 0x20u) ? +1 : -1;
@@ -944,9 +1197,14 @@ void mfd_pad_filter(host::PadState& s) {
                         case 0: apply_tyre_delta(d, false); break;
                         case 1: apply_bias_delta(car, phys, d); break;
                         case 2: apply_tc_delta(car, phys, d, false, false); break;
-                        case 3: apply_abs_toggle(player_ctrl, phys, false); break;
-                        case 4:
-                            g_mfd.next_fuel_percent = std::clamp(g_mfd.next_fuel_percent + 5 * d, 0, 100);
+                        case 3: apply_abs_toggle(player_ctrl, car, phys, false); break;
+                        case 4: {
+                            const int max_l = max_fuel_laps(phys);
+                            g_mfd.next_fuel_laps = std::clamp(g_mfd.next_fuel_laps + d, 0, max_l);
+                            break;
+                        }
+                        case 5:
+                            g_mfd.next_wing_repair = !g_mfd.next_wing_repair;
                             break;
                     }
                     push_menu_overlay(car, phys, nullptr, 5000);
@@ -993,12 +1251,12 @@ bool pit_fuel_hook(PPUContext& c) {
         !std::isfinite(current) || current < 0.0f || current > capacity) return false;
 
     if (is_interactive) {
-        if (g_mfd.human_car != car || g_mfd.next_fuel_percent <= 0) return false;
-        const float target = capacity * (float)g_mfd.next_fuel_percent / 100.0f;
+        if (g_mfd.human_car != car || g_mfd.next_fuel_laps <= 0) return false;
+        const float target = compute_fuel_target_kg(phys, capacity);
         if (!std::isfinite(target) || target <= 0.0f || target > capacity) return false;
         if (!g_mfd.interactive_fuel_active) {
-            LOG_I("mfd: interactive pit fuel clamp active (target %.2f / %.2f kg, %d%%)",
-                  target, capacity, g_mfd.next_fuel_percent);
+            LOG_I("mfd: interactive pit fuel clamp active (target %.2f / %.2f kg, %dL)",
+                  target, capacity, g_mfd.next_fuel_laps);
         }
         g_mfd.interactive_fuel_active = true;
         const float req = (float)c.f[1].d;
@@ -1008,8 +1266,8 @@ bool pit_fuel_hook(PPUContext& c) {
     }
 
     float target = (float)c.f[1].d;
-    if (g_mfd.human_car == car && g_mfd.next_fuel_percent > 0) {
-        target = capacity * (float)g_mfd.next_fuel_percent / 100.0f;
+    if (g_mfd.human_car == car && g_mfd.next_fuel_laps > 0) {
+        target = compute_fuel_target_kg(phys, capacity);
     } else if (lr == 0x121B58u && mem::readable(car + 159, 1)) {
         // The unplanned-stop path requests fuel to the finish. Reuse the next
         // planned stint load when a strategy entry is still available.
@@ -1024,6 +1282,132 @@ bool pit_fuel_hook(PPUContext& c) {
     c.f[1].d = std::max(current, target);
     LOG_I("mfd: pit fuel target %.2f / %.2f, current %.2f", (float)c.f[1].d, capacity, current);
     return false; // Continue through the native capacity clamp/setter.
+}
+
+// 0x5F833C(pit_task): interactive pit-stop tick.
+// When the player sets a custom MFD fuel target higher than what the native hose animation
+// window pumps, keep the car stationary in the box (masking pit_task+64 during the native
+// tick so L_5F8408 does not release early) and continue pumping at the exact native hose
+// flow rate (*(TOC + 28620) kg/tick) until the tank reaches the MFD target.
+bool interactive_pit_tick_hook(PPUContext& c) {
+    static thread_local bool inside = false;
+    if (inside || mfd_mode() == MfdMode::off || !sub_005F833C || !sub_00109BF4) return false;
+    const u32 pit_task = (u32)c.r[3];
+    if (!pit_task || !mem::readable(pit_task, 72)) return false;
+    const u32 owner = ld32(pit_task + 8);
+    if (!owner || !mem::readable(owner + 544, 4)) return false;
+    const u32 car = ld32(owner + 544);
+    if (!car || car != g_mfd.human_car || !is_human_car(car) || !is_race_session_mfd(car)) return false;
+    if (g_mfd.next_fuel_laps <= 0) return false;
+    if (!mem::readable(car + 28, 4)) return false;
+    const u32 phys = ld32(car + 28);
+    if (!phys || !mem::readable(phys + 4424, 4) || (ld32(phys + 4424) & 1u) == 0) return false;
+
+    const float capacity = ldf(phys + 4220);
+    const float current  = ldf(phys + 2408);
+    if (!std::isfinite(capacity) || capacity <= 0.0f ||
+        !std::isfinite(current)  || current < 0.0f) return false;
+    const float target = compute_fuel_target_kg(phys, capacity);
+    if (ld8(pit_task + 64) != 0) return false; // already released
+
+    static u32 s_last_pit_task = 0;
+    static u32 s_hold_ticks = 0;
+    static u32 s_total_ticks = 0;
+    if (pit_task != s_last_pit_task) {
+        s_last_pit_task = pit_task;
+        s_hold_ticks = 0;
+        s_total_ticks = 0;
+    }
+    s_total_ticks++;
+
+    // Tank already at/above MFD target or hit safety timeout: run native release normally.
+    if (current >= target - 0.05f || s_hold_ticks >= 900u || s_total_ticks >= 1800u) return false;
+
+    // Mask pit_task+64 during sub_005F833C so native fuel pumping (L_5F84EC) and tyre change
+    // (L_5F8454) still run normally, while pit release (L_5F8408) waits until refueling finishes.
+    const float fuel_before = current;
+    st8(pit_task + 64, 1u);
+    inside = true;
+    const u64 saved_lr = c.lr;
+    const u64 saved_r2 = c.r[2];
+    sub_005F833C(c);
+    c.lr = saved_lr;
+    c.r[2] = saved_r2;
+    inside = false;
+    st8(pit_task + 64, 0u);
+
+    const float fuel_after = ldf(phys + 2408);
+    const bool native_pumped = (fuel_after > fuel_before + 1e-4f);
+    const bool tyres_done = (ld8(pit_task + 65) != 0);
+
+    // Once the native hose window stops pumping (or tyres are fitted), keep pumping at the
+    // exact native flow rate (*(TOC + 28620) kg/tick) until the tank reaches the MFD target.
+    if (!native_pumped && (g_mfd.interactive_fuel_active || tyres_done)) {
+        if (s_hold_ticks == 0) {
+            LOG_I("mfd: extending interactive pit stop refueling %.2f -> %.2f / %.2f kg (%dL)",
+                  fuel_after, target, capacity, g_mfd.next_fuel_laps);
+        }
+        s_hold_ticks++;
+        float rate = 0.20f;
+        const u32 rate_ea = (u32)(c.r[2] + 28620);
+        if (mem::readable(rate_ea, 4)) {
+            const float native_rate = ldf(rate_ea);
+            if (std::isfinite(native_rate) && native_rate >= 0.02f && native_rate <= 2.0f) {
+                rate = native_rate;
+            }
+        }
+        const float next_fuel = std::min(target, fuel_after + rate);
+        PPUContext pf = c;
+        pf.lr = 0; // bypass pit_fuel_hook's 0x5F8578 clamp
+        pf.r[3] = phys;
+        pf.f[1].d = (double)next_fuel;
+        sub_00109BF4(pf);
+        g_mfd.interactive_fuel_active = true;
+    }
+    return true;
+}
+
+// Called from tyre_wear_hook (main thread, every physics tick) with the unscaled dynamics.bin
+// wear-rate float (phys + 0x37C: Hard ~0.070, Soft ~0.085, Inter ~0.35, Wet ~0.7875) so the
+// human player's starting / resumed tyre compound is always detected reliably on lap 1.
+void hle_tyre_rule_observe_human(u32 phys, float orig_hi) {
+    if (!hle_tyre_rule_enabled() || !phys || !mem::readable(phys + 4444, 4)) return;
+    const u32 car = ld32(phys + 4444);
+    if (!car || !is_human_car(car) || !is_race_session_mfd(car)) return;
+    const u32 tl = mem::readable(kTrackLogicPtr, 4) ? ld32(kTrackLogicPtr) : 0;
+    if (!tl) return;
+    if (tl != g_rule.track_logic) reset_tyre_rule(tl);
+    if (!g_rule.pit_stops_active) {
+        const bool wear_on = mem::readable(phys + 0x1148, 4) && ((ld32(phys + 0x1148) & 0x2u) != 0);
+        const bool has_stops = mem::readable(car + 0x9F, 1) && (ld8(car + 0x9F) > 0);
+        if (wear_on || has_stops) g_rule.pit_stops_active = true;
+    }
+    if (!g_rule.pit_stops_active || g_rule.wet_waived) return;
+    if (!std::isfinite(orig_hi) || orig_hi <= 0.001f) return;
+    if (orig_hi >= 0.20f) {
+        g_rule.wet_waived = true;
+        LOG_I("tyre_rule: detected player on-track WET/INTER (hi=%.3f) -> dry two-compound rule waived", orig_hi);
+        return;
+    }
+    const bool is_soft = (orig_hi >= 0.080f);
+    bool changed = false;
+    if (is_soft && !g_rule.human_used_soft) {
+        g_rule.human_used_soft = true;
+        changed = true;
+    } else if (!is_soft && !g_rule.human_used_hard) {
+        g_rule.human_used_hard = true;
+        changed = true;
+    }
+    if (changed) {
+        LOG_I("tyre_rule: detected player on-track %s (hi=%.3f, used S=%d H=%d)",
+              is_soft ? "SOFT" : "HARD", orig_hi,
+              g_rule.human_used_soft ? 1 : 0, g_rule.human_used_hard ? 1 : 0);
+        if (g_rule.human_used_soft && g_rule.human_used_hard && !g_rule.satisfied_toast) {
+            g_rule.satisfied_toast = true;
+            push_rule_banner(overlay::PenaltySeverity::Info, "2007 TYRE RULE SATISFIED",
+                             "Both Soft & Hard compounds used", 4500);
+        }
+    }
 }
 
 // 0x10D3E8(carPhys, tyre_type, dry_compound, skip_if_unchanged):
@@ -1155,6 +1539,34 @@ bool tyre_mount_hook(PPUContext& c) {
                                      "Both Soft & Hard compounds used", 4500);
                 }
             }
+        }
+    }
+
+    if (human && is_pit && mfd_on && g_mfd.next_wing_repair) {
+        const u32 dmg = mem::readable(phys + 320, 4) ? ld32(phys + 320) : 0;
+        u16 prev4 = 0, prev6 = 0;
+        if (dmg && mem::readable(dmg, 0x30)) {
+            prev4 = ld16(dmg + 4 * 2);
+            prev6 = ld16(dmg + 6 * 2);
+            st16(dmg + 4 * 2, 0u);
+            st16(dmg + 6 * 2, 0u);
+            st32(dmg + 0x10 + 4 * 4, 0u);
+            st32(dmg + 0x10 + 6 * 4, 0u);
+        }
+        if (sub_0010FB48) {
+            for (u32 part : {4u, 6u}) {
+                PPUContext rp = c;
+                rp.r[3] = phys;
+                rp.r[4] = part;
+                sub_0010FB48(rp);
+            }
+        }
+        LOG_I("mfd: front wing repaired at pit stop (dmg4=%u->0 dmg6=%u->0)", (unsigned)prev4, (unsigned)prev6);
+        g_mfd.next_wing_repair = false;
+        g_mfd.wing_detached_for_pit = false;
+        g_mfd.ov.wing_repair = false;
+        if (!modified && mfd_mode() == MfdMode::menu) {
+            push_menu_overlay(car, phys, "Front wing repaired!", 4500);
         }
     }
 
