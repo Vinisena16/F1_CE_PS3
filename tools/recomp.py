@@ -53,7 +53,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x12B90C: "penalty_finish_hook",
          0x120658: "penalty_issue_hook", 0x151BDC: "penalty_pitbox_hook",
          0x10CBBC: "mechanical_failures_hook",   # hle_penalties.cpp
-         0x10D3E8: "tyre_mount_hook",   # hle_mfd.cpp
+         0x10D3E8: "tyre_mount_hook", 0x5F833C: "interactive_pit_tick_hook",   # hle_mfd.cpp
          0x3574C0: "controller_update_hook",   # hle_rumble.cpp
          0x36F0E8: "playercam_update_hook", 0x36F79C: "playercam_setcam_hook",   # hle_camera.cpp
          0x36DEFC: "camshake_hook", 0x36C764: "camshake2_hook", 0x36DA0C: "camshake3_hook", 0x36DC3C: "camshake3_hook",

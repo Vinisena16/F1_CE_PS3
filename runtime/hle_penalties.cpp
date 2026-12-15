@@ -688,11 +688,20 @@ bool penalty_pitbox_hook(PPUContext& c) {
     return true;
 }
 
+struct ReplayFailureEvent {
+    u32 tick = 0;
+    u32 slot = 0;
+    u32 field = 0;
+    u32 damage_bit = 0;
+};
+static std::vector<ReplayFailureEvent> g_replay_failures;
+
 // Called at race strategy setup. Repairs call the native distance randomiser,
 // not this grid setup. Use the actual team record, including in Career.
 void reliability_grid_start(u32 tl) {
     blown_engine_car.store(0);
     career_engine_dnf.store(false);
+    g_replay_failures.clear();
     const ReliabilityMode rmode = reliability_mode();
     if (rmode != ReliabilityMode::realistic && rmode != ReliabilityMode::realistic_full) return;
     grid = {};
@@ -760,6 +769,8 @@ void reliability_race_results() {
     }
 }
 
+bool hle_get_replay_tick(u32& out_tick, bool& out_playing);  // hle_mfd.cpp
+
 // Skip only the scheduled component-failure tick, which its sole caller invokes for side effects.
 bool opening_laps_failure_hook(PPUContext& c) {
     static thread_local bool dispatching = false;
@@ -775,6 +786,24 @@ bool opening_laps_failure_hook(PPUContext& c) {
             !car || !mem::readable(car, 0x70)) return false;
         const u32 slot = ld32(car + 0x6C);
         if (slot >= grid.size() || grid[slot].entity != car) return false;
+        u32 rtick = 0;
+        bool replaying = false;
+        const bool has_rt = hle_get_replay_tick(rtick, replaying);
+        if (replaying) {
+            for (const auto& ev : g_replay_failures) {
+                if (ev.slot == slot && rtick >= ev.tick && !(ld32(phys + 2452) & ev.damage_bit) && sub_0010E54C) {
+                    const double odo_raw = ldf(phys + 4032);
+                    const double odo = (std::isfinite(odo_raw) && odo_raw >= 0.0) ? odo_raw : 0.0;
+                    const float fire_at = float(odo - 1.0);
+                    for (u32 off : {4052u, 4056u, 4060u, 4068u, 4072u})
+                        stf(phys + off, off == ev.field ? fire_at : 1.0e30f);
+                    dispatching = true;
+                    sub_0010E54C(c);
+                    dispatching = false;
+                }
+            }
+            return true;
+        }
         auto& plan = grid[slot].plan;
         const u32 laps = race_total_laps();
         const bool protect_opening = (rmode == ReliabilityMode::realistic);
@@ -816,6 +845,9 @@ bool opening_laps_failure_hook(PPUContext& c) {
         if (ld32(phys + 2452) & damage_bit) {
             grid[slot].activated = component;
             plan.fault = reliability2006::Fault::none;
+            if (has_rt && g_replay_failures.size() < 64) {
+                g_replay_failures.push_back({rtick, slot, field, damage_bit});
+            }
             LOG_I("reliability: confirmed incident slot %u %s distance %.0fm", slot, component, distance);
         }
         return true;

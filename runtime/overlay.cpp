@@ -1253,34 +1253,36 @@ void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
     float cur_y = (lap_on ? g_right_top + 72.0f : g_right_top) * S;
 
     if (expanded && g_mfd_ov.menu_mode) {
-        // Integrated 5-row 2006 F1 broadcast Car MFD (UP/DN select row, LT/RT adjust value)
+        // Integrated 6-row 2006 F1 broadcast Car MFD (UP/DN select row, LT/RT adjust value)
         const float sz_hdr = 12.5f * S, sz_tag = 12.0f * S, sz_val = 13.5f * S, sz_note = 11.2f * S;
         const float hdr_h = 19 * S, row_h = 22 * S, cell_w = 52 * S;
         const float note_h = g_mfd_ov.note.empty() ? 0.0f : 18 * S;
-        const float y0 = cur_y, y1 = y0 + hdr_h + row_h * 5 + note_h;
+        const float y0 = cur_y, y1 = y0 + hdr_h + row_h * 6 + note_h;
 
         // Header bar: 2006 FOM steel-blue metallic gradient
         f1_grad_rect(dl, ImVec2(x0, y0), ImVec2(x1, y0 + hdr_h), IM_COL32(108, 118, 144, 238), IM_COL32(72, 79, 100, 242));
         const float hw = text_w(F.medium, sz_hdr, "CAR MFD");
         f1_shadow_text(dl, F.medium, sz_hdr, ImVec2(x0 + (bw - hw) * 0.5f, y0 + 3 * S), WHITE, "CAR MFD", S);
 
-        const char* tags[5] = {"PIT", "BIAS", "TC", "ABS", "FUEL"};
-        const std::string vals[5] = {
+        const char* tags[6] = {"PIT", "BIAS", "TC", "ABS", "FUEL", "WING"};
+        const std::string vals[6] = {
             g_mfd_ov.tyre_label.empty() ? std::string("AUTO") : g_mfd_ov.tyre_label,
             g_mfd_ov.bias_label.empty() ? std::string("BAL") : g_mfd_ov.bias_label,
             g_mfd_ov.tc_label.empty() ? std::string("OFF") : g_mfd_ov.tc_label,
             g_mfd_ov.abs_on ? std::string("ON") : std::string("OFF"),
             g_mfd_ov.fuel_label.empty() ? std::string("AUTO") : g_mfd_ov.fuel_label,
+            g_mfd_ov.wing_repair ? std::string("REPAIR") : std::string("AUTO"),
         };
-        const ImU32 cols[5] = {
+        const ImU32 cols[6] = {
             tyre_col,
             CYAN,
             g_mfd_ov.tc_on ? GREEN : AMBER,
             g_mfd_ov.abs_on ? GREEN : AMBER,
             CYAN,
+            g_mfd_ov.wing_repair ? AMBER : SILVER,
         };
-        const int cur_row = std::clamp(g_mfd_ov.cursor, 0, 4);
-        for (int i = 0; i < 5; i++) {
+        const int cur_row = std::clamp(g_mfd_ov.cursor, 0, 5);
+        for (int i = 0; i < 6; i++) {
             const float ry0 = y0 + hdr_h + i * row_h;
             const float ry1 = ry0 + row_h;
             const bool sel = (i == cur_row);
@@ -1292,7 +1294,7 @@ void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
             else f1_grad_rect(dl, ImVec2(x0 + cell_w, ry0), ImVec2(x1, ry1), IM_COL32(28, 30, 36, 224), IM_COL32(12, 14, 18, 236));
             // Right accent stripe (compound color on PIT row, highlight color on selected row)
             dl->AddRectFilled(ImVec2(x1 - (sel ? 5.0f : 3.0f) * S, ry0 + 2 * S), ImVec2(x1 - 1 * S, ry1 - 2 * S),
-                              (i == 0 || sel) ? cols[i] : IM_COL32(76, 82, 98, 200));
+                              (i == 0 || sel || (i == 5 && g_mfd_ov.wing_repair)) ? cols[i] : IM_COL32(76, 82, 98, 200));
 
             const float tw = text_w(F.medium, sz_tag, tags[i]);
             if (sel) text(dl, F.medium, sz_tag, ImVec2(x0 + (cell_w - tw) * 0.5f, ry0 + 5.0f * S), IM_COL32(22, 25, 32, 255), tags[i]);
@@ -1305,10 +1307,10 @@ void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
             }
             dl->AddLine(ImVec2(x0, ry0), ImVec2(x1, ry0), IM_COL32(18, 20, 26, 210), 1.0f);
         }
-        dl->AddLine(ImVec2(x0 + cell_w, y0 + hdr_h), ImVec2(x0 + cell_w, y0 + hdr_h + row_h * 5), IM_COL32(18, 20, 26, 200), 1.0f);
+        dl->AddLine(ImVec2(x0 + cell_w, y0 + hdr_h), ImVec2(x0 + cell_w, y0 + hdr_h + row_h * 6), IM_COL32(18, 20, 26, 200), 1.0f);
 
         if (!g_mfd_ov.note.empty()) {
-            const float ny0 = y0 + hdr_h + row_h * 5;
+            const float ny0 = y0 + hdr_h + row_h * 6;
             f1_grad_rect(dl, ImVec2(x0, ny0), ImVec2(x1, y1), IM_COL32(62, 68, 86, 236), IM_COL32(42, 46, 60, 240));
             dl->AddLine(ImVec2(x0, ny0), ImVec2(x1, ny0), IM_COL32(18, 20, 26, 210), 1.0f);
             const float nw = text_w(F.medium, sz_note, g_mfd_ov.note.c_str());

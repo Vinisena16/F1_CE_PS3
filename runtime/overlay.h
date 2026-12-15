@@ -42,8 +42,8 @@ void set_penalty_banner(const PenaltyBanner& b);   // (any thread)
 // ---- On-track MFD overlay (hle_mfd.cpp): integrated Car MFD (Pit Tyre, Brake Bias, TC, ABS, Fuel) or quick Pit Tyre card
 struct MfdState {
     bool visible = false;
-    bool menu_mode = false;  // true = 5-row Integrated MFD menu; false = 4-way quick Pit Tyres card
-    int cursor = 0;          // 0=PIT TYRE, 1=BRAKE BIAS, 2=TRACTION, 3=ABS, 4=FUEL
+    bool menu_mode = false;  // true = 6-row Integrated MFD menu; false = 4-way quick Pit Tyres card
+    int cursor = 0;          // 0=PIT TYRE, 1=BRAKE BIAS, 2=TRACTION, 3=ABS, 4=FUEL, 5=WING
     int tyre_code = 0;       // 0=AUTO, 1=HARD, 2=SOFT, 3=INTER, 4=WET
     std::string tyre_label;  // AUTO / HARD / SOFT / INTER / WET
     std::string fuel_label;  // AUTO or total tank target for automatic pit service.
@@ -51,6 +51,7 @@ struct MfdState {
     std::string tc_label;    // e.g. "LOW (45%)" or "OFF"
     bool tc_on = false;
     bool abs_on = false;
+    bool wing_repair = false; // true = force front-wing repair on next pit stop
     std::string note;        // brief action subtitle / 2007 tyre rule hint while expanded
     u64 popup_until_us = 0;  // expanded card until this timestamp; then collapses to pit tyre badge if != AUTO
     // Optional keyboard-only TC/ABS quick toast (F6 / F7)
