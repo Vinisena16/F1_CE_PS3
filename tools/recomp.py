@@ -45,7 +45,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x11C150: "tyre_forces_hook", 0x117ED0: "wheel_update_hook",
          0x17B200: "car_tick_hook",   # hle_physics.cpp
          0x112818: "steer_input_hook", 0x1177F4: "suspension_hook",   # hle_handling.cpp
-         0x1D5F50: "track_ai_speeds_hook", 0x1C04DC: "ai_faketimes_hook", 0xCB0E4: "ai_pit_strategies_hook",
+         0x1D5F50: "track_ai_speeds_hook", 0x1C04DC: "ai_faketimes_hook", 0x1C06C0: "ai_faketimes_query_hook", 0xCB0E4: "ai_pit_strategies_hook",
          0xE22B0: "ai_wet_speed_hook", 0x113F90: "tyre_wear_hook", 0x62761C: "career_trial_target_hook",
          0xBF5C8: "weather_forecast_hook", 0x151640: "ai_pit_stop_hook",
          0x14ECE4: "oil_slick_alloc_hook",   # hle_ai.cpp
