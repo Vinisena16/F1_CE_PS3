@@ -817,6 +817,10 @@ bool opening_laps_failure_hook(PPUContext& c) {
             grid[slot].activated = component;
             plan.fault = reliability2006::Fault::none;
             LOG_I("reliability: confirmed incident slot %u %s distance %.0fm", slot, component, distance);
+            if (is_human_car(car) && (damage_bit == 2u || damage_bit == 0x20000000u)) {
+                blown_engine_car.store(car);
+                LOG_I("career: observed scheduled player %s failure car=%08x", component, car);
+            }
         }
         return true;
     }
@@ -838,7 +842,7 @@ void engine_blowout_probe(PPUContext& c) {
 }
 
 // Race-seat review dispatcher 0x2AFAE4 selects the first/second-driver assessment.
-// Keep the GP assessment neutral after a confirmed scheduled engine retirement.
+// Keep the GP assessment neutral after a confirmed scheduled engine or suspension retirement.
 static bool confirmed_career_engine_dnf() {
     if (reliability_mode() == ReliabilityMode::original) return false;
     if (!career_engine_dnf.load()) {
@@ -847,7 +851,18 @@ static bool confirmed_career_engine_dnf() {
             (ld32(car + 104) & 0x0C000000u) != 0x08000000u) return false;
         const u32 phys = ld32(car + 28);
         if (!phys || !mem::readable(phys + 4444, 4) ||
-            ld32(phys + 4444) != car || ldf(phys + 2384) != 0.0f) return false;
+            ld32(phys + 4444) != car) return false;
+        const bool eng_blown = (ldf(phys + 2384) == 0.0f);
+        const bool susp_broken = ((ld32(phys + 2452) & 0x20000000u) != 0);
+        bool grid_mech = false;
+        if (mem::readable(car + 0x6C, 4)) {
+            const u32 slot = ld32(car + 0x6C);
+            if (slot < grid.size() && grid[slot].activated &&
+                (std::strcmp(grid[slot].activated, "engine") == 0 ||
+                 std::strcmp(grid[slot].activated, "suspension") == 0))
+                grid_mech = true;
+        }
+        if (!eng_blown && !susp_broken && !grid_mech) return false;
         career_engine_dnf.store(true);
     }
     return true;

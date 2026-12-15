@@ -220,10 +220,11 @@ std::vector<Option> make_options() {
                        {{"Original (PS3, -17%)", nullptr},
                         {"Realistic (-20%)", "0.20"},
                         {"Balanced (-22%)", "0.22"},
-                        {"Cautious (-25%)", "0.25"}}, 0,
+                        {"Cautious (-25%)", "0.25"},
+                        {"Very cautious (-30%)", "0.30"}}, 0,
                        "In the original game AI only slows by 17% in full heavy rain, ignores puddles/aquaplaning, and "
-                       "skips rain slowdown above 288 km/h. Realistic (-20%) matches human wet pace; Balanced (-22%) "
-                       "and Cautious (-25%) give extra margin in heavy rain."));
+                       "skips rain slowdown above 288 km/h. Realistic (-20%) matches human wet pace; Balanced (-22%), "
+                       "Cautious (-25%), and Very cautious (-30%) give extra margin in heavy rain."));
     v.push_back(choice(AI, "AI pit strategies", "F1CE_AI_STRATEGIES",
                        {{"Original", nullptr}, {"Realistic variety (1/2/3-stop)", "1"}}, 0,
                        "In 100% races the original game assigns the same pit stop count to every AI team. Realistic "

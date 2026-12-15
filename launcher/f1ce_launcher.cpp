@@ -161,7 +161,8 @@ Combo g_combos[] = {
      {{L"Original (PS3, -17%)", nullptr},
       {L"Realistic (-20%)", L"0.20"},
       {L"Balanced (-22%)", L"0.22"},
-      {L"Cautious (-25%)", L"0.25"}}, 0, GAME,
+      {L"Cautious (-25%)", L"0.25"},
+      {L"Very cautious (-30%)", L"0.30"}}, 0, GAME,
      L"Slows AI cornering in light and heavy rain to match human wet-tyre grip (retail only slows AI by 17% in full "
      L"heavy rain and skips slowdown above 288 km/h)."},
     {L"AI pit strategies", L"F1CE_AI_STRATEGIES",

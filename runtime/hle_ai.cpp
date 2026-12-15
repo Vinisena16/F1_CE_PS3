@@ -57,6 +57,7 @@ __attribute__((weak)) void sub_0011E7B0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000E22B0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00113F90(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0062761C(PPUContext& __restrict c);
+__attribute__((weak)) void sub_001C06C0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000BF5C8(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00151640(PPUContext& __restrict c);
 
@@ -129,24 +130,24 @@ struct TrackCalibration {
 // France (Magny-Cours), Bahrain, Hungary, and Nürburgring receive targeted curvature-floor + corner lifts (~2.8-3.7 s/lap);
 // other below-benchmark circuits receive a conservative curvature-only floor for under-baked corners (< 2.8 G).
 constexpr TrackCalibration kBalancedTracks[] = {
-    {"Melbourne",   "melbourne",   5246, 0.00f, 0.00f, 1.00f, 1.000f, 1.000f},   // benchmark (untouched)
-    {"Suzuka",      "suzuka",      5785, 0.00f, 0.00f, 1.00f, 1.000f, 1.000f},   // benchmark (untouched)
+    {"Melbourne",   "melbourne",   5246, 3.10f, 3.55f, 1.12f, 1.032f, 0.977f},   // ~-2.0s community buff
+    {"Suzuka",      "suzuka",      5785, 0.00f, 0.00f, 1.04f, 1.020f, 0.989f},   // ~-1.0s community buff
     {"France",      "magnycours",  4354, 3.20f, 3.65f, 1.16f, 1.045f, 0.962f},   // Estoril 1.76G, Adelaide 64.6 km/h
     {"Bahrain",     "bahrain",     5425, 3.20f, 3.65f, 1.16f, 1.040f, 0.961f},   // 50% corners < 3.0G, 3.15G median
-    {"Hungary",     "hungaroring", 4307, 3.05f, 3.45f, 1.10f, 1.020f, 0.970f},   // slow corners 2.91G, wide track
+    {"Hungary",     "hungaroring", 4307, 0.00f, 0.00f, 1.00f, 1.000f, 1.000f},   // ~+2.0s community nerf (back to stock)
     {"Nurburgring", "nurburgring", 5066, 3.20f, 3.65f, 1.15f, 1.035f, 0.961f},   // wide track (12.1m), conservative corners
     {"Brazil",      "interlagos",  4221, 3.00f, 3.45f, 1.12f, 1.015f, 0.970f},   // 51% corners < 3.0G
     {"Istanbul",    "istanbul",    5232, 3.00f, 3.45f, 1.12f, 1.015f, 0.976f},   // lowest median G (3.03G)
-    {"Shanghai",    "shanghai",    5348, 3.20f, 3.70f, 1.16f, 1.042f, 0.962f},   // 669m of corners < 2.8G (-1.35s extra)
-    {"Indy",        "indy",        4110, 3.00f, 3.45f, 1.12f, 1.040f, 0.963f},   // 25% corners < 2.5G (-0.80s extra)
-    {"Hockenheim",  "hockenheim",  4526, 2.95f, 3.35f, 1.08f, 1.005f, 0.988f},   // gentle lift: matches on-track -0.7s delta & ~1:13.9 FakeTimes
+    {"Shanghai",    "shanghai",    5348, 3.15f, 3.65f, 1.14f, 1.034f, 0.968f},   // ~+0.5s community nerf
+    {"Indy",        "indy",        4110, 0.00f, 0.00f, 1.04f, 1.015f, 0.988f},   // ~+1.8s community nerf
+    {"Hockenheim",  "hockenheim",  4526, 0.00f, 0.00f, 1.00f, 0.978f, 1.015f},   // ~+2.0s community nerf
     {"SanMarino",   "imola",       4856, 3.25f, 3.70f, 1.18f, 1.045f, 0.961f},   // Variante Alta 1.65G, Rivazza 2.29G, Tosa 2.33G
     {"Canada",      "montreal",    4283, 3.00f, 3.50f, 1.12f, 1.028f, 0.973f},   // (-0.65s extra)
     {"Monaco",      "montecarlo",  3283, 2.85f, 3.25f, 1.08f, 1.022f, 0.976f},   // tight barriers: safe +2.2% corner lift (-0.75s extra)
     {"Malaysia",    "sepang",      5471, 3.15f, 3.60f, 1.14f, 1.028f, 0.967f},   // fast sweepers T5/T6/T12/T13 (-1.55s extra)
     {"Silverstone", "silverstone", 5033, 2.90f, 3.35f, 1.10f, 1.000f, 0.987f},
     {"Spain",       "barcelona",   4536, 0.00f, 0.00f, 1.00f, 1.000f, 1.000f},
-    {"Monza",       "monza",       5680, 3.10f, 3.60f, 1.14f, 1.030f, 0.979f},   // (-0.75s extra)
+    {"Monza",       "monza",       5680, 3.05f, 3.55f, 1.12f, 1.020f, 0.985f},   // ~+0.5s community nerf
 };
 
 struct Vec3 {
@@ -340,6 +341,8 @@ void scale_faketimes(PPUContext& c, u32 fkt_obj, u32 track_info, const PaceConfi
         // Fast retains its earlier references when Balanced is recalibrated.
         if (stem == "hungaroring") bal = 0.952f;
         if (stem == "barcelona") bal = 0.988f;
+        if (stem == "hockenheim") bal = 0.988f;
+        if (stem == "indy") bal = 0.963f;
         scale = std::clamp(bal * 0.975f, 0.90f, 1.0f);
     } else if (cfg.mode == PaceMode::custom) {
         // Corner speed multiplier m moves lap time roughly by 1 / (1 + 0.55 * (m - 1))
@@ -1165,6 +1168,57 @@ float current_track_wetness() {
     return std::clamp(ldf(weather + 0x24), 0.0f, 1.0f);
 }
 
+// Concave wetness curve (pow(w, 0.55)) so Light Rain (w ~ 0.35-0.45) applies a realistic
+// wet slowdown on Intermediates while Dry (w = 0) stays 1.0 and Heavy Rain (w = 1.0) keeps
+// the exact configured drop unchanged.
+static float wet_extra_speed_ratio(float wetness, float drop) {
+    const float w = std::clamp(wetness, 0.0f, 1.0f);
+    const float eff_wet = std::pow(w, 0.55f);
+    const float retail_mult = std::clamp(1.0f - 0.17f * w, 0.50f, 1.0f);
+    const float target_mult = std::clamp(1.0f - drop * eff_wet, 0.50f, 1.0f);
+    return target_mult / retail_mult;
+}
+
+bool ai_faketimes_query_hook(PPUContext& c) {
+    static thread_local bool inside = false;
+    if (inside || !sub_001C06C0) return false;
+    // Leave solo Career Trial target times untouched (0x62761C -> 0x627754).
+    if ((u32)c.lr == 0x627758u) return false;
+    const float configured_drop = ai_wet_drop();
+    const float drop = (configured_drop > 0.171f && g_balanced_hungary.load())
+        ? std::min(0.40f, configured_drop + 0.08f) : configured_drop;
+    if (drop <= 0.171f) return false;
+
+    // sub_001C06C0 takes wetness (0..1, weather + 0x24) in f1 and fuel weight in f2.
+    const float wet = (float)c.f[1].d;
+    if (!std::isfinite(wet) || wet <= 0.01f || wet > 1.05f) return false;
+
+    const u32 out_ea = (u32)c.r[4];
+    inside = true;
+    sub_001C06C0(c);
+    inside = false;
+
+    if (!out_ea || !mem::readable(out_ea, 6)) return true;
+    const float extra = wet_extra_speed_ratio(wet, drop);
+    if (extra >= 0.999f) return true;
+    const float lap_ratio = std::clamp(1.0f / (1.0f + 0.55f * (extra - 1.0f)), 1.0f, 1.30f);
+    static int s_last_pct = -1;
+    const int pct = (int)std::lround(wet * 100.0f);
+    if (pct != s_last_pct) {
+        s_last_pct = pct;
+        LOG_I("ai pace: wet FakeTimes scaling active (wetness=%d%%, extra=%.3fx, lap_ratio=%.3fx)",
+              pct, extra, lap_ratio);
+    }
+    for (u32 off = 0; off < 6; off += 2) {
+        const u16 v = ld16(out_ea + off);
+        if (v > 0) {
+            const u32 nv = std::min<u32>(65535u, (u32)std::lround((float)v * lap_ratio));
+            st16(out_ea + off, (u16)nv);
+        }
+    }
+    return true;
+}
+
 bool ai_wet_speed_hook(PPUContext& c) {
     static thread_local bool inside = false;
     const float configured_drop = ai_wet_drop();
@@ -1196,8 +1250,9 @@ bool ai_wet_speed_hook(PPUContext& c) {
     for (int i = 0; i < 6; i++) sp[i] = ldf(out + 68 + 4 * i);
 
     if (do_wet) {
+        const float eff_wet = std::pow(wetness, 0.55f);
         const float retail_mult = std::clamp(1.0f - 0.17f * wetness, 0.50f, 1.0f);
-        const float target_mult = std::clamp(1.0f - drop * wetness, 0.50f, 1.0f);
+        const float target_mult = std::clamp(1.0f - drop * eff_wet, 0.50f, 1.0f);
         const float extra = target_mult / retail_mult;
         const float retail_hi_cut = 80.0f * retail_mult + 0.25f;
         const float wet_floor = 20.0f - 6.0f * wetness;   // 20 m/s dry -> 14 m/s (50 km/h) in full heavy rain
@@ -1325,10 +1380,14 @@ bool tyre_wear_hook(PPUContext& c) {
     float new_thr = orig_thr, new_loss = orig_loss;
 
     if (wear_active) {
-        const float rate_mult = sprint_wear_rate(is_dry ? cfg.dry_mult * (is_soft ? cfg.soft_extra : 1.0f) : cfg.wet_mult, is_dry && cfg.mode == TyreWearMode::mild);
+        // Give Dry Hard tyres a 0.72x wear factor (and +10% later wear cliff) while keeping Dry Soft
+        // unchanged, so Hard lasts ~55-60% longer than Soft for realistic 1-stop vs 2-stop trade-offs.
+        const float dry_compound_mult = is_soft ? cfg.soft_extra : 0.72f;
+        const float rate_mult = sprint_wear_rate(is_dry ? cfg.dry_mult * dry_compound_mult : cfg.wet_mult, is_dry && cfg.mode == TyreWearMode::mild);
         const float new_hi = orig_hi * rate_mult;
         const float new_base = orig_base * rate_mult;
-        new_thr = is_dry ? std::min(orig_thr, cfg.dry_threshold) : std::min(orig_thr, 0.35f);
+        const float dry_thr = is_soft ? cfg.dry_threshold : std::min(0.375f, cfg.dry_threshold + 0.10f);
+        new_thr = is_dry ? std::min(orig_thr, dry_thr) : std::min(orig_thr, 0.35f);
         new_loss = is_dry ? (is_soft ? cfg.soft_loss : cfg.hard_loss) : std::max(orig_loss, cfg.wet_loss);
 
         mine_hi_u = std::bit_cast<u32>(new_hi);
