@@ -229,6 +229,10 @@ Combo g_combos[] = {
      L"On-track MFD while driving (menus/pause stay normal). Integrated MFD: 1st D-Pad tap opens the 6-row Car MFD "
      L"(Pit Tyre, Brake Bias, TC, ABS, Fuel, Wing), Up/Down selects, Left/Right adjusts. Quick D-Pad: 1-tap pit tyres. "
      L"Keyboard: F5 tyres, F6 TC, F7 ABS."},
+    {L"Career mid-race save", L"F1CE_CAREER_SUSPEND",
+     {{L"Off (original)", nullptr},
+      {L"Enabled (experimental)", L"1"}}, 0, GAME,
+     L"Unlocks mid-race Save & Quit and Resume in Career mode, with host sidecar persistence for optional race states."},
     {L"Engine telemetry (MFD)", L"F1CE_ENGINE_HUD",
      {{L"Off", nullptr},
       {L"Status (OK / Warning)", L"status"},
