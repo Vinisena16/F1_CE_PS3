@@ -83,6 +83,7 @@ set(RUNTIME_SOURCES
   runtime/hle_ai.cpp
   runtime/hle_penalties.cpp
   runtime/hle_mfd.cpp
+  runtime/hle_career_suspend.cpp
   runtime/hle_discord.cpp
   runtime/hle_replay.cpp
   runtime/hle_rumble.cpp
