@@ -16,7 +16,10 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace host {
@@ -68,6 +71,19 @@ std::vector<wheelcfg::Joy> joys(const SDL_JoystickID* ids, int n) {
                   v[i].vid, SDL_GetJoystickProductForID(ids[i]), v[i].axes, v[i].ffb ? "yes" : "no");
         }
     return v;
+}
+
+// the device of this SDL GUID is one Steam Input stands in for with a virtual pad: SDL leaves it out
+bool steam_hides(const std::string& guid) {
+    const char* list = getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+    if (guid.empty() || !list) return false;
+    Uint16 vid = 0, pid = 0;
+    SDL_GetJoystickGUIDInfo(SDL_StringToGUID(guid.c_str()), &vid, &pid, nullptr, nullptr);
+    char entry[16];
+    snprintf(entry, sizeof(entry), "0x%04x/0x%04x", vid, pid);
+    std::string l = list;
+    for (char& ch : l) ch = (char)tolower((unsigned char)ch);
+    return vid && l.find(entry) != std::string::npos;
 }
 
 void close_pedals() {
@@ -159,6 +175,9 @@ void open_wheel() {
     if (!pick) {
         SDL_free(ids);
         if (!g_logged_none) LOG_I("wheel: none found%s%s", cfg.device.empty() ? "" : " with GUID ", cfg.device.c_str());
+        if (!g_logged_none && steam_hides(cfg.device))
+            LOG_W("wheel: Steam Input has taken the wheel (%s in SDL_GAMECONTROLLER_IGNORE_DEVICES): turn Steam Input off "
+                  "for this game (Steam: Properties > Controller > Disable Steam Input)", cfg.device.c_str());
         g_logged_none = true;
         return;
     }

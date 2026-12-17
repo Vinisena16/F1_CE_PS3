@@ -32,8 +32,13 @@
 //  * Replays have a PlayerCam of their own, following the watched car, whose list holds the replay camera ids 17..23
 //    (triangle cycles them; seen 2026-11-20). Advanced Replay Mode's standard cameras (hle_replay.cpp, circle) put one
 //    of the race ids 0..5 in its current entry while it updates, so the watched car's own records are used.
+//  * Cockpit field of view (F2 in the game): the cockpit camera's (id 4) output half fov +0x100 gets a number of
+//    degrees of vertical field of view added after the update (F2 / Shift+F2: one degree wider / narrower, held =
+//    repeats; Ctrl+F2: the car's own). The value is F1CE_COCKPIT_FOV, else that key of f1ce_launcher.ini [options],
+//    where every change is saved.
 //  * F1CE_CAM_LOG=1 logs the state once a second; F1CE_CAMERA=<id> forces that camera id (test aids).
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -41,6 +46,7 @@
 #include <cstring>
 #include <string>
 
+#include "../launcher/ini.h"
 #include "host.h"
 #include "kernel.h"
 
@@ -193,6 +199,21 @@ void apply_tvcam(u32 set) {
     st32(rec3 + 0x38, ld32(rec2 + 0x38));
     st32(rec3 + 0x34, ld32(rec2 + 0x34));
 }
+
+// ---- cockpit field of view ----------------------------------------------------------------------------------------
+constexpr float kCockpitFovMax = 40;   // degrees added or taken at most
+const char* launcher_ini() { return getenv("F1CE_WHEEL_INI") ? getenv("F1CE_WHEEL_INI") : "f1ce_launcher.ini"; }
+std::atomic<float> g_cockpit_add{[] {
+    std::string v;
+    if (const char* e = getenv("F1CE_COCKPIT_FOV"); e && *e) v = e;
+    else {
+        Ini ini;
+        ini.load(launcher_ini());
+        if (const std::string* s = ini.get("options", "F1CE_COCKPIT_FOV")) v = *s;
+    }
+    return std::clamp((float)atof(v.c_str()), -kCockpitFovMax, kCockpitFovMax);
+}()};
+std::atomic<float> g_cockpit_base{0};   // the car's own cockpit vertical fov in degrees (0: no cockpit camera seen yet)
 
 // ---- TV pod camera shake -----------------------------------------------------------------------------------------
 bool tvpod_shake_on() {
@@ -347,6 +368,11 @@ bool playercam_update_hook(PPUContext& c) {
     if (want >= 0) st32(list + cur * 4, saved_id);
     const u32 ctl = ld32(pc + 0x14), car = ctl ? ld32(ctl + 0x24) : 0;
     if (orbit_on() && out && car && set && id >= 0 && ld32(set + id * 0x40 + 0x3c) != 0) apply_orbit(out, car);
+    if (id == 4 && out && set) {
+        g_cockpit_base = ldf(set + 4 * 0x40 + 0x20) * 360 / kPi;
+        if (const float add = g_cockpit_add.load(std::memory_order_relaxed); add != 0)
+            stf(out + 0x100, std::clamp(ldf(out + 0x100) + add * kPi / 360, 10 * kPi / 180, 60 * kPi / 180));
+    }
     if (cam_log()) {
         static u64 next = 0;
         if (time_usec() >= next) {
@@ -355,6 +381,25 @@ bool playercam_update_hook(PPUContext& c) {
         }
     }
     return true;
+}
+
+// F2: dir +1 one degree wider, -1 narrower, 0 the car's own; saved in f1ce_launcher.ini; returns the on-screen note
+std::string cockpit_fov_step(int dir) {
+    const float add = dir ? std::clamp(std::round(g_cockpit_add.load()) + dir, -kCockpitFovMax, kCockpitFovMax) : 0.0f;
+    g_cockpit_add = add;
+    LOG_I("cockpit field of view %+g degrees", add);
+    Ini ini;
+    ini.load(launcher_ini());
+    char v[16];
+    snprintf(v, sizeof(v), "%g", add);
+    ini.set("options", "F1CE_COCKPIT_FOV", v);
+    if (!ini.save(launcher_ini())) LOG_W("cockpit fov: could not save %s", launcher_ini());
+    char b[64];
+    const float base = g_cockpit_base.load();
+    if (base <= 0) snprintf(b, sizeof(b), "Cockpit FOV %+g deg", add);
+    else if (add == 0) snprintf(b, sizeof(b), "Cockpit FOV %.0f deg (original)", base);
+    else snprintf(b, sizeof(b), "Cockpit FOV %.0f deg (original %.0f deg)", std::clamp(base + add, 20.0f, 120.0f), base);
+    return b;
 }
 
 // camera shake 0x36defc: r3 PlayerCam, r4 camera matrix, r5 the controller's no-shake byte

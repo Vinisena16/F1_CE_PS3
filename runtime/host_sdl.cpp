@@ -19,11 +19,12 @@ void set_thread_name(const char* name);   // core.cpp
 void mfd_key_tyre(int delta);             // hle_mfd.cpp
 float exposure_step(int dir);             // hle_exposure.cpp: F9
 std::string exposure_label(float range);
+std::string cockpit_fov_step(int dir);   // hle_camera.cpp: F2
 void mfd_key_tc();
 void mfd_key_abs();
 
 namespace host {
-void script_keys();   // F1CE_INPUT's F9 presses
+void script_keys();   // F1CE_INPUT's F9 / F2 presses
 void wheel_poll();                      // wheel_sdl.cpp (UI thread)
 void wheel_close();
 bool wheel_owns(SDL_JoystickID id);
@@ -143,6 +144,30 @@ void update_pad(SDL_Gamepad* gp) {
     g_pad = p;
 }
 
+// Steam Input: a game Steam starts sees Steam's virtual pads (28de:11ff, with the player's Steam remapping) in place of
+// the pads they stand for (Steam lists those in SDL_GAMECONTROLLER_IGNORE_DEVICES, SDL leaves them out). A pad of a type
+// Steam does not manage still shows up beside them: the virtual one is preferred.
+bool steam_pad(SDL_JoystickID id) { return SDL_GetGamepadVendorForID(id) == 0x28de; }
+// the pad to use: the Steam ones first, then in SDL's order; not `skip` (just removed) or the wheel's devices; 0: none
+SDL_JoystickID pick_pad(SDL_JoystickID skip) {
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    SDL_JoystickID best = 0;
+    for (int i = 0; i < n; i++)
+        if (ids[i] != skip && !wheel_owns(ids[i]) && (!best || (steam_pad(ids[i]) && !steam_pad(best)))) best = ids[i];
+    SDL_free(ids);
+    return best;
+}
+SDL_Gamepad* open_pad(SDL_JoystickID id) {
+    SDL_Gamepad* gp = id ? SDL_OpenGamepad(id) : nullptr;
+    if (gp)
+        LOG_I("host: pad %s (%04x:%04x)%s", SDL_GetGamepadName(gp), SDL_GetGamepadVendor(gp), SDL_GetGamepadProduct(gp),
+              steam_pad(id) ? ", Steam Input" : "");
+    else if (id)
+        LOG_W("host: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError());
+    return gp;
+}
+
 void ui_thread() {
     set_thread_name("ui");
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
@@ -201,6 +226,10 @@ void ui_thread() {
                 const int dir = (e.key.mod & SDL_KMOD_CTRL) ? 0 : (e.key.mod & SDL_KMOD_SHIFT) ? +1 : -1;
                 if (dir || !e.key.repeat) overlay::show_note(exposure_label(exposure_step(dir)));
             }
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F2) {   // cockpit field of view, held = repeats
+                const int dir = (e.key.mod & SDL_KMOD_CTRL) ? 0 : (e.key.mod & SDL_KMOD_SHIFT) ? -1 : +1;
+                if (dir || !e.key.repeat) overlay::show_note(cockpit_fov_step(dir));
+            }
             if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
                 e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
                 // (the event's own position and button: window coordinates, as SDL_GetWindowSize)
@@ -220,16 +249,21 @@ void ui_thread() {
                 }
                 g_mouse.moved_at = time_usec();
             }
-            if (e.type == SDL_EVENT_GAMEPAD_ADDED && !gp && !wheel_owns(e.gdevice.which)) gp = SDL_OpenGamepad(e.gdevice.which);
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED && !wheel_owns(e.gdevice.which) &&
+                (!gp || (steam_pad(e.gdevice.which) && !steam_pad(SDL_GetGamepadID(gp))))) {
+                if (gp) SDL_CloseGamepad(gp);
+                gp = open_pad(e.gdevice.which);
+            }
             if (e.type == SDL_EVENT_GAMEPAD_REMOVED && gp && SDL_GetGamepadID(gp) == e.gdevice.which) {
+                LOG_I("host: pad %s removed", SDL_GetGamepadName(gp));
                 SDL_CloseGamepad(gp);
-                gp = nullptr;
+                gp = open_pad(pick_pad(e.gdevice.which));   // (another one still connected)
             }
         }
         wheel_poll();
         if (gp && wheel_owns(SDL_GetGamepadID(gp))) {   // a wheel SDL also maps as a gamepad: it is the G25 only
             SDL_CloseGamepad(gp);
-            gp = nullptr;
+            gp = open_pad(pick_pad(0));
         }
         update_pad(gp);
         if (gp) {   // refreshed every 100 ms with a 200 ms duration, so the motors stop if the game stops updating them
@@ -263,13 +297,17 @@ void init() {
     g_audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (g_audio) SDL_ResumeAudioStreamDevice(g_audio);
     else LOG_W("SDL audio unavailable: %s", SDL_GetError());
+    if (const char* v = getenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD"); v && atoi(v))
+        LOG_I("host: started by Steam with Steam Input; pads Steam stands in for: %s",
+              getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES") ? getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES") : "none");
     std::thread(ui_thread).detach();
     LOG_I("host: SDL3 backend (keyboard: arrows, Z=cross X=circle A=square S=triangle, Enter=start, F11=full screen)");
 }
 
 // Scripted input for automated tests: F1CE_INPUT="12:cross,16.5:down,20:start" presses each button
 // for 200 ms at the given time (seconds since start); "60:r2:120" holds R2 for 120 s; "f8" = the F8 key (debug_keys);
-// "f9", "shift+f9", "ctrl+f9": one F9 key event (sun exposure, posted by script_keys).
+// "f9", "shift+f9", "ctrl+f9": one F9 key event (sun exposure, posted by script_keys); "f2", "shift+f2", "ctrl+f2"
+// likewise for F2 (cockpit field of view).
 static std::atomic<u64> input_clock_start{0};
 void input_clock_reset() { input_clock_start = time_usec(); }
 double input_time() { return (time_usec() - input_clock_start.load()) / 1e6; }
@@ -286,6 +324,7 @@ std::vector<ScriptedPress> parse_script() {
         {"triangle", 2, D2_TRIANGLE}, {"l1", 2, D2_L1}, {"r1", 2, D2_R1}, {"l2", 2, D2_L2}, {"r2", 2, D2_R2},
         {"f8", 0, (u16)DK_AI_TOGGLE},   // word 0: a debug key
         {"f9", 3, 0}, {"shift+f9", 3, SDL_KMOD_SHIFT}, {"ctrl+f9", 3, SDL_KMOD_CTRL},   // word 3: an F9 key event
+        {"f2", 4, 0}, {"shift+f2", 4, SDL_KMOD_SHIFT}, {"ctrl+f2", 4, SDL_KMOD_CTRL},   // word 4: an F2 key event
     };
     std::string s = env;
     size_t pos = 0;
@@ -313,17 +352,17 @@ const std::vector<ScriptedPress>& script() {
 }
 }  // namespace
 
-// the scripted F9 presses that are due, as key events (called by the window's event loop)
+// the scripted F9 / F2 presses that are due, as key events (called by the window's event loop)
 void script_keys() {
     static size_t next = 0;   // (the presses in script order: their times increase)
     if (!input_clock_start.load()) return;
     const double now = (time_usec() - input_clock_start.load()) / 1e6;
     const std::vector<ScriptedPress>& s = script();
     for (; next < s.size() && now >= s[next].t; next++) {
-        if (s[next].word != 3) continue;
+        if (s[next].word != 3 && s[next].word != 4) continue;
         SDL_Event e{};
         e.type = SDL_EVENT_KEY_DOWN;
-        e.key.key = SDLK_F9;
+        e.key.key = s[next].word == 3 ? SDLK_F9 : SDLK_F2;
         e.key.mod = s[next].bit;
         e.key.down = true;
         SDL_PushEvent(&e);
@@ -402,7 +441,7 @@ PadState pad_state() {
         }
     }
     for (auto& e : script())
-        if (e.word != 0 && now >= e.t && now < e.t + e.dur) {
+        if ((e.word == 1 || e.word == 2) && now >= e.t && now < e.t + e.dur) {   // (words 3/4: key events)
             if (e.word == 1) p.digital1 |= e.bit;
             else p.digital2 |= e.bit;
             // full pressure too: the game reads analog values (the throttle is the pressure of cross)

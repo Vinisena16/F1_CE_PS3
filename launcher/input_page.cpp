@@ -12,6 +12,7 @@
 
 #include "../runtime/input_config.h"
 #include "ini.h"
+#include "options.h"
 #include "ui.h"
 
 namespace input {
@@ -170,7 +171,7 @@ int keyboard_rows(int first) {
     ui::header_widget("TV camera tuning (Onboard TV camera: tune)");
     for (int c = TUNE_UP; c <= TUNE_PRINT; c++) key_row(c);
     ui::header_widget("Other");
-    key_row(AI_TOGGLE);
+    if (opts::dev_mode()) key_row(AI_TOGGLE);   // (F1CE_AI_DRIVE: a Developer Tools option)
     if (row("Reset keyboard", "Defaults", false, "All keys back to the defaults (arrows, Z/X/A/S, Q/W, 1/2...).").activated) {
         g_cfg.set_defaults_keyboard();
         g_kb_saved = true;
