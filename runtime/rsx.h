@@ -11,6 +11,22 @@ extern u64 g_last_frame_draws;   // draws of the frame shown last
 float res_scale_x();
 float res_scale_y();
 bool res_scaled();
+// Render settings changed while the game runs (the game's Display Settings menu, hle_settings.cpp). The requests take
+// launcher values: res_request an F1CE_SCALE value ("" = 1280x720; not in a PS3 video mode, res_changeable), the
+// shadow / reflection map sizes F1CE_SHADOW_RES / F1CE_CUBE_RES values (null = the internal resolution's). The
+// renderer takes them at the end of a frame: settings_apply() returns what changed (CHANGED_*), and it then rebuilds
+// the render targets whose scale changed, its multisampled images, or its textures.
+bool res_changeable();
+std::string res_value();
+bool res_request(const std::string& value);
+void shadow_res_request(const char* value);
+void cube_res_request(const char* value);
+void msaa_request(int samples);   // 1 = off
+void tex_res_request(int drop);   // F1CE_TEX_RES: largest levels left out
+int msaa_setting();               // what the renderer draws with (1 = off)
+int tex_res_setting();
+enum : u32 { CHANGED_TARGETS = 1, CHANGED_MSAA = 2, CHANGED_TEXTURES = 4 };
+u32 settings_apply();
 float target_scale_x(u32 w, u32 h);    // of a local render target of that guest size (shadow maps: F1CE_SHADOW_RES)
 float target_scale_y(u32 w, u32 h);
 void video_mode(u8* id, u8* aspect);   // what cellVideoOutGetState reports

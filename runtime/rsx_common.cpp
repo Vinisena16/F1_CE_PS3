@@ -1302,7 +1302,7 @@ u64 evict_cutoff_frame() {
 }
 
 u32 tex_levels_dropped(u32 w, u32 h, u32 levels, u32 fmt, bool main_mem) {
-    static const u32 want = getenv("F1CE_TEX_RES") ? (u32)std::clamp(atoi(getenv("F1CE_TEX_RES")), 0, 4) : 0;
+    const u32 want = (u32)tex_res_setting();
     if (!want || levels < 2 || main_mem || (fmt & 0x60)) return 0;
     u32 d = 0;
     while (d < want && levels - d > 1 && (std::min(w, h) >> (d + 1)) >= 32) d++;

@@ -561,16 +561,12 @@ Surface* get_surface(u32 offset, u32 w, u32 h, u32 fmt) {
     return &s;
 }
 
+// F1CE_MSAA (1 = off; F1CE_NO_MSAA: the same), changeable in the game (msaa_setting), at most what the device supports
 VkSampleCountFlagBits msaa_samples() {
-    static const VkSampleCountFlagBits v = [] {
-        const char* e = getenv("F1CE_MSAA");
-        int x = e ? atoi(e) : 4;
-        if (x != 2 && x != 4 && x != 8 && x != 16) x = 4;
-        VkSampleCountFlags have = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
-        while (x > 1 && !(have & (VkSampleCountFlags)x)) x >>= 1;
-        return (VkSampleCountFlagBits)x;
-    }();
-    return v;
+    int x = msaa_setting();
+    const VkSampleCountFlags have = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
+    while (x > 1 && !(have & (VkSampleCountFlags)x)) x >>= 1;
+    return (VkSampleCountFlagBits)x;
 }
 
 void ensure_ms(Surface* s) {
@@ -766,9 +762,8 @@ Surface* bind_target() {
         depth = g_cur_depth->tex;
     }
     s->attached_depth = depth;
-    // F1CE_MSAA=1: antialiasing off (the launcher's "Off"); F1CE_NO_MSAA: the same, debug name
-    static const bool no_msaa = getenv("F1CE_NO_MSAA") || (getenv("F1CE_MSAA") && atoi(getenv("F1CE_MSAA")) == 1);
-    s->ms_active = !main && ((fmt >> 12) & 0xF) && !no_msaa;
+    // MSAA off (F1CE_MSAA=1, the launcher's "Off"): drawn straight into the target
+    s->ms_active = !main && ((fmt >> 12) & 0xF) && msaa_samples() > 1;
     if (s->ms_active) ensure_ms(s);
     if (s->ms_color) {   // (what resolve_ms writes: resolve_for looks only at images marked here)
         s->tex->ms_target = true;
@@ -1555,6 +1550,88 @@ void evict_textures() {
         it = g_depths.erase(it);
     }
     if (n) LOG_I("rsx: released %u render targets unused since frame %llu (%.0f MB)", n, (unsigned long long)cutoff, bytes / 1048576.0);
+}
+
+// A render-target scale changed (settings_apply: internal resolution, shadow / reflection map size): each colour target
+// whose scale is no longer the one get_surface would give it is made again at the new scale with its picture copied
+// over (scaled). The game draws some targets once (at a track's load) and samples them for the whole session:
+// released, they came back cleared (dark grandstand windows at Silverstone). Its multisampled images are resolved and
+// released (ensure_ms makes them again). Depth buffers are released and made again cleared when next used (the game
+// clears and draws them every frame). Main-memory targets stay at scale 1.
+void drop_rescaled_targets() {
+    end_pass("resolution");
+    resolve_all_ms();
+    u32 n = 0, nd = 0;
+    auto drop = [&](Img*& im) { if (im) { destroy_image(im); im = nullptr; } };
+    auto rescaled = [](u32 w, u32 h, float sx, float sy) { return sx != target_scale_x(w, h) || sy != target_scale_y(w, h); };
+    auto rescale = [&](Surface& s) {
+        drop(s.ms_color);
+        drop(s.ms_depth);
+        s.ms_active = s.ms_dirty = false;
+        s.attached_depth = nullptr;
+        const s32 ow = (s32)scaled(s.width, s.scale_x), oh = (s32)scaled(s.height, s.scale_y);
+        s.scale_x = target_scale_x(s.width, s.height);
+        s.scale_y = target_scale_y(s.width, s.height);
+        Img* old = s.tex;
+        s.tex = make_image(scaled(s.width, s.scale_x), scaled(s.height, s.scale_y), 1, COLOR_FMT, SURF_USAGE);
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {ow, oh, 1};
+        b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.dstOffsets[1] = {(s32)scaled(s.width, s.scale_x), (s32)scaled(s.height, s.scale_y), 1};
+        vkCmdBlitImage(g_cb, old->img, VK_IMAGE_LAYOUT_GENERAL, s.tex->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
+        destroy_image(old);
+        n++;
+    };
+    for (auto& [k, s] : g_surfaces)
+        if (s.tex && !s.main_ea && !(k & MAIN_SURFACE_KEY) && rescaled(s.width, s.height, s.scale_x, s.scale_y)) rescale(s);
+    for (auto& [k, s] : g_surface_spares)
+        if (s.tex && !s.main_ea && !(s.offset & MAIN_SURFACE_KEY) && rescaled(s.width, s.height, s.scale_x, s.scale_y)) rescale(s);
+    memory_barrier(g_cb);
+    g_ms_surfaces.erase(std::remove_if(g_ms_surfaces.begin(), g_ms_surfaces.end(), [](u32 off) {
+                            auto it = g_surfaces.find(off);
+                            return it == g_surfaces.end() || !it->second.ms_color;
+                        }), g_ms_surfaces.end());
+    for (auto it = g_depths.begin(); it != g_depths.end();) {
+        DepthSurface& d = it->second;
+        if (!rescaled(d.width, d.height, d.scale_x, d.scale_y)) { ++it; continue; }
+        if (g_cur_depth == &d) g_cur_depth = nullptr;
+        drop(d.tex);
+        nd++;
+        it = g_depths.erase(it);
+    }
+    g_surf_epoch++;
+    LOG_I("rsx: %u render targets rescaled, %u depth buffers released for the new resolution", n, nd);
+}
+// MSAA samples changed: the multisampled images are resolved into their targets and released (ensure_ms makes them again
+// with the new count when the target is drawn antialiased)
+void drop_msaa_images() {
+    end_pass("msaa change");
+    resolve_all_ms();
+    for (u32 off : g_ms_surfaces) {
+        auto it = g_surfaces.find(off);
+        if (it == g_surfaces.end()) continue;
+        Surface& s = it->second;
+        if (s.ms_color) { destroy_image(s.ms_color); s.ms_color = nullptr; }
+        if (s.ms_depth) { destroy_image(s.ms_depth); s.ms_depth = nullptr; }
+        s.ms_active = s.ms_dirty = false;
+    }
+    for (auto& [k, s] : g_surface_spares) {   // (spares keep theirs out of g_ms_surfaces' lookups)
+        if (s.ms_color) { destroy_image(s.ms_color); s.ms_color = nullptr; }
+        if (s.ms_depth) { destroy_image(s.ms_depth); s.ms_depth = nullptr; }
+        s.ms_active = s.ms_dirty = false;
+    }
+    g_ms_surfaces.clear();
+    g_surf_epoch++;
+}
+// texture resolution changed: every cached texture is released and uploaded again when next used
+void drop_textures() {
+    u32 n = 0;
+    for (auto& [k, te] : g_textures)
+        if (te.tex) { destroy_image(te.tex); n++; }
+    g_textures.clear();
+    g_surf_epoch++;
+    LOG_I("rsx: %u textures released for the new texture resolution", n);
 }
 
 // Cube map of texture unit u: see cube_texture in rsx_gl.cpp
@@ -3395,6 +3472,11 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     }
     evict_index_caches(60);
     if (g_frame % 60 == 0) { evict_raw_regions(); evict_textures(); }
+    if (const u32 changed = settings_apply()) {
+        if (changed & CHANGED_MSAA) drop_msaa_images();
+        if (changed & CHANGED_TARGETS) drop_rescaled_targets();
+        if (changed & CHANGED_TEXTURES) drop_textures();
+    }
 }
 
 // "rsx mem:" (see rsx_gl.cpp): image sizes are their real allocations in the 256 MB device-local chunks

@@ -40,6 +40,7 @@ namespace {
     X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer)        \
     X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D)                                             \
     X(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers) X(PFNGLBINDRENDERBUFFERPROC, glBindRenderbuffer)    \
+    X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers) X(PFNGLDELETERENDERBUFFERSPROC, glDeleteRenderbuffers) \
     X(PFNGLRENDERBUFFERSTORAGEPROC, glRenderbufferStorage)                                               \
     X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer)                                       \
     X(PFNGLBLITFRAMEBUFFERPROC, glBlitFramebuffer) X(PFNGLCREATESHADERPROC, glCreateShader)              \
@@ -198,6 +199,21 @@ std::unordered_map<u64, Surface> g_surface_spares;
 u32 g_surf_epoch = 0;
 u32 g_texparam_ver = 0;   // bumped when wrap / filter parameters of any texture are set
 
+// the colour texture of a surface at its scale, attached to a new framebuffer
+void make_surface_tex(Surface& s) {
+    glGenTextures(1, &s.tex);
+    bind_tex2d(s.tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, 0x8C43 /*GL_SRGB8_ALPHA8*/, (GLsizei)(scaled(s.width, s.scale_x)), (GLsizei)(scaled(s.height, s.scale_y)), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    // sampled raw: the TEXTURE_ADDRESS gamma bits decide the decode (in the shader)
+    glTexParameteri(GL_TEXTURE_2D, 0x8A48 /*GL_TEXTURE_SRGB_DECODE_EXT*/, 0x8A4A /*GL_SKIP_DECODE_EXT*/);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if (!s.fbo) glGenFramebuffers(1, &s.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+    g_tgt_valid = false;
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
+}
+
 Surface* get_surface(u32 offset, u32 w, u32 h, u32 fmt) {
     Surface& s = g_surfaces[offset];
     if (s.tex && (s.width != w || s.height != h)) {
@@ -213,17 +229,7 @@ Surface* get_surface(u32 offset, u32 w, u32 h, u32 fmt) {
         s.offset = offset; s.width = w; s.height = h; s.format = fmt;
         s.scale_x = (offset & MAIN_SURFACE_KEY) ? 1 : target_scale_x(w, h);
         s.scale_y = (offset & MAIN_SURFACE_KEY) ? 1 : target_scale_y(w, h);
-        glGenTextures(1, &s.tex);
-        bind_tex2d(s.tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, 0x8C43 /*GL_SRGB8_ALPHA8*/, (GLsizei)(scaled(w, s.scale_x)), (GLsizei)(scaled(h, s.scale_y)), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        // sampled raw: the TEXTURE_ADDRESS gamma bits decide the decode (in the shader)
-        glTexParameteri(GL_TEXTURE_2D, 0x8A48 /*GL_TEXTURE_SRGB_DECODE_EXT*/, 0x8A4A /*GL_SKIP_DECODE_EXT*/);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        if (!s.fbo) glGenFramebuffers(1, &s.fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
-        g_tgt_valid = false;
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
+        make_surface_tex(s);
         LOG_I("rsx: surface %08x %ux%u fmt %x", offset, w, h, fmt);
     }
     s.last_use = g_frame;
@@ -232,16 +238,15 @@ Surface* get_surface(u32 offset, u32 w, u32 h, u32 fmt) {
 
 std::vector<u32> g_ms_surfaces;   // offsets of surfaces with multisampled storage
 // samples of the targets the game renders antialiased (surface format bits 12-15; the RSX uses 4):
-// F1CE_MSAA=2/4/8 (roadmap step 3, more samples smooth the edges further)
+// F1CE_MSAA=2/4/8 (roadmap step 3, more samples smooth the edges further; 1 = off), changeable in the game
+// (msaa_setting), at most what the driver supports
 GLsizei msaa_samples() {
-    static const GLsizei v = [] {
-        const char* e = getenv("F1CE_MSAA");
-        int x = e ? atoi(e) : 4;
-        GLint mx = 4;
-        glGetIntegerv(0x8D57 /*GL_MAX_SAMPLES*/, &mx);
-        return (GLsizei)std::clamp(x == 2 || x == 4 || x == 8 || x == 16 ? x : 4, 1, (int)mx);
+    static const GLint mx = [] {
+        GLint v = 4;
+        glGetIntegerv(0x8D57 /*GL_MAX_SAMPLES*/, &v);
+        return v;
     }();
-    return v;
+    return (GLsizei)std::clamp(msaa_setting(), 1, (int)mx);
 }
 
 GLuint ensure_ms(Surface* s) {
@@ -318,6 +323,64 @@ DepthSurface* get_depth(u32 offset, u32 w, u32 h) {
         LOG_I("rsx: depth surface %08x %ux%u", offset, w, h);
     }
     return &d;
+}
+
+// The internal resolution changed (res_apply): see drop_rescaled_targets in rsx_vk.cpp. The framebuffers go with their
+// surfaces (new ones are made), so no framebuffer keeps a deleted depth texture whose name a new one could reuse.
+void drop_rescaled_targets() {
+    u32 n = 0, nd = 0;
+    auto rescaled = [](u32 w, u32 h, float sx, float sy) { return sx != target_scale_x(w, h) || sy != target_scale_y(w, h); };
+    // A colour target is made again at its new scale with its picture copied over (scaled): the game draws some targets
+    // once (at a track's load) and samples them for the whole session; released, they came back uninitialised (noise
+    // on the grandstand windows at Silverstone). Its multisampled storage is resolved first and released (ensure_ms
+    // makes it again), and it gets a new framebuffer, so none keeps a deleted depth texture whose name a new one could
+    // reuse.
+    auto rescale = [&](Surface& s) {
+        resolve_ms(s);
+        if (s.ms_fbo) glDeleteFramebuffers(1, &s.ms_fbo);
+        if (s.ms_color) glDeleteRenderbuffers(1, &s.ms_color);
+        if (s.ms_depth) glDeleteRenderbuffers(1, &s.ms_depth);
+        s.ms_fbo = s.ms_color = s.ms_depth = 0;
+        s.ms_w = s.ms_h = 0;
+        s.ms_active = s.ms_dirty = false;
+        GLuint old_tex = s.tex, old_fbo = s.fbo;
+        const GLint ow = (GLint)scaled(s.width, s.scale_x), oh = (GLint)scaled(s.height, s.scale_y);
+        s.scale_x = target_scale_x(s.width, s.height);
+        s.scale_y = target_scale_y(s.width, s.height);
+        s.fbo = 0;
+        s.attached_depth = 0;
+        make_surface_tex(s);
+        srgb_write(false);
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, old_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
+        glBlitFramebuffer(0, 0, ow, oh, 0, 0, (GLint)scaled(s.width, s.scale_x), (GLint)scaled(s.height, s.scale_y),
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        delete_tex(&old_tex);
+        glDeleteFramebuffers(1, &old_fbo);
+        n++;
+    };
+    for (auto& [k, s] : g_surfaces)
+        if (s.tex && !(k & MAIN_SURFACE_KEY) && !s.main_ea && rescaled(s.width, s.height, s.scale_x, s.scale_y)) rescale(s);
+    for (auto& [k, s] : g_surface_spares)
+        if (s.tex && !(s.offset & MAIN_SURFACE_KEY) && !s.main_ea && rescaled(s.width, s.height, s.scale_x, s.scale_y)) rescale(s);
+    g_ms_surfaces.erase(std::remove_if(g_ms_surfaces.begin(), g_ms_surfaces.end(), [](u32 off) {
+                            auto it = g_surfaces.find(off);
+                            return it == g_surfaces.end() || !it->second.ms_fbo;
+                        }), g_ms_surfaces.end());
+    // depth buffers are released (made again, cleared, when next used): the game clears and draws them every frame
+    for (auto it = g_depths.begin(); it != g_depths.end();) {
+        DepthSurface& d = it->second;
+        if (!rescaled(d.width, d.height, d.scale_x, d.scale_y)) { ++it; continue; }
+        if (g_cur_depth == &d) g_cur_depth = nullptr;
+        if (d.tex) delete_tex(&d.tex);
+        nd++;
+        it = g_depths.erase(it);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g_tgt_valid = false;
+    g_surf_epoch++;
+    LOG_I("rsx: %u render targets rescaled, %u depth buffers released for the new resolution", n, nd);
 }
 
 // debug: writes surface `off` to frame_s<off><tag>_<frame>_WxH.argb (top row first, BGRA bytes)
@@ -425,9 +488,8 @@ Surface* bind_target() {
         s->attached_depth = depth;
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) LOG_W("GL: incomplete FBO %08x", s->offset);
     }
-    // F1CE_MSAA=1: antialiasing off (the launcher's "Off"); F1CE_NO_MSAA: the same, debug name
-    static const bool no_msaa = getenv("F1CE_NO_MSAA") || (getenv("F1CE_MSAA") && atoi(getenv("F1CE_MSAA")) == 1);
-    s->ms_active = !main && ((fmt >> 12) & 0xF) && !no_msaa;
+    // MSAA off (F1CE_MSAA=1, the launcher's "Off"; F1CE_NO_MSAA: the same): drawn straight into the target
+    s->ms_active = !main && ((fmt >> 12) & 0xF) && msaa_samples() > 1;
     GLuint fb = s->ms_active ? ensure_ms(s) : s->fbo;
     if (!g_tgt_valid || bound_fbo != fb) glBindFramebuffer(GL_FRAMEBUFFER, fb);
     const bool hud = hud_draw(s->offset, reg(0x0310) & 1, reg(0x0A74) & 1);
@@ -1134,6 +1196,33 @@ void evict_textures() {
         } else ++it;
     }
     if (n) LOG_I("rsx: released %u textures unused since frame %llu", n, (unsigned long long)cutoff);
+}
+// in-game setting changes (settings_apply; see rsx_vk.cpp): MSAA samples - the multisampled storage is resolved and
+// released (ensure_ms makes it again with the new count); texture resolution - every cached texture is released
+void drop_msaa_images() {
+    resolve_all_ms();
+    auto drop = [](Surface& s) {
+        if (s.ms_fbo) glDeleteFramebuffers(1, &s.ms_fbo);
+        if (s.ms_color) glDeleteRenderbuffers(1, &s.ms_color);
+        if (s.ms_depth) glDeleteRenderbuffers(1, &s.ms_depth);
+        s.ms_fbo = s.ms_color = s.ms_depth = 0;
+        s.ms_w = s.ms_h = 0;
+        s.ms_active = s.ms_dirty = false;
+    };
+    for (auto& [k, s] : g_surfaces) drop(s);
+    for (auto& [k, s] : g_surface_spares) drop(s);
+    g_ms_surfaces.clear();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g_tgt_valid = false;
+    g_surf_epoch++;
+}
+void drop_textures() {
+    u32 n = 0;
+    for (auto& [k, te] : g_textures)
+        if (te.tex) { delete_tex(&te.tex); n++; }
+    g_textures.clear();
+    g_surf_epoch++;
+    LOG_I("rsx: %u textures released for the new texture resolution", n);
 }
 
 
@@ -3373,6 +3462,11 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
                                   g_textures.size(), g_surfaces.size(), g_vtx_cache.size(), g_idx_cache.size());
     evict_index_caches(60);
     if (g_frame % 60 == 0) { evict_buffers(); evict_raw_regions(); evict_textures(); }
+    if (const u32 changed = settings_apply()) {
+        if (changed & CHANGED_MSAA) drop_msaa_images();
+        if (changed & CHANGED_TARGETS) drop_rescaled_targets();
+        if (changed & CHANGED_TEXTURES) drop_textures();
+    }
     heap_end_frame(g_heap);
     heap_end_frame(g_iheap);
 }

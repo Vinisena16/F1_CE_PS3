@@ -30,6 +30,10 @@
 //    update 0x4306C4, the animation step 0x431688 and the draw 0x433F00 (3D figures and billboards), and goes past all
 //    three when there is no object: Time Trial and test sessions never load one. F1CE_CROWD=0 makes the three return
 //    at once (the crowd's sound stays). ONLINE.BIN has no crowd loader and never calls these functions.
+// Changeable in the game (the Display Settings graphics preset, hle_settings.cpp): motion blur at once, heat haze for the
+// effects spawned from then on (the next session), car detail distances at once (LOD 0 only: cars already set to one
+// level keep it until the next session).
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 
@@ -41,14 +45,15 @@ bool env_off(const char* name) {
     return e && atoi(e) == 0;
 }
 const bool g_no_postfx = env_off("F1CE_POSTFX");
-const bool g_no_motion_blur = g_no_postfx || env_off("F1CE_MOTION_BLUR");
+std::atomic<bool> g_no_motion_blur{g_no_postfx || env_off("F1CE_MOTION_BLUR")};
 const bool g_no_dof = g_no_postfx || env_off("F1CE_DOF");
 const bool g_no_bloom = g_no_postfx || env_off("F1CE_BLOOM");
 const bool g_no_light_rays = g_no_postfx || env_off("F1CE_LIGHT_RAYS");
-const bool g_no_heat_haze = g_no_postfx || env_off("F1CE_HEAT_HAZE");
+std::atomic<bool> g_no_heat_haze{g_no_postfx || env_off("F1CE_HEAT_HAZE")};
 const bool g_no_crowd = env_off("F1CE_CROWD");
 constexpr u32 ENGINE_HEAT = 2;
-const bool g_lod0_only = getenv("F1CE_CAR_LOD") && atof(getenv("F1CE_CAR_LOD")) == 0;   // (not env_off: 0.5 is a scale)
+// F1CE_CAR_LOD: k = distance scale, 0 = LOD 0 only (not env_off: 0.5 is a scale)
+std::atomic<float> g_car_lod{getenv("F1CE_CAR_LOD") ? (float)atof(getenv("F1CE_CAR_LOD")) : 1.0f};
 constexpr u32 LOD0_DIST2 = 0x70E4A8, LOD_DISTS = 0x1000E664;   // 15 m squared; 25 m, 50 m
 constexpr u32 CAR_LOD_COUNT = 0x32A0;
 
@@ -108,7 +113,8 @@ bool crowd_hook(PPUContext&) {
 }
 // 0x3065F0, 0x312900: a car's level of detail (main thread, r3 = the car)
 bool car_lod_hook(PPUContext& c) {
-    if (g_lod0_only) {
+    const float k = g_car_lod.load(std::memory_order_relaxed);
+    if (k <= 0) {
         static bool logged = false;
         if (!logged) { logged = true; LOG_I("car lod: level 0 only"); }
         if (c.cur_fn == 0x3065F0) {
@@ -119,18 +125,23 @@ bool car_lod_hook(PPUContext& c) {
         if (ld32(car + CAR_LOD_COUNT) > 1) st32(car + CAR_LOD_COUNT, 1);
         return false;
     }
-    static bool patched = false;
-    if (patched) return false;
-    patched = true;
-    const float k = getenv("F1CE_CAR_LOD") ? (float)atof(getenv("F1CE_CAR_LOD")) : 1.0f;
-    if (k <= 0 || k == 1) return false;
-    if (ldf(LOD0_DIST2) != 225.0f || ldf(LOD_DISTS) != 25.0f || ldf(LOD_DISTS + 4) != 50.0f) {
-        LOG_W("car lod: unexpected distance table, F1CE_CAR_LOD ignored");
-        return false;
+    // the table is checked once against the original values, then rewritten from them whenever the scale changes
+    static int table = 0;   // 0 unchecked, 1 original, -1 unexpected (left alone)
+    static float applied = 1;
+    if (!table) {
+        table = ldf(LOD0_DIST2) == 225.0f && ldf(LOD_DISTS) == 25.0f && ldf(LOD_DISTS + 4) == 50.0f ? 1 : -1;
+        if (table < 0) LOG_W("car lod: unexpected distance table, F1CE_CAR_LOD ignored");
     }
+    if (table < 0 || k == applied) return false;
+    applied = k;
     stf(LOD0_DIST2, 225.0f * k * k);
     stf(LOD_DISTS, 25.0f * k);
     stf(LOD_DISTS + 4, 50.0f * k);
     LOG_I("car lod: distances %.0f, %.0f, %.0f m", 15.0f * k, 25.0f * k, 50.0f * k);
     return false;
 }
+
+// in-game changes (hle_settings.cpp): launcher values ("0" = off; null = the original)
+void motion_blur_set(const char* v) { g_no_motion_blur = g_no_postfx || (v && atoi(v) == 0); }
+void heat_haze_set(const char* v) { g_no_heat_haze = g_no_postfx || (v && atoi(v) == 0); }
+void car_lod_set(const char* v) { g_car_lod = v ? (float)atof(v) : 1.0f; }

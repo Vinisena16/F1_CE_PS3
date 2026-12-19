@@ -78,6 +78,7 @@ set(RUNTIME_SOURCES
   runtime/hle_quickrace.cpp
   runtime/hle_boot.cpp
   runtime/hle_frontend.cpp
+  runtime/hle_settings.cpp
   runtime/hle_physics.cpp
   runtime/hle_handling.cpp
   runtime/hle_ai.cpp

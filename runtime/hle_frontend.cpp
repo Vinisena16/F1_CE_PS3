@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 
@@ -734,6 +735,182 @@ if gClassTextMenu ~= nil then
   H.patchNavigation(getfenv(gClassTextMenu.updateItemHighlight))
 end
 
+-- Launcher settings in the game's own menus. Options > Display Settings (Options/DisplaySettings.lua, a ClassConfigMenu
+-- titled MEN_DS) gets INTERNAL RESOLUTION, GRAPHICS PRESET and ANTI-ALIASING as its first rows, toggle rows like the
+-- screen's own: left/right call their setGetFunction at once, and leaving the screen asks to keep or revert the changes
+-- (gNavigationButtons setConfirmRevert: hasChanged / revert, row by row). Values go to the host as the launcher's
+-- (hle_settings.cpp): os.getenv("F1CE_GET:<key>") reads one (false: it cannot change in this run, the row is left
+-- out), os.getenv("F1CE_SET:<key>=<value>") applies it and saves it in the launcher's ini. The preset row shows the
+-- preset the current values match (CUSTOM otherwise), so it follows the ANTI-ALIASING row and the other way round.
+-- The screen rebuilds its rows (mMenuObjects, mHelpText) in customActivate (pauseCustomActivate in the race pause
+-- menu, which runs the same script) and then calls onActivate, which the config menus take from gClassConfigMenu and
+-- the pause menu's dialog from gClassPauseMenu.onPauseActivate: the rows are put in there. Their texts go through localised.string like the game's
+-- keys, which answers a string it has no entry for with the string itself: they are given as the text to show, in the
+-- language of game.language() (G.text). The row objects delegate to gClassConfigMenuToggleItem, as the game's
+-- ClassConfigMenuToggleItem() does.
+local G = {}
+G.specs = {
+  {key = "F1CE_SCALE",
+   title = {en = "INTERNAL RESOLUTION", de = "INTERNE AUFLOESUNG", fr = "RESOLUTION INTERNE", it = "RISOLUZIONE INTERNA",
+            es = "RESOLUCION INTERNA", fi = "SISAINEN RESOLUUTIO", pt = "RESOLUCAO INTERNA"},
+   help = {en = "The resolution the game renders at. 1280x720 is the original.",
+           de = "Die Aufloesung, in der das Spiel rendert. 1280x720 ist das Original.",
+           fr = "La resolution de rendu du jeu. 1280x720 est l'originale.",
+           it = "La risoluzione a cui il gioco viene renderizzato. 1280x720 e' l'originale.",
+           es = "La resolucion a la que se renderiza el juego. 1280x720 es la original.",
+           fi = "Resoluutio, jolla peli piirretaan. 1280x720 on alkuperainen.",
+           pt = "A resolucao em que o jogo e renderizado. 1280x720 e a original."},
+   choices = {{"904x565", "904x565"}, {"1280x720", "1"}, {"1280x800", "1280x800"}, {"1440x900", "1440x900"},
+              {"1920x1080", "1.5"}, {"2560x1080", "2560x1080"}, {"2560x1440", "2"}, {"3440x1440", "3440x1440"},
+              {"3840x2160", "3"}, {"5120x2880", "4"}}},
+  {key = "preset",
+   title = {en = "GRAPHICS PRESET", de = "GRAFIKQUALITAET", fr = "QUALITE GRAPHIQUE", it = "QUALITA GRAFICA",
+            es = "CALIDAD GRAFICA", fi = "GRAFIIKAN LAATU", pt = "QUALIDADE GRAFICA"},
+   help = {en = "Sets anti-aliasing, shadows, reflections, textures, car detail, motion blur and heat haze at once.",
+           de = "Stellt Kantenglaettung, Schatten, Spiegelungen, Texturen, Fahrzeugdetails und Effekte auf einmal ein.",
+           fr = "Regle anticrenelage, ombres, reflets, textures, details des voitures et effets en une fois.",
+           it = "Imposta insieme anti-aliasing, ombre, riflessi, texture, dettaglio delle auto ed effetti.",
+           es = "Ajusta a la vez antialiasing, sombras, reflejos, texturas, detalle de los coches y efectos.",
+           fi = "Asettaa kerralla reunanpehmennyksen, varjot, heijastukset, tekstuurit, autojen tarkkuuden ja efektit.",
+           pt = "Ajusta de uma vez anti-serrilhado, sombras, reflexos, texturas, detalhe dos carros e efeitos."},
+   choices = {{{en = "ORIGINAL", it = "ORIGINALE", fi = "ALKUPERAINEN"}, "original"},
+              {{en = "LOW", de = "NIEDRIG", fr = "BASSE", it = "BASSA", es = "BAJA", fi = "MATALA", pt = "BAIXA"}, "low"},
+              {{en = "MEDIUM", de = "MITTEL", fr = "MOYENNE", it = "MEDIA", es = "MEDIA", fi = "KESKITASO", pt = "MEDIA"},
+               "medium"},
+              {{en = "HIGH", de = "HOCH", fr = "HAUTE", it = "ALTA", es = "ALTA", fi = "KORKEA", pt = "ALTA"}, "high"},
+              {{en = "CUSTOM", de = "EIGENE", fr = "PERSO", it = "PERSONALIZZATA", es = "PERSONALIZADA", fi = "OMA",
+                pt = "PERSONALIZADA"}, "custom"}}},
+  {key = "F1CE_MSAA",
+   title = {en = "ANTI-ALIASING", de = "KANTENGLAETTUNG", fr = "ANTICRENELAGE", es = "ANTIALIASING",
+            fi = "REUNANPEHMENNYS", pt = "ANTI-SERRILHADO"},
+   help = {en = "Smooths the edges of the 3D scene. 4X is the original, off is the lightest on the GPU.",
+           de = "Glaettet die Kanten der 3D-Szene. 4X ist das Original, aus schont die Grafikkarte am meisten.",
+           fr = "Lisse les bords de la scene 3D. 4X est l'original, desactive est le plus leger pour le GPU.",
+           it = "Smussa i bordi della scena 3D. 4X e' l'originale, disattivato e' il piu' leggero per la GPU.",
+           es = "Suaviza los bordes de la escena 3D. 4X es el original, desactivado es lo mas ligero para la GPU.",
+           fi = "Pehmentaa 3D-kuvan reunat. 4X on alkuperainen, pois paalta kuormittaa naytonohjainta vahiten.",
+           pt = "Suaviza as bordas da cena 3D. 4X e o original, desligado e o mais leve para a GPU."},
+   choices = {{"VAR_OFF", "1"}, {"2X", "2"}, {"4X", "4"}, {"8X", "8"}}},   -- (VAR_OFF: the game's own OFF)
+}
+
+-- a text table's entry in the game's language (English when it has none), a plain string as it is
+function G.text(t)
+  if type(t) ~= "table" then
+    return t
+  end
+  local langs = {[1] = "de", [2] = "fr", [3] = "it", [4] = "es", [5] = "fi", [10] = "pt"}
+  local l = langs[game.language()]
+  if l ~= nil and t[l] ~= nil then
+    return t[l]
+  end
+  return t.en
+end
+
+function G.delegate(name)
+  return function(a, b, c, d)
+    return gClassConfigMenuToggleItem[name](a, b, c, d)
+  end
+end
+
+function G.newRow(key)
+  local names = {"onInit", "onActivate", "onDeactivate", "onRender", "configXPositions", "setItemPositionX",
+                 "setPositionX", "setPositionY", "getNameWidth", "getToggleOffset", "getNameHeight", "setWidth",
+                 "getValueWidth", "setState", "addValue", "addValue2P", "revert", "hasChanged"}
+  local row = {}
+  for i = 1, table.getn(names) do
+    row[names[i]] = G.delegate(names[i])
+  end
+  row.setGetFunction = function(v)
+    if v == nil then
+      return os.getenv("F1CE_GET:" .. key)
+    end
+    os.getenv("F1CE_SET:" .. key .. "=" .. v)
+  end
+  return row
+end
+
+-- the choices, with the current value added when it is none of them (a launcher value set by hand)
+function G.mappings(spec)
+  local cur = os.getenv("F1CE_GET:" .. spec.key)
+  local m, found = {}, false
+  for i = 1, table.getn(spec.choices) do
+    local c = spec.choices[i]
+    m[i] = {G.text(c[1]), c[2]}
+    if c[2] == cur then
+      found = true
+    end
+  end
+  if not found then
+    table.insert(m, {cur, cur})
+  end
+  return m
+end
+
+-- rows[menu] holds the menu's row objects by key, and each object as a key (to find them in mMenuObjects)
+function G.addRows(menu)
+  if menu.mMenuTitle ~= "MEN_DS" or type(menu.mMenuObjects) ~= "table" or type(menu.mHelpText) ~= "table" then
+    return
+  end
+  if gClassConfigMenuToggleItem == nil then
+    return
+  end
+  S.rows = S.rows or setmetatable({}, {__mode = "k"})
+  local rows = S.rows[menu]
+  if rows == nil then
+    rows = {}
+    S.rows[menu] = rows
+  end
+  for i = 1, table.getn(menu.mMenuObjects) do
+    if rows[menu.mMenuObjects[i]] then
+      return
+    end
+  end
+  local at = 1
+  for i = 1, table.getn(G.specs) do
+    local spec = G.specs[i]
+    if os.getenv("F1CE_GET:" .. spec.key) then
+      local row = rows[spec.key]
+      if row == nil then
+        row = G.newRow(spec.key)
+        rows[spec.key] = row
+        rows[row] = true
+      end
+      row.mTitle = G.text(spec.title)
+      row.mValueMappings = G.mappings(spec)
+      table.insert(menu.mMenuObjects, at, row)
+      table.insert(menu.mHelpText, at, G.text(spec.help))
+      at = at + 1
+    end
+  end
+end
+
+if gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu) then
+  Q.settingsPatched = tostring(gClassConfigMenu)
+  local onActivate = gClassConfigMenu.onActivate
+  gClassConfigMenu.onActivate = function(self)
+    local ok, err = pcall(G.addRows, self)
+    if not ok then
+      print("F1CE: Display Settings rows failed: " .. tostring(err))
+    end
+    return onActivate(self)
+  end
+  print("F1CE: in-game settings rows installed")
+end
+-- the race pause menu's Display Settings: its dialog sets Menu.onActivate = gClassPauseMenu.onPauseActivate when it
+-- opens (Dialog.onCustomInit), which goes on to gClassTextMenu.onActivate, not gClassConfigMenu's: wrapped before that
+if gClassPauseMenu ~= nil and Q.pausePatched ~= tostring(gClassPauseMenu) then
+  Q.pausePatched = tostring(gClassPauseMenu)
+  local onPauseActivate = gClassPauseMenu.onPauseActivate
+  gClassPauseMenu.onPauseActivate = function(self)
+    local ok, err = pcall(G.addRows, self)
+    if not ok then
+      print("F1CE: pause Display Settings rows failed: " .. tostring(err))
+    end
+    return onPauseActivate(self)
+  end
+  print("F1CE: in-game settings rows installed (pause menu)")
+end
+
 -- "START QUICK RACE" in the launcher (F1CE_QR_START, hle_quickrace.cpp): the game goes from its boot straight into a
 -- Quick Race and waits on the race's Grid setup screen, as after START RACE in the Quick Race menu, without showing
 -- the menus. What the menus would do:
@@ -1023,6 +1200,7 @@ bool lua_os_exit_hook(PPUContext& c) {
 // os.getenv("F1CE_UNLOCK_ALL") and ("F1CE_CLASSIC_RACES") are launcher options; F1CE_QR_*: the launcher's START QUICK RACE (hle_quickrace.cpp,
 // some answer a string: lua_pushstring 0x5898FC, as the original os.getenv does)
 bool quick_start_getenv(const std::string& name, bool& value, std::string& text);   // hle_quickrace.cpp
+bool ingame_setting(const std::string& name, bool& value, std::string& text);   // hle_settings.cpp (F1CE_GET: / F1CE_SET:)
 bool lua_os_getenv_hook(PPUContext& c) {
     static const bool unlock_all = [] {
         const char* e = getenv("F1CE_UNLOCK_ALL");
@@ -1036,16 +1214,16 @@ bool lua_os_getenv_hook(PPUContext& c) {
     const u32 s = (u32)call_code(c, kLuaToString, {L, 1});
     if (!s) return false;
     const std::string name = gstr(s, 64);
-    bool value;
+    bool value = false;
     std::string text;
     if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
     else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
     else if (name == "F1CE_CLASSIC_RACES") value = classic_races;
-    else if (!quick_start_getenv(name, value, text)) return false;
+    else if (!ingame_setting(name, value, text) && !quick_start_getenv(name, value, text)) return false;
     if (!text.empty()) {
-        static std::string last;
-        static u32 ea = 0;   // (the HLE heap has no free: one copy per distinct answer)
-        if (text != last) ea = guest_string(last = text);
+        static std::map<std::string, u32> copies;   // (the HLE heap has no free: one copy per distinct answer)
+        u32& ea = copies[text];
+        if (!ea) ea = guest_string(text);
         call_code(c, kLuaPushString, {L, ea});
         c.r[3] = 1;
         return true;

@@ -25,11 +25,16 @@
 
 namespace {
 const bool g_never = getenv("F1CE_CUBE_SKIP") != nullptr;
-const u64 g_interval = [] {
-    const char* e = getenv("F1CE_CUBE_HZ");
+// F1CE_CUBE_HZ, changeable in the game (cube_hz_set: the Display Settings graphics preset)
+u64 interval_of(const char* e) {
     const int hz = e ? atoi(e) : getenv("F1CE_60FPS") ? 30 : 0;
     return hz > 0 ? (u64)(750000 / hz) : 0;
-}();
+}
+bool split_of(const char* e) {
+    return (getenv("F1CE_CUBE_SPLIT") && atoi(getenv("F1CE_CUBE_SPLIT")) != 0) || (e && !strcmp(e, "half"));
+}
+std::atomic<u64> g_interval{interval_of(getenv("F1CE_CUBE_HZ"))};
+std::atomic<bool> g_split{split_of(getenv("F1CE_CUBE_HZ"))};
 const char* const g_mode = getenv("F1CE_REFLECTIONS");   // unset: live, "static", "0": off
 const bool g_off = g_mode && !strcmp(g_mode, "0");
 const double g_dist = getenv("F1CE_CUBE_DIST") ? atof(getenv("F1CE_CUBE_DIST")) : 0;
@@ -37,6 +42,7 @@ const bool g_static = g_off || (g_mode && !strcmp(g_mode, "static")) ||
                       (getenv("F1CE_CUBE_STATIC") && atoi(getenv("F1CE_CUBE_STATIC")) != 0);
 u64 g_last_render = 0;
 u64 g_last_call = 0, g_scene_start = 0;
+std::atomic<bool> g_restart{false};   // cube_rerender: the static faces are rendered again as at a scene's start
 bool g_skipped = false;   // the last pass was skipped: its fence wait goes too
 u32 g_face_mask = 0x3F;   // faces the last pass rendered (F1CE_CUBE_SPLIT)
 u32 g_renders = 0, g_skips = 0;
@@ -55,9 +61,10 @@ void report(u64 now) {
 bool cube_render_hook(PPUContext&) {
     const u64 now = time_usec();
     report(now);
-    if (now - g_last_call > 1000000) g_scene_start = now;
+    if (now - g_last_call > 1000000 || g_restart.exchange(false)) g_scene_start = now;
     g_last_call = now;
-    g_skipped = g_never || (g_static ? now - g_scene_start > 2000000 : g_interval && now - g_last_render < g_interval);
+    const u64 interval = g_interval.load(std::memory_order_relaxed);
+    g_skipped = g_never || (g_static ? now - g_scene_start > 2000000 : interval && now - g_last_render < interval);
     // The shadow map passes start from the state the faces leave behind: without them the depth function was ALWAYS and
     // shadows flickered on alternate frames at a steady 60 fps (thin ones under a low sun most of all: guardrail at
     // Bahrain turn 1 with Golden Hour). RenderShadowMap now gets LEQUAL whatever ran before (hle_skipfn.cpp, 2026-11-22).
@@ -111,10 +118,8 @@ bool cube_scene_hook(PPUContext& c) {
     if ((u32)c.lr != 0x2F0FB4) return false;
     if (g_off) c.f[2].d = 0.2;
     else if (g_dist > 0 && c.f[2].d > g_dist) c.f[2].d = g_dist;
-    static const bool split = (getenv("F1CE_CUBE_SPLIT") && atoi(getenv("F1CE_CUBE_SPLIT")) != 0) ||
-                              (getenv("F1CE_CUBE_HZ") && !strcmp(getenv("F1CE_CUBE_HZ"), "half"));
     const u32 mask_ea = (u32)c.r[1] + 112;
-    if (split && !g_static && ld64(mask_ea) == 0x3F) {
+    if (g_split.load(std::memory_order_relaxed) && !g_static && ld64(mask_ea) == 0x3F) {
         static u32 half = 0;
         // a scene's first pass renders all six (no old faces yet)
         if (time_usec() - g_scene_start > 500000) {
@@ -124,3 +129,12 @@ bool cube_scene_hook(PPUContext& c) {
     }
     return false;
 }
+
+// in-game change (hle_settings.cpp): an F1CE_CUBE_HZ value (null = the default)
+void cube_hz_set(const char* v) {
+    g_interval = interval_of(v);
+    g_split = split_of(v);
+}
+// a settings change may have released the faces' render targets (internal resolution, reflection map size): static
+// and off reflections, which render their faces only in a scene's first 2 s, render them again
+void cube_rerender() { g_restart = true; }

@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "../runtime/self_decrypt.h"
+#include "graphics_presets.h"
 #include "ini.h"
 
 #ifdef _WIN32
@@ -577,19 +578,8 @@ std::vector<Option> make_options() {
 
 std::vector<Option> g_options;
 
-// graphics presets: values of the PRESET_ENVS options (nullptr: the default choice), in the order of the preset
-// choices, Custom last. Measured on the 1080p grid (2026-11-10): Low/Medium/Original within noise, High ~-9 fps at 60
-const char* const PRESET_ENVS[] = {"F1CE_MSAA",    "F1CE_SHADOW_RES", "F1CE_CUBE_HZ",     "F1CE_CUBE_RES",
-                                   "F1CE_TEX_RES", "F1CE_CAR_LOD",    "F1CE_MOTION_BLUR", "F1CE_HEAT_HAZE"};
-constexpr int PRESET_N = sizeof(PRESET_ENVS) / sizeof(PRESET_ENVS[0]);
-const char* const PRESETS[][PRESET_N] = {
-    {nullptr, "1", nullptr, "1", nullptr, nullptr, nullptr, nullptr},   // Original
-    {"2", "0.5", "15", "0.5", "2", "0.5", "0", "0"},                    // Low
-    {"2", "1", "20", "1", "1", nullptr, nullptr, nullptr},              // Medium
-    {"8", "2", "0", "2", nullptr, "2", nullptr, nullptr},               // High
-};
-constexpr int PRESET_CUSTOM = sizeof(PRESETS) / sizeof(PRESETS[0]);
-const char* const CUSTOM_SECTION = "custom preset";
+// graphics presets: graphics_presets.h (shared with the game's Display Settings menu), in the order of the preset
+// choices, Custom last
 
 const char* value(const Option& o) { return o.kind == CHOICE ? o.choices[o.sel].value : nullptr; }
 bool same(const char* a, const char* b) { return a && b ? !strcmp(a, b) : a == b; }

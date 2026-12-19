@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 #include "kernel.h"
 #include "rsx.h"
@@ -18,45 +20,131 @@ void sub_003FB310(PPUContext& __restrict c);
 namespace rsx {
 namespace {
 struct Format { float x = 1, y = 1; u8 lines = 0; bool narrow = false; };
+Format parse_format(const char* e) {
+    Format f;
+    int a = 0, b = 0;
+    if (!e || !*e) return f;
+    if (strchr(e, 'p')) {   // 480p, 576p, 480p:4x3, 576p:4x3
+        f.lines = atoi(e) == 576 ? 2 : 1;
+        f.narrow = strstr(e, ":4x3") != nullptr;
+    } else if (sscanf(e, "%dx%d", &a, &b) == 2 && a > 0 && b > 0) {
+        f.x = std::clamp(a / 1280.0f, 0.5f, 4.0f);
+        f.y = std::clamp(b / 720.0f, 0.5f, 4.0f);
+    } else {
+        f.x = f.y = std::clamp((float)atof(e), 1.0f, 4.0f);
+    }
+    return f;
+}
+// the format the game started with: the PS3 modes stay for the whole run (the game laid out its buffers for them)
 const Format& format() {
-    static const Format v = [] {
-        Format f;
-        const char* e = getenv("F1CE_SCALE");
-        int a = 0, b = 0;
-        if (!e) return f;
-        if (strchr(e, 'p')) {   // 480p, 576p, 480p:4x3, 576p:4x3
-            f.lines = atoi(e) == 576 ? 2 : 1;
-            f.narrow = strstr(e, ":4x3") != nullptr;
-        } else if (sscanf(e, "%dx%d", &a, &b) == 2 && a > 0 && b > 0) {
-            f.x = std::clamp(a / 1280.0f, 0.5f, 4.0f);
-            f.y = std::clamp(b / 720.0f, 0.5f, 4.0f);
-        } else {
-            f.x = f.y = std::clamp((float)atof(e), 1.0f, 4.0f);
-        }
-        return f;
-    }();
+    static const Format v = parse_format(getenv("F1CE_SCALE"));
     return v;
 }
 u32 g_display[8];   // offsets the game has flipped
-}  // namespace
-
-float res_scale_x() { static const float v = format().x; return v; }
-float res_scale_y() { static const float v = format().y; return v; }
-bool res_scaled() { return res_scale_x() != 1 || res_scale_y() != 1; }
+// Render settings that can change while the game runs (the game's Display Settings menu, hle_settings.cpp): requests
+// are taken by the renderer at the end of a frame (settings_apply), which then rebuilds what depends on them, so one
+// frame is drawn with one set of values throughout:
+//  - the internal resolution (the scaled formats; a PS3 video mode stays), the shadow map and reflection map sizes:
+//    the render targets whose scale changed are released and made again;
+//  - MSAA samples: the multisampled images are resolved and released, and made again with the new count when drawn;
+//  - texture resolution (F1CE_TEX_RES): the texture cache is emptied and textures are uploaded again.
+//
 // The shadow maps (the game's 1024x2048 depth targets, no other target has that size) follow the internal resolution
 // like every target, or with F1CE_SHADOW_RES=<k> are k times their original size whatever it is (0.5 = 512x1024, a
 // lighter GPU load; 2 = 2048x4096, sharper edges). Their depth buffers take the same scale (get_depth).
 // The reflection cube map's faces (the only 256x256 targets in races, and their shared depth buffer) likewise with
 // F1CE_CUBE_RES=<k> (0.5 = 128x128, 2 = 512x512); the cube textures built from them take the faces' size.
-namespace {
-float env_res(const char* name) {
-    return getenv(name) ? std::clamp((float)atof(getenv(name)), 0.25f, 4.0f) : 0;
+float env_res(const char* e) { return e && *e ? std::clamp((float)atof(e), 0.25f, 4.0f) : 0; }
+int env_msaa() {
+    if (getenv("F1CE_NO_MSAA")) return 1;
+    const int x = getenv("F1CE_MSAA") ? atoi(getenv("F1CE_MSAA")) : 4;
+    return x == 1 || x == 2 || x == 4 || x == 8 || x == 16 ? x : 4;
 }
+int env_tex_res() { return getenv("F1CE_TEX_RES") ? std::clamp(atoi(getenv("F1CE_TEX_RES")), 0, 4) : 0; }
+struct Settings {
+    float x, y;            // internal resolution scale
+    float shadow, cube;    // fixed target scales (0: the internal resolution's)
+    int msaa, tex_res;
+};
+std::mutex g_settings_lock;
+Settings g_want{format().x, format().y, env_res(getenv("F1CE_SHADOW_RES")), env_res(getenv("F1CE_CUBE_RES")), env_msaa(),
+                env_tex_res()};
+// what the renderer draws with (written by it only)
+std::atomic<float> g_cur_x{g_want.x}, g_cur_y{g_want.y}, g_cur_shadow{g_want.shadow}, g_cur_cube{g_want.cube};
+std::atomic<int> g_cur_msaa{g_want.msaa}, g_cur_tex_res{g_want.tex_res};
+std::string g_value = getenv("F1CE_SCALE") ? getenv("F1CE_SCALE") : "";
 float fixed_scale(u32 w, u32 h) {
-    static const float shadow = env_res("F1CE_SHADOW_RES"), cube = env_res("F1CE_CUBE_RES");
-    return w == 1024 && h == 2048 ? shadow : w == 256 && h == 256 ? cube : 0;
+    return w == 1024 && h == 2048 ? g_cur_shadow.load(std::memory_order_relaxed)
+         : w == 256 && h == 256   ? g_cur_cube.load(std::memory_order_relaxed)
+                                  : 0;
 }
 }  // namespace
+
+float res_scale_x() { return g_cur_x.load(std::memory_order_relaxed); }
+float res_scale_y() { return g_cur_y.load(std::memory_order_relaxed); }
+bool res_scaled() { return res_scale_x() != 1 || res_scale_y() != 1; }
+bool res_changeable() { return !format().lines; }
+std::string res_value() {
+    std::lock_guard<std::mutex> lk(g_settings_lock);
+    return g_value;
+}
+bool res_request(const std::string& value) {
+    if (!res_changeable()) return false;
+    const Format f = parse_format(value.c_str());
+    if (f.lines) return false;
+    std::lock_guard<std::mutex> lk(g_settings_lock);
+    g_value = value;
+    g_want.x = f.x;
+    g_want.y = f.y;
+    LOG_I("settings: internal resolution %s (scale %.3g x %.3g) requested", value.empty() ? "1280x720" : value.c_str(), f.x, f.y);
+    return true;
+}
+void shadow_res_request(const char* value) {
+    std::lock_guard<std::mutex> lk(g_settings_lock);
+    g_want.shadow = env_res(value);
+}
+void cube_res_request(const char* value) {
+    std::lock_guard<std::mutex> lk(g_settings_lock);
+    g_want.cube = env_res(value);
+}
+void msaa_request(int samples) {
+    std::lock_guard<std::mutex> lk(g_settings_lock);
+    g_want.msaa = samples == 1 || samples == 2 || samples == 4 || samples == 8 || samples == 16 ? samples : 4;
+}
+void tex_res_request(int drop) {
+    std::lock_guard<std::mutex> lk(g_settings_lock);
+    g_want.tex_res = std::clamp(drop, 0, 4);
+}
+int msaa_setting() { return g_cur_msaa.load(std::memory_order_relaxed); }
+int tex_res_setting() { return g_cur_tex_res.load(std::memory_order_relaxed); }
+u32 settings_apply() {
+    Settings w;
+    {
+        std::lock_guard<std::mutex> lk(g_settings_lock);
+        w = g_want;
+    }
+    u32 changed = 0;
+    if (w.x != g_cur_x.load() || w.y != g_cur_y.load() || w.shadow != g_cur_shadow.load() || w.cube != g_cur_cube.load()) {
+        changed |= CHANGED_TARGETS;
+        g_cur_x = w.x;
+        g_cur_y = w.y;
+        g_cur_shadow = w.shadow;
+        g_cur_cube = w.cube;
+        LOG_I("settings: internal resolution %ux%u (scale %.3g x %.3g), shadow maps x%g, reflection map x%g (0: internal)",
+              (u32)std::lround(1280 * w.x), (u32)std::lround(720 * w.y), w.x, w.y, w.shadow, w.cube);
+    }
+    if (w.msaa != g_cur_msaa.load()) {
+        changed |= CHANGED_MSAA;
+        g_cur_msaa = w.msaa;
+        LOG_I("settings: MSAA %dx", w.msaa);
+    }
+    if (w.tex_res != g_cur_tex_res.load()) {
+        changed |= CHANGED_TEXTURES;
+        g_cur_tex_res = w.tex_res;
+        LOG_I("settings: textures without their %d largest levels", w.tex_res);
+    }
+    return changed;
+}
 float target_scale_x(u32 w, u32 h) { const float k = fixed_scale(w, h); return k ? k : res_scale_x(); }
 float target_scale_y(u32 w, u32 h) { const float k = fixed_scale(w, h); return k ? k : res_scale_y(); }
 void video_mode(u8* id, u8* aspect) {
@@ -72,7 +160,10 @@ std::atomic<bool> g_wide{false};
 bool wide_frame() { return g_wide.load(std::memory_order_relaxed); }
 void note_frame_scene(u64 draws) {
     static int quiet = 0;
-    if (res_scale_x() == res_scale_y()) return;
+    if (res_scale_x() == res_scale_y()) {   // (no wide format, or no longer one)
+        g_wide = false;
+        return;
+    }
     const bool scene = g_cameras.exchange(0) > 0 || draws >= 800;
     quiet = scene ? 0 : quiet + 1;
     if (scene != g_wide.load(std::memory_order_relaxed) && (scene || quiet >= 15)) {
