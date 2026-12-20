@@ -233,6 +233,25 @@ thread ms/frame at the 60 fps cap (`ppu main` cores x 16.7), 4-CPU fps in altern
 the main thread's own physics, fns 0x115A24 / 0x11D66C / 0x11C150). **Risk:** medium-high, contained by the verifier
 and the generation flag.
 
+**Done 2026-12-20 (uncommitted, tools/recomp.py; `F1CE_RECOMP_ABI=0` = the old output, verified byte-identical).**
+Differs from the plan in one point: returns still store the preserved registers the function uses (plus r1-r4, v2),
+because callers with the full sync (indirect calls, calls of hooks/stubs/probe functions, the runtime) reload everything
+after the call, and a callee's mid-function full sync (a probe, an HLE call) would otherwise leak its own values back.
+Direct calls of translated functions without hook/probe (`call_target`, marked `/*abi*/`): store r1, r2, r3-r12, v2-v13
+used; reload r3, r4, v2. Everything else keeps the full sync (indirect calls too: a hooked function such as
+`surface_alloc` 0x4EEADC/0x4EEC20 reads the caller's r31 and writes its r30). `NON_ABI` is empty.
+Checks: `F1CE_RECOMP_ABI_CHECK=1` poisons the caller's preserved GPR slots before / volatile GPR locals and CTR after each
+ABI call, and statically lists volatile GPR/CR reads after a call before a write (0 after fixing the scan's own false
+positives: mtcrf, unconditional traps). The 14 probes that read r14-r31/v31 sit in functions that use those registers.
+Poison build and normal build: San Marino 150 s, Monaco heavy rain, Silverstone replay + director, menus through Single
+Player / profile, all 30 fps: no faults, 30.0 fps. f1ce_online regenerated, boots to its menus. Compat build rebuilt,
+smoke-tested. Not tested: Time Trial (not scriptable), pit stop, career race, LAN race, Linux build, the Deck.
+Results: `callsync_stats.py` 45.9 -> 14.2 context accesses per call site (GPR 9.7 stores + 3.1 loads); exe 63.8 -> 53.3 MB.
+PPU main at the 60 fps cap 0.365 -> 0.33 cores (-10%), 4 CPUs 0.383 -> 0.343 cores, but **4-CPU fps unchanged**
+(48.6 vs 48.5 over 4 rounds; p99 / 1% low / frames > 40 ms the same): at 4 CPUs the main thread is not the limit (renderer
+draw calls ~9.7 ms, SPU workers 1.9 cores). Race-start burst frame ~equal (85/84 vs 90/83 ms at 60 fps). Further cut
+possible: store only argument registers live at the call (most of the 9.7 stores).
+
 ### W6. PPU recompiler: floating-point registers as locals
 
 `localize()` handles GPRs, CR, VRs and CTR, not FPRs: 147,147 `c.f[n]` references stay context accesses (physics:

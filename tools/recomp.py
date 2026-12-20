@@ -118,10 +118,74 @@ CTX_SAFE = {"cr_cmp", "cr_cmp_s", "cr_fcmp", "cr_fp_rc", "cr6_vec", "ppu_get_cr"
             "ppu_get_xer", "ppu_set_xer", "mtvscr", "mfvscr", "ppu_lwarx", "ppu_ldarx", "ppu_stwcx", "ppu_stdcx"}
 CR_WHOLE = re.compile(r"\b(ppu_get_cr|ppu_set_cr|ppu_mcrfs|ppu_stwcx|ppu_stdcx)\(c[,)]")
 CALL_STMT = re.compile(r"\b([A-Za-z_]\w*)\(c(\)|, [^;]*?\))\s*;")
-CTX_CALL = re.compile(r"(@S )?\b([A-Za-z_]\w*)\(c[,)]")
+CTX_CALL = re.compile(r"(@SA? )?\b([A-Za-z_]\w*)\(c[,)]")
 GPR = re.compile(r"c\.r\[(\d+)\]")
 CRB = re.compile(r"c\.cr\[(\d+)\]")
 VR = re.compile(r"c\.v\[(\d+)\]")
+
+# Calls by the PPU ABI (F1CE_RECOMP_ABI=0: every call syncs everything, as above). A direct call of a translated function
+# (call_target, marked ABI_MARK) writes back only what the callee may read: r1, r2, the argument registers r3-r12 and
+# v2-v13; afterwards only the results r3, r4 and v2 are read again. The caller keeps its locals of the registers a callee
+# preserves (r14-r31, CR fields 2-4, v20-v31; r13 is never written) and the compiled code never reads the volatile ones
+# (r0, r5-r12, CR fields 0/1/5-7, CTR, the other vectors) after a call without writing them first. A return writes back
+# the results, r1, r2 and the preserved registers the function uses: callers that sync everything (indirect calls, calls
+# of hooks and stubs, the runtime) read them all again, and the epilogue has restored them by then. Everything that may
+# read or write other registers keeps the full sync: calls of import stubs (HLE), of functions with a hook or a probe and
+# of NON_ABI, indirect calls, tail jumps and fall-throughs into the next function (shared code may continue with the
+# caller's registers), probes, system calls, traps, the job wait spin.
+# F1CE_RECOMP_ABI_CHECK=1 (test builds): before each ABI call the context slots of the caller's preserved GPRs get a poison
+# value, and after it the caller's volatile GPR locals and CTR, so code that reads one across a call instead of a value it
+# set uses 0xDEADBExx (an address fault there names it); the generator also lists call sites whose next instructions read
+# a volatile register or CR bit before writing it (recomp_report.txt).
+ABI = LOCAL_REGS and os.environ.get("F1CE_RECOMP_ABI", "1") != "0"
+ABI_CHECK = ABI and os.environ.get("F1CE_RECOMP_ABI_CHECK") == "1"
+ABI_MARK = " /*abi*/"
+ABI_STMT = re.compile(r"\b([A-Za-z_]\w*\(c\));" + re.escape(ABI_MARK))
+NON_ABI = set()   # translated functions called with the full sync (found by the checks above)
+ABI_ARG_GPRS, ABI_RES_GPRS = set(range(1, 13)), {3, 4}
+ABI_RET_GPRS = {1, 2, 3, 4} | set(range(13, 32))
+ABI_ARG_VRS, ABI_RES_VRS, ABI_RET_VRS = set(range(2, 14)), {2}, {2} | set(range(20, 32))
+ABI_KEPT_CRS = set(range(8, 20))
+VOLATILE_GPRS, VOLATILE_CRS = {0} | set(range(5, 13)), set(range(0, 8)) | set(range(20, 32))
+POISON = "0xDEADBEEFDEADBE00ull"
+CR_OUT = re.compile(r"\b(?:cr_cmp|cr_cmp_s|cr_fcmp|cr6_vec|cr_fp_rc)\(((?:c\.cr\[\d+\], ){3}c\.cr\[\d+\])")
+ASSIGN = re.compile(r"\bc\.(r|cr)\[(\d+)\] = (?!=)")
+
+
+def abi_scan(name, lines, report):
+    """ABI_CHECK: call sites whose following instructions (up to a label, branch or the next call) read a volatile GPR
+    or CR bit before writing it: a callee that returns something there, or a caller that assumes the callee left it."""
+    for i, line in enumerate(lines):
+        m = ABI_STMT.search(line)
+        if not m:
+            continue
+        written = set()
+        for nxt in [line[m.end():]] + lines[i + 1:i + 40]:
+            if nxt.lstrip().startswith("L_"):
+                break
+            calls = [cm for cm in CTX_CALL.finditer(nxt) if cm[2] not in CTX_SAFE]
+            if calls:   # (up to the next call: what it reads is its own business)
+                nxt = nxt[:calls[0].start()]
+            for st in nxt.split(";"):
+                # assignment targets and the four bits a CR field helper gets first are written; the rest is read
+                outs = {(k, int(n)) for k, n in ASSIGN.findall(st)}
+                src = ASSIGN.sub("", st)
+                if "ppu_set_cr(c" in st or "ppu_mcrfs(c" in st or "ppu_stwcx(c" in st or "ppu_stdcx(c" in st:
+                    outs |= {("cr", n) for n in range(32)}   # (mtcrf & co.: the fields they write, or more)
+                if "ppu_trap_cond(31," in st:   # (an unconditional trap: its operands do not matter)
+                    src = ""
+                h = CR_OUT.search(src)
+                if h:
+                    outs |= {("cr", int(n)) for n in CRB.findall(h[1])}
+                    src = src.replace(h[1], "")
+                for kind, rx, vol in (("r", GPR, VOLATILE_GPRS), ("cr", CRB, VOLATILE_CRS)):
+                    for n in map(int, rx.findall(src)):
+                        if (kind, n) not in written and n in vol:
+                            report.append(f"{name}: {m[1]} then {kind}{n} read: {nxt.strip()[:100]}")
+                            written.add((kind, n))
+                written |= outs
+            if calls or "goto " in nxt or "return" in nxt or "switch" in nxt:   # (the end of the block)
+                break
 
 
 def cr_field(f):
@@ -143,20 +207,25 @@ def cr_helpers(line):
     return re.sub(r"\bppu_mcrf\(c, (\d), (\d)\);", mcrf, line)
 
 
-def localize(name, lines):
+def localize(name, lines, report=None):
     """Body lines with c.r[n], c.cr[n], c.v[n] and c.ctr as locals, synced as above; returns (entry line, body lines)."""
     lines = [cr_helpers(line) for line in lines]
+    if ABI_CHECK and report is not None:
+        abi_scan(name, lines, report)
     gprs = sorted({int(n) for line in lines for n in GPR.findall(line)})
     crs = sorted({int(n) for line in lines for n in CRB.findall(line)})
     vrs = sorted({int(n) for line in lines for n in VR.findall(line)}) if LOCAL_VMX else []
     ctr = any("c.ctr" in line for line in lines)
     if not gprs and not crs and not vrs and not ctr:
-        return None, lines
+        return None, [line.replace(ABI_MARK, "") for line in lines]
     out = []
     for line in lines:
+        abi = []   # (ABI calls stand aside while the other calls get the full sync)
+        line = ABI_STMT.sub(lambda m: abi.append(m[1]) or f"@A{len(abi) - 1}@", line)
         line = CALL_STMT.sub(lambda m: m[0] if m[1] in CTX_SAFE else f"@S {m[0]} @L", line)
+        line = re.sub(r"@A(\d+)@", lambda m: f"@SA {abi[int(m[1])]}; @LA", line)
         line = line.replace("PPU_SPIN();", "@S PPU_SPIN(); @L")
-        line = re.sub(r"\breturn;", "{ @S return; }", line)
+        line = re.sub(r"\breturn;", "{ @R return; }", line)
         for m in CTX_CALL.finditer(line):
             if m[2] not in CTX_SAFE and not m[1]:
                 raise SystemExit(f"localize: {name}: call not synced: {line.strip()}")
@@ -172,8 +241,23 @@ def localize(name, lines):
                      [f"c.v[{n}] = v{n};" for n in vrs] + (["c.ctr = ctr_;"] if ctr else []))
     load = " ".join([f"r{n} = c.r[{n}];" for n in gprs] + ([cr_load] if crs else []) +
                     [f"v{n} = c.v[{n}];" for n in vrs] + (["ctr_ = c.ctr;"] if ctr else []))
-    out = [line.replace("@S", store).replace("@L", load).replace("@C", cr_store).replace("@c", cr_load) for line in out]
-    out.append(f"\t{store}")   # (falling off the end)
+    if ABI:
+        abi_store = " ".join([f"c.r[{n}] = r{n};" for n in gprs if n in ABI_ARG_GPRS] +
+                             [f"c.v[{n}] = v{n};" for n in vrs if n in ABI_ARG_VRS])
+        abi_load = " ".join([f"r{n} = c.r[{n}];" for n in gprs if n in ABI_RES_GPRS] +
+                            [f"v{n} = c.v[{n}];" for n in vrs if n in ABI_RES_VRS])
+        if ABI_CHECK:
+            abi_store += " " + " ".join(f"c.r[{n}] = {POISON} | {n};" for n in gprs if 14 <= n <= 31)
+            abi_load += " " + " ".join([f"r{n} = {POISON} | {n};" for n in gprs if n in VOLATILE_GPRS] +
+                                       ([f"ctr_ = {POISON};"] if ctr else []))
+        ret_store = " ".join([f"c.r[{n}] = r{n};" for n in gprs if n in ABI_RET_GPRS] +
+                             [f"c.cr[{n}] = cr{n};" for n in crs if n in ABI_KEPT_CRS] +
+                             [f"c.v[{n}] = v{n};" for n in vrs if n in ABI_RET_VRS])
+    else:
+        abi_store, abi_load, ret_store = store, load, store
+    out = [line.replace("@SA", abi_store).replace("@LA", abi_load).replace("@R", ret_store).replace("@S", store)
+           .replace("@L", load).replace("@C", cr_store).replace("@c", cr_load) for line in out]
+    out.append(f"\t{ret_store}")   # (falling off the end)
     entry = ([f"u64 r{n} = c.r[{n}];" for n in gprs] + [f"u8 cr{n} = c.cr[{n}];" for n in crs] +
              [f"v128 v{n} = c.v[{n}];" for n in vrs] + (["u64 ctr_ = c.ctr;"] if ctr else []))
     return "\t" + " ".join(entry), out
@@ -259,7 +343,8 @@ class FuncGen:
         if name is None:
             self.rc.report["bad call target"].append(f"{t:#x}")
             return f"call_indirect(c, 0x{t:X});"
-        return f"c.lr = 0x{ret_addr:X}; {name}(c); c.cur_fn = 0x{self.start:X};"
+        abi = ABI and t in self.rc.starts and t not in HOOKS and t not in self.rc.probe_funcs and t not in NON_ABI
+        return f"c.lr = 0x{ret_addr:X}; {name}(c);{ABI_MARK if abi else ''} c.cur_fn = 0x{self.start:X};"
 
     def jump(self, t):
         """Unconditional transfer to t (no link)."""
@@ -335,7 +420,7 @@ class FuncGen:
         if tail:
             lines.append(f"\t{tail}")
         if LOCAL_REGS:   # (after the hook: it may change the arguments)
-            entry, lines = localize(self.rc.func_name(self.start), lines)
+            entry, lines = localize(self.rc.func_name(self.start), lines, self.rc.report["abi check"])
             if entry:
                 out.append(entry)
         out += lines
@@ -703,7 +788,7 @@ class Recompiler:
     def __init__(self, elf):
         self.elf = elf
         self.report = {"unsupported": collections.Counter(), "unresolved bctr": [], "bad call target": [],
-                       "bad jump target": [], "split": 0}
+                       "bad jump target": [], "split": 0, "abi check": []}
         funcs, self.stubs = discover(elf)
         self.starts = {s for s, _, _ in funcs}
         self.code_ranges = [(elf.section(i)[0], elf.section(i)[0] + elf.section(i)[2]) for i in CODE_SECTIONS]
@@ -711,6 +796,8 @@ class Recompiler:
         self.find_jump_tables()
         self.split_on_external_branches()
         self.build_bounds()
+        # functions with a probe: called with the full sync (a probe may read what the caller left in any register)
+        self.probe_funcs = {s for s, e in self.bounds if any(s <= p < e for p in PROBES)}
 
     # ---------------------------------------------------------- analysis
     def in_code(self, t):
@@ -924,6 +1011,9 @@ class Recompiler:
                f"bad call targets: {len(self.report['bad call target'])}, bad jump targets: {len(self.report['bad jump target'])}",
                f"unsupported instructions: {dict(self.report['unsupported'])}",
                "", "unresolved bctr sites:"] + self.report["unresolved bctr"][:200]
+        if ABI_CHECK:
+            rep += ["", f"ABI check: {len(self.report['abi check'])} volatile registers read after a call before a write:"]
+            rep += self.report["abi check"]
         (OUT / "recomp_report.txt").write_text("\n".join(rep) + "\n")
         print("\n".join(rep[:5]))
         print(f"wrote {n} chunk files")
