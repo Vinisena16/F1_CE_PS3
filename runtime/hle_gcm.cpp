@@ -1453,6 +1453,11 @@ void wait_reports(u64 frame) {
     calls++;
     const u64 want = frame - 1, t0 = time_usec();
     if (rsx::g_report_oldest.load(std::memory_order_acquire) < want) {
+        // debug (F1CE_ZPASS_TRACE=1): each wait over 2 ms, with what the render thread did meanwhile (the rest of the time
+        // it recorded draws or was in the FIFO front end)
+        static const bool trace = getenv("F1CE_ZPASS_TRACE") != nullptr;
+        const u64 gpu0 = rsx::g_gpu_wait_us.load(std::memory_order_relaxed), swap0 = rsx::g_swap_wait_us.load(std::memory_order_relaxed);
+        const u64 idle0 = rsx::g_fe.t_render_idle, sem0 = rsx::g_fe.t_sem, oldest0 = rsx::g_report_oldest.load(std::memory_order_relaxed);
         rsx::g_report_want.store(want, std::memory_order_seq_cst);
         // (an idle renderer writes them at once instead of at its next 1 ms check)
         if (g_rq_on && g_rq_render_sleeps.load(std::memory_order_seq_cst)) futex_wake_all(&g_rq_head);
@@ -1461,6 +1466,16 @@ void wait_reports(u64 frame) {
         rsx::g_report_want.store(0, std::memory_order_release);
         const u64 dt = time_usec() - t0;
         waits++; total_us += dt; longest = std::max(longest, dt);
+        static int traced = 0;
+        if (trace && dt >= 2000 && traced < 3000) {
+            traced++;
+            LOG_I("zpass wait: %.1f ms at %.2f s, frame %llu wants %llu (oldest %lld) | renderer: GPU %.1f swapchain %.1f idle %.1f "
+                  "semaphores %.1f ms, at flip %llu, frame %llu draws",
+                  dt / 1e3, t0 / 1e6, (unsigned long long)frame, (unsigned long long)want, (long long)oldest0,
+                  (rsx::g_gpu_wait_us.load(std::memory_order_relaxed) - gpu0) / 1e3, (rsx::g_swap_wait_us.load(std::memory_order_relaxed) - swap0) / 1e3,
+                  (rsx::g_fe.t_render_idle - idle0) / 1e3, (rsx::g_fe.t_sem - sem0) / 1e3, (unsigned long long)rsx::g_frames_done.load(),
+                  (unsigned long long)rsx::g_last_frame_draws);
+        }
     }
     if (!window) window = t0;
     if (t0 - window > 10000000) {

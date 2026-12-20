@@ -124,7 +124,8 @@ void check(VkResult r, const char* what) {
 
 // ------------------------------------------------------------------ submissions
 // Every command buffer pair has a serial; the timeline semaphore counts the finished ones.
-constexpr u32 SLOTS = 8, QUERIES = 4096, STAMPS = 4096;
+// A frame takes up to 6 (submissions at pass breaks, the frame, its presentation): begin_slot waits for a slot's last use.
+constexpr u32 SLOTS = 24, QUERIES = 4096, STAMPS = 4096;
 struct Slot {
     VkCommandPool pool = 0;
     VkCommandBuffer cb = 0, ucb = 0;   // draws; uploads, which run first
@@ -132,6 +133,7 @@ struct Slot {
     u32 qused = 0, tused = 0;
     u64 tlabel[STAMPS];                 // what the GPU did from each timestamp to the next (gpu_mark)
     u64 qfirst = 0, serial = 0;        // id of its first query, serial it was submitted with
+    u64 frame = 0;                      // the frame its commands belong to (g_rec_frame)
     bool qread = true, tread = true;
 };
 Slot g_slots[SLOTS];
@@ -139,7 +141,12 @@ u32 g_slot = 0;
 VkSemaphore g_timeline;
 u64 g_serial = 1;      // of the command buffers being recorded
 u64 g_completed = 0;
+u64 g_rec_frame = 0;   // frames submitted with their presentation (g_frame counts at the start of flip)
 VkCommandBuffer g_cb, g_ucb;
+// since the last submission: draws recorded, a report issued; submissions at pass breaks in this frame
+u32 g_sub_draws = 0, g_frame_subs = 0;
+bool g_sub_report = false;
+u64 g_break_subs = 0;   // (perf gpu: line)
 
 // GPU time (perf gpu: lines). A timestamp after all earlier commands at every render pass start and end; the time up to
 // the next one is charged to the label: a pass's target (offset, size, antialiased), GPU_UPLOADS (the upload command buffer,
@@ -169,7 +176,9 @@ void wait_serial(u64 s) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &g_timeline;
     wi.pValues = &s;
+    const u64 t = time_usec();
     check(vkWaitSemaphores(g_dev, &wi, 5000000000ull), "waiting for the GPU");
+    rsx::g_gpu_wait_us.fetch_add(time_usec() - t, std::memory_order_relaxed);
     completed();
 }
 
@@ -798,6 +807,29 @@ struct DynState {
     VkPipeline pipe;
     u32 set0[3];   // dynamic offsets of the bound set 0 (~0u: none in this command buffer)
 } g_dyn;
+
+// the pass being recorded is the one begin_pass(s) would open
+bool pass_is(Surface* s) {
+    Img* c = s->ms_active ? s->ms_color : s->tex;
+    Img* d = s->ms_active ? s->ms_depth : s->attached_depth;
+    const u32 pw = scaled(s->width, s->scale_x), ph = scaled(s->height, s->scale_y);
+    if (!d) d = null_depth(pw, ph);
+    return g_pass.on && g_pass.color == c->att && g_pass.depth == d->att && g_pass.w == pw && g_pass.h == ph;
+}
+
+// Submissions during the frame, where the pass ends anyway (a draw or clear for another target, before the draw records
+// or allocates anything: ring segments and heap reads are marked with the serial being recorded): the GPU starts on the
+// frame early and the occlusion queries before a report finish long before the flip, so the PPU waits less in
+// cellGcmSetFlip. After a report and 64 draws, or after 500 draws; at most 4 a frame. F1CE_VK_MIDFRAME=n: at most n a frame
+// (0: only at the flip), F1CE_VK_MIDFRAME_DRAWS: the draws without a report.
+void submit_at_pass_break(Surface* s) {
+    static const u32 most = getenv("F1CE_VK_MIDFRAME") ? (u32)atoi(getenv("F1CE_VK_MIDFRAME")) : 4;
+    static const u32 draws = getenv("F1CE_VK_MIDFRAME_DRAWS") ? (u32)atoi(getenv("F1CE_VK_MIDFRAME_DRAWS")) : 500;
+    if (g_frame_subs >= most || (g_sub_draws < draws && !(g_sub_report && g_sub_draws >= 64)) || pass_is(s)) return;
+    g_frame_subs++;
+    g_break_subs++;
+    submit();
+}
 
 void begin_pass(Surface* s) {
     Img* c = s->ms_active ? s->ms_color : s->tex;
@@ -1913,6 +1945,7 @@ void draw(bool indexed) {
     u64 t0 = dt_usec();
     Surface* target = bind_target();
     if (!target || cube_face_skipped(g_cube_faces, target->offset, g_frame)) return;
+    submit_at_pass_break(target);
     static std::vector<float> fp_consts;
     Program* p = get_program(fp_consts);
     u64 t1 = dt_usec();
@@ -2172,6 +2205,7 @@ void draw(bool indexed) {
     u64 tdr = dt_usec();
     if (g_heap_check) heap_check_draw(geom, dp);
     vkCmdDrawIndexed(g_cb, geom.idx_count, 1, (u32)(geom.idx_offset / 4), 0, 0);
+    g_sub_draws++;
     g_prof.t_draw += dt_usec() - tdr;
     g_prof.vertices += dt_usec() - t2;
     g_prof.draws++;
@@ -2190,6 +2224,7 @@ void clear(u32 mask) {
     Surface* s = bind_target();
     if (!s || cube_face_skipped(g_cube_faces, s->offset, g_frame)) return;
     if (s->ms_active) s->ms_dirty = true;
+    submit_at_pass_break(s);
     begin_pass(s);
     VkRect2D sc = target_scissor(s);
     VkClearRect rect{sc, 0, 1};
@@ -2342,7 +2377,10 @@ void slot_read_timestamps(Slot& s) {
     const double period = g_props.limits.timestampPeriod;
     const u64 start = std::max(t[0], g_gpu_last_end), span = (u64)((t[n - 1] - t[0]) * period);
     if (t[n - 1] > start) g_gpu_busy_ns += (u64)((t[n - 1] - start) * period);
-    g_gpu_max_ns = std::max(g_gpu_max_ns, span);
+    static u64 frame = ~0ull, frame_ns = 0;   // "longest submission": the sum of one frame's submissions
+    if (s.frame != frame) { frame = s.frame; frame_ns = 0; }
+    frame_ns += span;
+    g_gpu_max_ns = std::max(g_gpu_max_ns, frame_ns);
     g_gpu_last_end = std::max(g_gpu_last_end, t[n - 1]);
     std::unordered_map<u64, GpuPass> sub;
     for (u32 i = 0; i + 1 < n; i++) {
@@ -2383,6 +2421,8 @@ void begin_slot() {
     }
     s.qused = 0;
     s.qread = false;
+    g_sub_draws = 0;
+    g_sub_report = false;
     g_dyn.valid = false;
     g_dyn.pipe = 0;
     bind_sets();
@@ -2416,6 +2456,7 @@ void submit(VkSemaphore wait, VkSemaphore signal) {
     si.pWaitSemaphoreInfos = &wt;
     check(vkQueueSubmit2(g_queue, 1, &si, 0), "vkQueueSubmit2");
     s.serial = g_serial;
+    s.frame = g_rec_frame;
     g_serial++;
     g_slot = (g_slot + 1) % SLOTS;
     completed();
@@ -3221,6 +3262,7 @@ bool report(u32 type, u32 ea) {
     if (type != 1 || !g_vk_ok) return false;   // CELL_GCM_ZPASS_PIXEL_CNT
     if (g_q.enabled) { q_end(); q_begin(); }    // the report covers everything drawn so far
     g_zpass.pending.push_back({ea, g_zpass.spans, g_serial, g_frame});
+    g_sub_report = true;
     rsx::report_issued(ea);
     return true;
 }
@@ -3351,19 +3393,27 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     u32 index = 0;
     VkSemaphore sem = 0;
     heaps_end_frame();
-    u64 tp[5] = {ts};
+    // The frame goes to the GPU before the swapchain image is acquired, without waiting for it: with the wait on that
+    // single submission every draw of the frame waited for the presentation engine (FIFO: a vblank), the occlusion
+    // queries finished late and the PPU waited for them in cellGcmSetFlip (race start p99 21 ms, vsync off 18 ms).
+    // The presentation is a submission of its own (the next slot), which alone waits for the image.
+    u64 tp[6] = {ts};
+    submit();
+    tp[1] = time_usec();
     if (acquire(&index, &sem)) {
-        tp[1] = time_usec();
+        tp[2] = time_usec();
         if (shown && (res_scaled() || fxaa_on() || gamma() != 1.0f)) present_pass(*shown, index);
         else present_blit(shown, index);
         overlay_pass(index);
+        memory_barrier(g_cb);   // the next frame's writes to the shown surface after the reads above
         submit(sem, g_swap_done[index]);
-        tp[2] = time_usec();
-        present(index);
         tp[3] = time_usec();
-    } else {
-        submit();
+        present(index);
+        tp[4] = time_usec();
+        rsx::g_swap_wait_us.fetch_add((tp[2] - tp[1]) + (tp[4] - tp[3]), std::memory_order_relaxed);
     }
+    g_rec_frame++;
+    g_frame_subs = 0;
     static u64 flip_serial[2] = {};   // at most two frames in flight
     wait_serial(flip_serial[1]);
     // occlusion reports: the game reads each one two frames later from a ring of three (0x42D6F0, query slots handed
@@ -3374,12 +3424,13 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         wait_serial(g_zpass.pending.back().serial);
         zpass_resolve();
     }
-    tp[4] = time_usec();
-    if (tp[4] - g_flip_t0 > 25000 && tp[3]) {   // debug: where a slow flip went (not a vsync wait of up to one refresh)
+    tp[5] = time_usec();
+    if (tp[5] - g_flip_t0 > 25000 && tp[4]) {   // debug: where a slow flip went (not a vsync wait of up to one refresh)
         static int n = 0;
         if (n++ < 200)
-            LOG_I("rsx flip slow: %.1f ms | before %.1f heaps %.1f acquire %.1f submit %.1f present %.1f wait %.1f", (tp[4] - g_flip_t0) / 1e3,
-                  (g_flip_t1 - g_flip_t0) / 1e3, (ts - g_flip_t1) / 1e3, (tp[1] - ts) / 1e3, (tp[2] - tp[1]) / 1e3, (tp[3] - tp[2]) / 1e3, (tp[4] - tp[3]) / 1e3);
+            LOG_I("rsx flip slow: %.1f ms | before %.1f heaps %.1f submit %.1f acquire %.1f present submit %.1f present %.1f wait %.1f", (tp[5] - g_flip_t0) / 1e3,
+                  (g_flip_t1 - g_flip_t0) / 1e3, (ts - g_flip_t1) / 1e3, (tp[1] - ts) / 1e3, (tp[2] - tp[1]) / 1e3, (tp[3] - tp[2]) / 1e3,
+                  (tp[4] - tp[3]) / 1e3, (tp[5] - tp[4]) / 1e3);
     }
     flip_serial[1] = flip_serial[0];
     flip_serial[0] = g_serial - 1;
@@ -3417,8 +3468,9 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
                 LOG_I("perf queue: parser waited %.2f ms in %.0f drains, renderer idle %.2f ms per frame", g_fe.t_drain / nf / 1e3,
                       g_fe.drains / nf, g_fe.t_render_idle / nf / 1e3);
             if (g_ts_ok) {   // near 100% busy: the GPU sets the frame rate
-                LOG_I("perf gpu: busy %.1f ms per frame (%.0f%% of the time), longest submission %.1f ms", g_gpu_busy_ns / nf / 1e6,
-                      g_gpu_busy_ns / 10.0 / wall, g_gpu_max_ns / 1e6);
+                LOG_I("perf gpu: busy %.1f ms per frame (%.0f%% of the time), longest submission %.1f ms, %.1f submissions at pass breaks",
+                      g_gpu_busy_ns / nf / 1e6, g_gpu_busy_ns / 10.0 / wall, g_gpu_max_ns / 1e6, g_break_subs / nf);
+                g_break_subs = 0;
                 LOG_I("perf gpu passes (ms and passes per frame):%s", gpu_top(g_gpu_passes, nf, 8).c_str());
                 if (g_draw_prof) LOG_I("perf gpu programs (ms and runs of draws per frame):%s", gpu_top(g_gpu_passes, nf, 25).c_str());
             }
@@ -3452,8 +3504,8 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         if (quit_after >= 0) {
             if (!scene_us && frame_draws >= 800) {
                 scene_us = time_usec();
-                LOG_I("rsx: 3D scene detected at frame %llu (%llu draws), %.1f s after the first frame", (unsigned long long)g_frame,
-                      (unsigned long long)frame_draws, (time_usec() - start_us) / 1e6);
+                LOG_I("rsx: 3D scene detected at frame %llu (%llu draws), %.1f s after the first frame, at %.2f s", (unsigned long long)g_frame,
+                      (unsigned long long)frame_draws, (time_usec() - start_us) / 1e6, scene_us / 1e6);
             }
             if (scene_us && time_usec() - scene_us >= (u64)(quit_after * 1e6)) {
                 dump_surface(offset, "_quit");

@@ -74,6 +74,8 @@ void report_written();
 bool defer_report_copy(u32 sea, u32 dea, u32 len, u32 lines, s32 pitch_in, s32 pitch_out);
 extern std::atomic<u64> g_report_oldest;   // frame of the oldest report not written yet (~0: none)
 extern std::atomic<u64> g_report_want;     // the PPU waits for the reports of frames before this (0: none)
+// render thread totals (us) for F1CE_ZPASS_TRACE: waiting for the GPU (Vulkan wait_serial), in the swapchain (acquire, present)
+extern std::atomic<u64> g_gpu_wait_us, g_swap_wait_us;
 void zpass_service();   // RSX thread, at its waits and draws: writes the wanted reports (blocking on their queries)
 void ppu_wake();        // hle_gcm.cpp: ends the PPU's sleep at cellGcmSetFlip (a flip done, a wanted report written)
 std::string mem_report();   // the "rsx mem:" line: what the renderer caches hold (RSX thread only)

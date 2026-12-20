@@ -26,6 +26,7 @@ ZpassMode zpass_mode() {
 std::atomic<u64> g_frames_done{0};
 std::atomic<u64> g_report_oldest{~0ull};
 std::atomic<u64> g_report_want{0};
+std::atomic<u64> g_gpu_wait_us{0}, g_swap_wait_us{0};
 struct PendingReport { u64 frame; u32 ea; };
 static std::deque<PendingReport> s_report_frames;   // the pending reports, oldest first (RSX thread only)
 static u64 s_reports_issued = 0, s_reports_written = 0;
