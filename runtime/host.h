@@ -75,6 +75,11 @@ void fatal_error(const char* title, const char* text);
 bool gl_begin();
 void* gl_proc(const char* name);
 void gl_swap();
+void gl_set_vsync(int v);   // swap interval (F1CE_VSYNC: 1 on, 0 off, -1 adaptive), on the gl_begin thread
+// The game's Display Settings (hle_settings.cpp): full screen and the window's size (F1CE_WINDOW "<w>x<h>"), done by
+// the window's thread
+void window_set_fullscreen(bool on);
+void window_set_size(int w, int h);
 // A second context sharing objects with the one made current by gl_begin (call on that thread); a worker thread
 // then makes it current with gl_make_current. Returns null if unavailable.
 void* gl_create_shared_context(bool share = true);   // share = false: a separate share group

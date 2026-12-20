@@ -2497,8 +2497,8 @@ bool create_swapchain() {
     std::vector<VkPresentModeKHR> modes(nm);
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &nm, modes.data());
     auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
-    // F1CE_VSYNC as in host_sdl.cpp: 1 = wait for vblank, 0 = off, -1 = adaptive
-    int vs = getenv("F1CE_VSYNC") ? atoi(getenv("F1CE_VSYNC")) : 1;
+    // F1CE_VSYNC as in host_sdl.cpp: 1 = wait for vblank, 0 = off, -1 = adaptive (changeable in the game: made again)
+    const int vs = vsync_setting();
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
     if (vs == 0) mode = has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR : has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : mode;
     if (vs < 0 && has(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) mode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
@@ -2579,9 +2579,8 @@ void present(u32 index) {
 
 // the window area the image goes to (present_rect in rsx_gl.cpp)
 void present_rect(const Surface& s, s32 ww, s32 wh, s32* x, s32* y, s32* w, s32* h) {
-    static const bool stretch = getenv("F1CE_STRETCH") && atoi(getenv("F1CE_STRETCH")) != 0;
     *x = 0; *y = 0; *w = ww; *h = wh;
-    if (stretch || !s.width || !s.height) return;
+    if (stretch_setting() || !s.width || !s.height) return;
     double a = present_aspect(s.width, s.height);
     if ((double)ww / wh > a) { *w = (s32)(wh * a + 0.5); *x = (ww - *w) / 2; }
     else { *h = (s32)(ww / a + 0.5); *y = (wh - *h) / 2; }
@@ -2624,7 +2623,7 @@ void progress_bar(double frac, const char* what) {
 
 // Presentation with a scaled image or FXAA (present_pass in rsx_gl.cpp): the display buffer goes to an image with a mip
 // chain, sampled at the level that matches the window
-bool fxaa_on() { static const bool v = getenv("F1CE_FXAA") && atoi(getenv("F1CE_FXAA")) != 0; return v; }
+bool fxaa_on() { return fxaa_setting(); }
 VkPipeline g_present_pipe = 0;
 Img* g_present_img = nullptr;
 
@@ -3476,6 +3475,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         if (changed & CHANGED_MSAA) drop_msaa_images();
         if (changed & CHANGED_TARGETS) drop_rescaled_targets();
         if (changed & CHANGED_TEXTURES) drop_textures();
+        if (changed & CHANGED_VSYNC) create_swapchain();
     }
 }
 

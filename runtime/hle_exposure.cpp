@@ -23,6 +23,8 @@
 #include "../launcher/ini.h"
 #include "kernel.h"
 
+void ingame_setting_note(const char* key, const char* v);   // hle_settings.cpp
+
 namespace {
 // the F9 steps (Bahrain sunset, AI driving: open sky x1.8..2.8 of the geometry luminance, the sun in view x8..14)
 constexpr float STEPS[] = {1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.5f, 4.0f,
@@ -34,17 +36,25 @@ const char* ini_file() { return getenv("F1CE_WHEEL_INI") ? getenv("F1CE_WHEEL_IN
 
 float valid(float r) { return r >= RANGE_MIN && r <= RANGE_MAX ? r : 0.0f; }
 
-std::atomic<float> g_range{[] {
-    const char* e = getenv("F1CE_EXPOSURE");
+// an F1CE_EXPOSURE value (null: unlimited); "custom" reads the custom range, from the ini once the game has started
+// (F9 and the game's Display Settings change it there)
+float range_of(const char* e, bool started) {
     if (!e || !*e) return 0.0f;
     if (strcmp(e, "custom")) return valid((float)atof(e));
-    if (const char* v = getenv("F1CE_EXPOSURE_CUSTOM")) return valid((float)atof(v));
+    if (const char* v = getenv("F1CE_EXPOSURE_CUSTOM"); v && !started) return valid((float)atof(v));
     Ini ini;
     ini.load(ini_file());
     const std::string* v = ini.get("options", "F1CE_EXPOSURE_CUSTOM");
     return v ? valid((float)atof(v->c_str())) : 0.0f;
-}()};
+}
+std::atomic<float> g_range{range_of(getenv("F1CE_EXPOSURE"), false)};
 }  // namespace
+
+// the game's Display Settings (hle_settings.cpp, which saves the choice)
+void exposure_set(const char* v) {
+    g_range = range_of(v, true);
+    LOG_I("sun exposure range %.2f (0 = unlimited)", g_range.load());
+}
 
 std::string exposure_label(float r) {
     char b[64];
@@ -69,6 +79,7 @@ float exposure_step(int dir) {
     char v[16];
     snprintf(v, sizeof(v), "%g", r);
     ini.set("options", "F1CE_EXPOSURE", "custom");
+    ingame_setting_note("F1CE_EXPOSURE", "custom");
     ini.set("options", "F1CE_EXPOSURE_CUSTOM", v);
     if (!ini.save(ini_file())) LOG_W("sun exposure: could not save %s", ini_file());
     return r;

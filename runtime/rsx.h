@@ -25,7 +25,15 @@ void msaa_request(int samples);   // 1 = off
 void tex_res_request(int drop);   // F1CE_TEX_RES: largest levels left out
 int msaa_setting();               // what the renderer draws with (1 = off)
 int tex_res_setting();
-enum : u32 { CHANGED_TARGETS = 1, CHANGED_MSAA = 2, CHANGED_TEXTURES = 4 };
+// presentation settings, also changeable (F1CE_VSYNC, F1CE_FXAA, F1CE_STRETCH): read where they are used, vsync taken
+// by the renderer at the end of a frame (CHANGED_VSYNC: the swap interval / the swapchain's present mode)
+void vsync_request(int v);        // 1 on, 0 off, -1 adaptive
+int vsync_setting();
+void fxaa_set(bool on);
+bool fxaa_setting();
+void stretch_set(bool on);
+bool stretch_setting();
+enum : u32 { CHANGED_TARGETS = 1, CHANGED_MSAA = 2, CHANGED_TEXTURES = 4, CHANGED_VSYNC = 8 };
 u32 settings_apply();
 float target_scale_x(u32 w, u32 h);    // of a local render target of that guest size (shadow maps: F1CE_SHADOW_RES)
 float target_scale_y(u32 w, u32 h);

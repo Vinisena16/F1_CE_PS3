@@ -61,17 +61,20 @@ int env_msaa() {
     return x == 1 || x == 2 || x == 4 || x == 8 || x == 16 ? x : 4;
 }
 int env_tex_res() { return getenv("F1CE_TEX_RES") ? std::clamp(atoi(getenv("F1CE_TEX_RES")), 0, 4) : 0; }
+int env_vsync() { return getenv("F1CE_VSYNC") ? std::clamp(atoi(getenv("F1CE_VSYNC")), -1, 1) : 1; }
+bool env_on(const char* name) { return getenv(name) && atoi(getenv(name)) != 0; }
 struct Settings {
     float x, y;            // internal resolution scale
     float shadow, cube;    // fixed target scales (0: the internal resolution's)
-    int msaa, tex_res;
+    int msaa, tex_res, vsync;
 };
 std::mutex g_settings_lock;
-Settings g_want{format().x, format().y, env_res(getenv("F1CE_SHADOW_RES")), env_res(getenv("F1CE_CUBE_RES")), env_msaa(),
-                env_tex_res()};
+Settings g_want{format().x,  format().y,    env_res(getenv("F1CE_SHADOW_RES")), env_res(getenv("F1CE_CUBE_RES")),
+                env_msaa(), env_tex_res(), env_vsync()};
 // what the renderer draws with (written by it only)
 std::atomic<float> g_cur_x{g_want.x}, g_cur_y{g_want.y}, g_cur_shadow{g_want.shadow}, g_cur_cube{g_want.cube};
-std::atomic<int> g_cur_msaa{g_want.msaa}, g_cur_tex_res{g_want.tex_res};
+std::atomic<int> g_cur_msaa{g_want.msaa}, g_cur_tex_res{g_want.tex_res}, g_cur_vsync{g_want.vsync};
+std::atomic<bool> g_fxaa{env_on("F1CE_FXAA")}, g_stretch{env_on("F1CE_STRETCH")};
 std::string g_value = getenv("F1CE_SCALE") ? getenv("F1CE_SCALE") : "";
 float fixed_scale(u32 w, u32 h) {
     return w == 1024 && h == 2048 ? g_cur_shadow.load(std::memory_order_relaxed)
@@ -115,8 +118,17 @@ void tex_res_request(int drop) {
     std::lock_guard<std::mutex> lk(g_settings_lock);
     g_want.tex_res = std::clamp(drop, 0, 4);
 }
+void vsync_request(int v) {
+    std::lock_guard<std::mutex> lk(g_settings_lock);
+    g_want.vsync = std::clamp(v, -1, 1);
+}
 int msaa_setting() { return g_cur_msaa.load(std::memory_order_relaxed); }
 int tex_res_setting() { return g_cur_tex_res.load(std::memory_order_relaxed); }
+int vsync_setting() { return g_cur_vsync.load(std::memory_order_relaxed); }
+void fxaa_set(bool on) { g_fxaa = on; }
+bool fxaa_setting() { return g_fxaa.load(std::memory_order_relaxed); }
+void stretch_set(bool on) { g_stretch = on; }
+bool stretch_setting() { return g_stretch.load(std::memory_order_relaxed); }
 u32 settings_apply() {
     Settings w;
     {
@@ -142,6 +154,11 @@ u32 settings_apply() {
         changed |= CHANGED_TEXTURES;
         g_cur_tex_res = w.tex_res;
         LOG_I("settings: textures without their %d largest levels", w.tex_res);
+    }
+    if (w.vsync != g_cur_vsync.load()) {
+        changed |= CHANGED_VSYNC;
+        g_cur_vsync = w.vsync;
+        LOG_I("settings: vsync %d", w.vsync);
     }
     return changed;
 }
@@ -198,10 +215,9 @@ void hud_rect(u32 pw, u32 ph, float* x, float* y, float* w, float* h) {
 // renderers' present_rect: the display buffer's aspect ratio centred, unless F1CE_STRETCH=1), and of a wide frame its
 // 16:9 middle.
 void hud_window_rect(u32 ww, u32 wh, float* x, float* y, float* w, float* h) {
-    static const bool stretch = getenv("F1CE_STRETCH") && atoi(getenv("F1CE_STRETCH")) != 0;
     *x = *y = 0; *w = (float)ww; *h = (float)wh;
     if (!ww || !wh) return;
-    if (!stretch) {
+    if (!stretch_setting()) {
         const double a = present_aspect(1280, 720);
         if ((double)ww / wh > a) { *w = (float)(wh * a); *x = (ww - *w) / 2; }
         else { *h = (float)(ww / a); *y = (wh - *h) / 2; }

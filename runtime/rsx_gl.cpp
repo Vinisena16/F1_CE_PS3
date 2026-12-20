@@ -2960,13 +2960,12 @@ void zpass_service() {
 // pass instead of the blit. Downscaling samples a mip chain of the display buffer trilinearly at the level that
 // matches the window (the linear blit skipped pixels from 4K to 1080p: supersampling without its smoothing); FXAA
 // smooths the remaining edges on the sampled level. Otherwise the original blit is kept.
-bool fxaa_on() { static const bool v = getenv("F1CE_FXAA") && atoi(getenv("F1CE_FXAA")) != 0; return v; }
+bool fxaa_on() { return fxaa_setting(); }
 
 // the window area the image goes to: the internal image's aspect ratio, centred (black bars), unless F1CE_STRETCH=1
 void present_rect(const Surface& s, GLint ww, GLint wh, GLint* x, GLint* y, GLint* w, GLint* h) {
-    static const bool stretch = getenv("F1CE_STRETCH") && atoi(getenv("F1CE_STRETCH")) != 0;
     *x = 0; *y = 0; *w = ww; *h = wh;
-    if (stretch || !s.width || !s.height) return;
+    if (stretch_setting() || !s.width || !s.height) return;
     double a = present_aspect(s.width, s.height);
     if ((double)ww / wh > a) { *w = (GLint)(wh * a + 0.5); *x = (ww - *w) / 2; }
     else { *h = (GLint)(ww / a + 0.5); *y = (wh - *h) / 2; }
@@ -3466,6 +3465,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         if (changed & CHANGED_MSAA) drop_msaa_images();
         if (changed & CHANGED_TARGETS) drop_rescaled_targets();
         if (changed & CHANGED_TEXTURES) drop_textures();
+        if (changed & CHANGED_VSYNC) host::gl_set_vsync(vsync_setting());
     }
     heap_end_frame(g_heap);
     heap_end_frame(g_iheap);

@@ -1,5 +1,5 @@
-// Launcher settings changed in the game's own menus (the rows kPatch adds to Options > Display Settings,
-// hle_frontend.cpp). The Lua side reads and writes them through os.getenv:
+// Launcher settings changed in the game's own menus (the rows kPatch adds to Options > Display Settings and to its
+// Advanced Settings, hle_frontend.cpp). The Lua side reads and writes them through os.getenv:
 //  - os.getenv("F1CE_GET:<key>") answers the setting's value as a string, in the launcher's values, or false when it
 //    cannot change in this run;
 //  - os.getenv("F1CE_SET:<key>=<value>") applies it and saves it in f1ce_launcher.ini [options] as the launcher would
@@ -8,11 +8,16 @@
 // original), preset (the launcher's graphics preset: original, low, medium, high, custom - the one the current values
 // match, else custom). A preset sets the eight options of graphics_presets.h; leaving custom saves its values in the
 // ini's [custom preset] section first, and picking custom brings them back, as in the launcher.
+// The other keys (OPTIONS below) are launcher options too, with the menu's value DEFAULT for the launcher's default
+// choice (no ini key) and "0" / "1" for its check boxes; F1CE_GPU_LABEL:<i> / F1CE_GPU_VALUE:<i> (1, 2...) list the
+// GPUs of its GPU choice (false past the last; Windows only, else the GPU row is left out).
 // The values start as the launcher passed them (environment variables). What each one changes, and when:
-//  - internal resolution, MSAA, shadow / reflection map sizes, textures: the renderer at the end of the frame
+//  - internal resolution, MSAA, shadow / reflection map sizes, textures, vsync: the renderer at the end of the frame
 //    (rsx::settings_apply in hle_aspect.cpp);
-//  - reflection updates (hle_cubemap.cpp), motion blur and car detail distance (hle_gfxopts.cpp): at once; heat haze
-//    for the effects spawned from then on (the next session).
+//  - reflection updates, mode and distance (hle_cubemap.cpp), motion blur, depth of field, bloom, light rays, crowd and
+//    car detail distance (hle_gfxopts.cpp), FXAA, stretch, sun exposure, the 60 fps mode cap, full screen and the
+//    window size: at once; heat haze for the effects spawned from then on (the next session);
+//  - renderer, GPU, anisotropic filtering, 60 fps mode: saved only, for the next start (the row's help says so).
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -20,16 +25,33 @@
 #include <optional>
 #include <string>
 
+#include <vector>
+
 #include "../launcher/graphics_presets.h"
 #include "../launcher/ini.h"
+#include "host.h"
 #include "kernel.h"
 #include "rsx.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <dxgi.h>
+#endif
+
 void cube_hz_set(const char* v);       // hle_cubemap.cpp
+void reflections_set(const char* v);
+void cube_dist_set(const char* v);
+void cube_rerender();
 void motion_blur_set(const char* v);   // hle_gfxopts.cpp
 void heat_haze_set(const char* v);
 void car_lod_set(const char* v);
-void cube_rerender();                 // hle_cubemap.cpp
+void postfx_set(const char* v);
+void dof_set(const char* v);
+void bloom_set(const char* v);
+void light_rays_set(const char* v);
+void crowd_set(const char* v);
+void exposure_set(const char* v);      // hle_exposure.cpp
+void fps_cap_set(const char* v);       // hle_gcm.cpp
 
 namespace {
 using Value = std::optional<std::string>;   // nullopt: the default choice (no ini key)
@@ -100,6 +122,76 @@ bool set_preset(const std::string& name) {
     return true;
 }
 
+// the launcher options of the Advanced Settings that are not in the graphics presets: def = the menu's value of the
+// default choice, apply = what changes it in this run (nullptr: the next start)
+constexpr const char* DEF = "DEFAULT";
+void window_size(const char* v) {
+    int w = 1280, h = 720;
+    if (v) sscanf(v, "%dx%d", &w, &h);
+    host::window_set_size(w, h);
+}
+struct Option { const char* key; const char* def; void (*apply)(const char*); };
+const Option OPTIONS[] = {
+    {"F1CE_RENDERER", DEF, nullptr},
+    {"F1CE_GPU", DEF, nullptr},
+    {"F1CE_ANISO", DEF, nullptr},
+    {"F1CE_60FPS", "0", nullptr},
+    {"F1CE_CROWD", DEF, crowd_set},
+    {"F1CE_FULLSCREEN", "0", [](const char* v) { host::window_set_fullscreen(v && atoi(v)); }},
+    {"F1CE_WINDOW", DEF, window_size},
+    {"F1CE_STRETCH", "0", [](const char* v) { rsx::stretch_set(v && atoi(v)); }},
+    {"F1CE_EXPOSURE", DEF, exposure_set},
+    {"F1CE_VSYNC", DEF, [](const char* v) { rsx::vsync_request(v ? atoi(v) : 1); }},
+    {"F1CE_FPS_CAP", DEF, fps_cap_set},
+    {"F1CE_FXAA", "0", [](const char* v) { rsx::fxaa_set(v && atoi(v)); }},
+    {"F1CE_POSTFX", DEF, postfx_set},
+    {"F1CE_BLOOM", DEF, bloom_set},
+    {"F1CE_LIGHT_RAYS", DEF, light_rays_set},
+    {"F1CE_DOF", DEF, dof_set},
+    {"F1CE_REFLECTIONS", DEF, reflections_set},
+    {"F1CE_CUBE_DIST", DEF, cube_dist_set},
+};
+const Option* find_option(const std::string& key) {
+    for (const Option& o : OPTIONS)
+        if (key == o.key) return &o;
+    return nullptr;
+}
+bool is_preset_option(const std::string& key) {
+    for (const char* e : PRESET_ENVS)
+        if (key == e) return true;
+    return false;
+}
+
+// the GPUs of the launcher's GPU choice: "vendor:device" values as it writes them, adapter names as labels
+struct Gpu { std::string label, value; };
+const std::vector<Gpu>& gpus() {
+    static const std::vector<Gpu> list = [] {
+        std::vector<Gpu> v;
+#ifdef _WIN32
+        IDXGIFactory1* f = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f))) return v;
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+            DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            a->Release();
+            if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+            char value[16];
+            snprintf(value, sizeof(value), "%04x:%04x", d.VendorId, d.DeviceId);
+            std::string label;   // (the menu font is ASCII)
+            for (const wchar_t* p = d.Description; *p; p++) label += *p >= 32 && *p < 127 ? (char)*p : '?';
+            while (!label.empty() && label.back() == ' ') label.pop_back();
+            bool dup = false;
+            for (const Gpu& g : v) dup |= g.value == value;
+            if (!dup) v.push_back({label, value});
+        }
+        f->Release();
+#endif
+        return v;
+    }();
+    return list;
+}
+
 bool set_option(const std::string& key, const std::string& text, const char* default_value) {
     const Value v = text == default_value ? Value() : Value(text);
     apply_option(key, v);
@@ -163,5 +255,45 @@ bool ingame_setting(const std::string& name, bool& value_out, std::string& text)
         value_out = set_preset(v);
         return true;
     }
-    return true;
+    if (get && (key.compare(0, 15, "F1CE_GPU_LABEL:") == 0 || key.compare(0, 15, "F1CE_GPU_VALUE:") == 0)) {
+        const size_t i = (size_t)atoi(key.c_str() + 15);
+        if (i < 1 || i > gpus().size()) return true;
+        text = key[9] == 'L' ? gpus()[i - 1].label : gpus()[i - 1].value;
+        return value_out = !text.empty(), true;
+    }
+    if (is_preset_option(key)) {
+        if (get) {
+            const Value& cur = value(key);
+            text = cur ? *cur : DEF;
+            return value_out = true, true;
+        }
+        value_out = set_option(key, v, DEF);
+        return true;
+    }
+    const Option* o = find_option(key);
+    if (!o) return true;
+#ifndef F1CE_VULKAN
+    if (key == "F1CE_RENDERER") return true;   // (OpenGL only: no choice)
+#endif
+    if (key == "F1CE_GPU" && gpus().empty()) return true;
+    if (get) {
+        const Value& cur = value(key);
+        text = cur && !cur->empty() ? *cur : o->def;
+        return value_out = true, true;
+    }
+    const Value nv = v == o->def ? Value() : Value(v);
+    value(key) = nv;
+    if (o->apply) o->apply(c_str(nv));
+    Ini ini;
+    ini.load(ini_path());
+    save(ini, key, nv);
+    if (!ini.save(ini_path())) LOG_W("settings: could not save %s", ini_path());
+    LOG_I("settings: %s = %s%s", key.c_str(), v.c_str(), o->apply ? "" : " (next start)");
+    return value_out = true, true;
+}
+
+// a value changed elsewhere in the game (F9: the custom sun exposure), so that the menu shows it
+void ingame_setting_note(const char* key, const char* v) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    value(key) = v ? Value(v) : Value();
 }

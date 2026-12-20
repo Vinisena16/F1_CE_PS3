@@ -966,13 +966,26 @@ void exposure_custom_label(const Ini& ini) {
         if (ch.value && !strcmp(ch.value, "custom")) ch.label = b;
 }
 
+// what the game itself may have written to the ini while it ran: F9's custom sun exposure, and the options of its
+// Display Settings and Advanced Settings (runtime/hle_settings.cpp); taken back, as if loaded
 void game_exited(Ini& ini) {
     Ini file;
     if (!file.load(ini_path())) return;
-    for (const char* k : {"F1CE_EXPOSURE", "F1CE_EXPOSURE_CUSTOM"})
-        if (const std::string* v = file.get("options", k)) ini.set("options", k, *v);
-    if (const std::string* v = ini.get("options", "F1CE_EXPOSURE")) select_value(*find("F1CE_EXPOSURE"), v->c_str());
-    exposure_custom_label(ini);
+    static const char* const keys[] = {
+        "preset",          "F1CE_SCALE",       "F1CE_EXPOSURE", "F1CE_EXPOSURE_CUSTOM", "F1CE_RENDERER", "F1CE_GPU",
+        "F1CE_ANISO",      "F1CE_60FPS",       "F1CE_CROWD",    "F1CE_FULLSCREEN",      "F1CE_WINDOW",   "F1CE_STRETCH",
+        "F1CE_VSYNC",      "F1CE_FPS_CAP",     "F1CE_FXAA",     "F1CE_POSTFX",          "F1CE_BLOOM",    "F1CE_LIGHT_RAYS",
+        "F1CE_DOF",        "F1CE_REFLECTIONS", "F1CE_CUBE_DIST"};
+    auto take = [&](const char* section, const char* k) {
+        if (const std::string* v = file.get(section, k)) ini.set(section, k, *v);
+        else ini.erase(section, k);
+    };
+    for (const char* k : keys) take("options", k);
+    for (const char* k : PRESET_ENVS) {
+        take("options", k);
+        take(CUSTOM_SECTION, k);
+    }
+    load(ini);
 }
 
 void load(const Ini& ini) {

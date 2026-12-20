@@ -35,11 +35,14 @@ bool split_of(const char* e) {
 }
 std::atomic<u64> g_interval{interval_of(getenv("F1CE_CUBE_HZ"))};
 std::atomic<bool> g_split{split_of(getenv("F1CE_CUBE_HZ"))};
-const char* const g_mode = getenv("F1CE_REFLECTIONS");   // unset: live, "static", "0": off
-const bool g_off = g_mode && !strcmp(g_mode, "0");
-const double g_dist = getenv("F1CE_CUBE_DIST") ? atof(getenv("F1CE_CUBE_DIST")) : 0;
-const bool g_static = g_off || (g_mode && !strcmp(g_mode, "static")) ||
-                      (getenv("F1CE_CUBE_STATIC") && atoi(getenv("F1CE_CUBE_STATIC")) != 0);
+// F1CE_REFLECTIONS (unset: live, "static", "0": off) and F1CE_CUBE_DIST, also changeable in the game (reflections_set,
+// cube_dist_set)
+bool off_of(const char* m) { return m && !strcmp(m, "0"); }
+bool static_of(const char* m) {
+    return off_of(m) || (m && !strcmp(m, "static")) || (getenv("F1CE_CUBE_STATIC") && atoi(getenv("F1CE_CUBE_STATIC")) != 0);
+}
+std::atomic<bool> g_off{off_of(getenv("F1CE_REFLECTIONS"))}, g_static{static_of(getenv("F1CE_REFLECTIONS"))};
+std::atomic<double> g_dist{getenv("F1CE_CUBE_DIST") ? atof(getenv("F1CE_CUBE_DIST")) : 0};
 u64 g_last_render = 0;
 u64 g_last_call = 0, g_scene_start = 0;
 std::atomic<bool> g_restart{false};   // cube_rerender: the static faces are rendered again as at a scene's start
@@ -116,8 +119,9 @@ bool cube_wait_hook(PPUContext& c) {
 // The main view's fence wait (cube_wait_hook) then waits for the rendered faces only (the others' never come: hang).
 bool cube_scene_hook(PPUContext& c) {
     if ((u32)c.lr != 0x2F0FB4) return false;
-    if (g_off) c.f[2].d = 0.2;
-    else if (g_dist > 0 && c.f[2].d > g_dist) c.f[2].d = g_dist;
+    const double dist = g_dist.load(std::memory_order_relaxed);
+    if (g_off.load(std::memory_order_relaxed)) c.f[2].d = 0.2;
+    else if (dist > 0 && c.f[2].d > dist) c.f[2].d = dist;
     const u32 mask_ea = (u32)c.r[1] + 112;
     if (g_split.load(std::memory_order_relaxed) && !g_static && ld64(mask_ea) == 0x3F) {
         static u32 half = 0;
@@ -135,6 +139,12 @@ void cube_hz_set(const char* v) {
     g_interval = interval_of(v);
     g_split = split_of(v);
 }
+void reflections_set(const char* v) {
+    g_off = off_of(v);
+    g_static = static_of(v);
+    g_restart = true;   // (static and off render their faces again, live ones every pass anyway)
+}
+void cube_dist_set(const char* v) { g_dist = v ? atof(v) : 0; }
 // a settings change may have released the faces' render targets (internal resolution, reflection map size): static
 // and off reflections, which render their faces only in a scene's first 2 s, render them again
 void cube_rerender() { g_restart = true; }

@@ -30,9 +30,11 @@
 //    update 0x4306C4, the animation step 0x431688 and the draw 0x433F00 (3D figures and billboards), and goes past all
 //    three when there is no object: Time Trial and test sessions never load one. F1CE_CROWD=0 makes the three return
 //    at once (the crowd's sound stays). ONLINE.BIN has no crowd loader and never calls these functions.
-// Changeable in the game (the Display Settings graphics preset, hle_settings.cpp): motion blur at once, heat haze for the
-// effects spawned from then on (the next session), car detail distances at once (LOD 0 only: cars already set to one
-// level keep it until the next session).
+// Changeable in the game (Display Settings and its Advanced Settings, hle_settings.cpp): motion blur, depth of field,
+// bloom, light rays and the crowd at once, heat haze for the effects spawned from then on (the next session), car
+// detail distances at once (LOD 0 only: cars already set to one level keep it until the next session). A post effect
+// turned on again gets back the switch value the game had when it was cleared.
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
@@ -44,13 +46,21 @@ bool env_off(const char* name) {
     const char* e = getenv(name);
     return e && atoi(e) == 0;
 }
-const bool g_no_postfx = env_off("F1CE_POSTFX");
-std::atomic<bool> g_no_motion_blur{g_no_postfx || env_off("F1CE_MOTION_BLUR")};
-const bool g_no_dof = g_no_postfx || env_off("F1CE_DOF");
-const bool g_no_bloom = g_no_postfx || env_off("F1CE_BLOOM");
-const bool g_no_light_rays = g_no_postfx || env_off("F1CE_LIGHT_RAYS");
-std::atomic<bool> g_no_heat_haze{g_no_postfx || env_off("F1CE_HEAT_HAZE")};
-const bool g_no_crowd = env_off("F1CE_CROWD");
+// each option's own switch; the effective one adds F1CE_POSTFX=0 (update)
+std::atomic<bool> g_off_postfx{env_off("F1CE_POSTFX")}, g_off_motion_blur{env_off("F1CE_MOTION_BLUR")},
+    g_off_dof{env_off("F1CE_DOF")}, g_off_bloom{env_off("F1CE_BLOOM")}, g_off_light_rays{env_off("F1CE_LIGHT_RAYS")},
+    g_off_heat_haze{env_off("F1CE_HEAT_HAZE")};
+std::atomic<bool> g_no_motion_blur, g_no_dof, g_no_bloom, g_no_light_rays, g_no_heat_haze;
+void update() {
+    const bool all = g_off_postfx;
+    g_no_motion_blur = all || g_off_motion_blur;
+    g_no_dof = all || g_off_dof;
+    g_no_bloom = all || g_off_bloom;
+    g_no_light_rays = all || g_off_light_rays;
+    g_no_heat_haze = all || g_off_heat_haze;
+}
+[[maybe_unused]] const bool g_updated = (update(), true);
+std::atomic<bool> g_no_crowd{env_off("F1CE_CROWD")};
 constexpr u32 ENGINE_HEAT = 2;
 // F1CE_CAR_LOD: k = distance scale, 0 = LOD 0 only (not env_off: 0.5 is a scale)
 std::atomic<float> g_car_lod{getenv("F1CE_CAR_LOD") ? (float)atof(getenv("F1CE_CAR_LOD")) : 1.0f};
@@ -82,18 +92,34 @@ bool motion_blur_get_hook(PPUContext& c) {
 }
 // 0x452E08: post-effects render (main thread, once per frame), r3 = the settings' handle
 bool post_effects_hook(PPUContext& c) {
-    if (!g_no_dof && !g_no_bloom && !g_no_light_rays) return false;
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        LOG_I("effects: depth of field %s, bloom %s, light rays %s", g_no_dof ? "off" : "on", g_no_bloom ? "off" : "on",
-              g_no_light_rays ? "off" : "on");
+    // the switches cleared, with the value each had then (put back when the option is on again, in the same settings)
+    static u32 cleared_in = 0;
+    static u8 saved[3];
+    static bool cleared[3];
+    const bool off[3] = {g_no_dof, g_no_bloom, g_no_light_rays};
+    if (!off[0] && !off[1] && !off[2] && !cleared[0] && !cleared[1] && !cleared[2]) return false;
+    static bool last[3];
+    if (off[0] != last[0] || off[1] != last[1] || off[2] != last[2]) {
+        LOG_I("effects: depth of field %s, bloom %s, light rays %s", off[0] ? "off" : "on", off[1] ? "off" : "on",
+              off[2] ? "off" : "on");
+        std::copy(off, off + 3, last);
     }
     const u32 settings = ld32((u32)c.r[3]);
     if (!settings) return false;
-    if (g_no_dof) st8(settings + 0x419, 0);
-    if (g_no_bloom) st8(settings + 0x41B, 0);
-    if (g_no_light_rays) st8(settings + 0x41C, 0);
+    if (settings != cleared_in) {
+        cleared_in = settings;
+        cleared[0] = cleared[1] = cleared[2] = false;
+    }
+    static const u32 fields[3] = {0x419, 0x41B, 0x41C};
+    for (int i = 0; i < 3; i++) {
+        const u32 ea = settings + fields[i];
+        if (off[i]) {
+            if (const u8 v = ld8(ea)) { saved[i] = v; cleared[i] = true; st8(ea, 0); }
+        } else if (cleared[i]) {
+            if (!ld8(ea)) st8(ea, saved[i]);
+            cleared[i] = false;
+        }
+    }
     return false;
 }
 // 0x2F2CEC: take an instance of effect r4 from the manager r3's pool (0: none free)
@@ -142,6 +168,11 @@ bool car_lod_hook(PPUContext& c) {
 }
 
 // in-game changes (hle_settings.cpp): launcher values ("0" = off; null = the original)
-void motion_blur_set(const char* v) { g_no_motion_blur = g_no_postfx || (v && atoi(v) == 0); }
-void heat_haze_set(const char* v) { g_no_heat_haze = g_no_postfx || (v && atoi(v) == 0); }
+void motion_blur_set(const char* v) { g_off_motion_blur = v && atoi(v) == 0; update(); }
+void heat_haze_set(const char* v) { g_off_heat_haze = v && atoi(v) == 0; update(); }
+void postfx_set(const char* v) { g_off_postfx = v && atoi(v) == 0; update(); }
+void dof_set(const char* v) { g_off_dof = v && atoi(v) == 0; update(); }
+void bloom_set(const char* v) { g_off_bloom = v && atoi(v) == 0; update(); }
+void light_rays_set(const char* v) { g_off_light_rays = v && atoi(v) == 0; update(); }
+void crowd_set(const char* v) { g_no_crowd = v && atoi(v) == 0; }
 void car_lod_set(const char* v) { g_car_lod = v ? (float)atof(v) : 1.0f; }

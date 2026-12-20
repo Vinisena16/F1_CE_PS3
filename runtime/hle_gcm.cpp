@@ -29,6 +29,9 @@ void profile_register_thread();   // core.cpp (host profiler)
 
 extern u32 g_ticks_per_frame_ea;
 void gfxmem_flip();   // hle_gfxmem.cpp
+// F1CE_FPS_CAP, also changeable in the game (hle_settings.cpp)
+std::atomic<int> g_fps_cap{getenv("F1CE_FPS_CAP") ? atoi(getenv("F1CE_FPS_CAP")) : 0};
+void fps_cap_set(const char* v) { g_fps_cap = v ? atoi(v) : 0; }
 
 namespace {
 constexpr u32 LOCAL_SIZE = 0x0F900000;
@@ -219,7 +222,7 @@ void pace_ticks() {
     }
     // F1CE_FPS_CAP=<n>: frames of at least 1/n s (30: two ticks each, as the original, but with this mode's pacing: the
     // next frame's work is not held back to a vblank, which on a slow machine kept the original mode under 30)
-    static const int cap = getenv("F1CE_FPS_CAP") ? atoi(getenv("F1CE_FPS_CAP")) : 0;
+    const int cap = g_fps_cap.load(std::memory_order_relaxed);
     if (cap > 0) {
         const u64 end = previous + 1000000 / (u64)cap;
         if (now < end) {

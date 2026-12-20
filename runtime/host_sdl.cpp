@@ -12,6 +12,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <vector>
@@ -36,6 +37,8 @@ std::atomic<u32> g_debug_keys{0};   // DK_* bits (debug_keys), sampled with the 
 host::MouseState g_mouse;   // (g_pad_mutex)
 std::atomic<bool> g_quit{false};
 std::atomic<int> g_dump_request{0};   // F9 with F1CE_TRACE_KEY=1: the traced frames are dumped too (dump_frame_due)
+std::atomic<int> g_want_fullscreen{-1};   // window_set_fullscreen / window_set_size, done by the UI thread (-1, 0: none)
+std::atomic<u32> g_want_size{0};          // w << 16 | h
 
 std::mutex g_win_mutex;
 std::condition_variable g_win_cv;
@@ -197,6 +200,8 @@ void ui_thread() {
     SDL_Gamepad* gp = nullptr;
     while (!g_quit) {
         script_keys();
+        if (const int f = g_want_fullscreen.exchange(-1); f >= 0 && !hidden) SDL_SetWindowFullscreen(win, f != 0);
+        if (const u32 sz = g_want_size.exchange(0)) SDL_SetWindowSize(win, (int)(sz >> 16), (int)(sz & 0xFFFF));
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) g_quit = true;
@@ -562,12 +567,7 @@ bool gl_begin() {
     SDL_GL_MakeCurrent(g_window, g_gl);
     // F1CE_VSYNC: 1 = wait for the display's vblank (no tearing; the game still paces itself on the guest vblank),
     // 0 = off, -1 = adaptive (late frames tear instead of waiting a whole refresh)
-    const char* vs = getenv("F1CE_VSYNC");
-    int interval = vs ? atoi(vs) : 1;
-    if (!SDL_GL_SetSwapInterval(interval)) {
-        LOG_W("swap interval %d: %s", interval, SDL_GetError());
-        if (interval < 0 && !SDL_GL_SetSwapInterval(1)) LOG_W("swap interval 1: %s", SDL_GetError());
-    }
+    gl_set_vsync(rsx::vsync_setting());
     int got = 0;
     SDL_GL_GetSwapInterval(&got);
     LOG_I("vsync: swap interval %d", got);
@@ -585,6 +585,16 @@ void* gl_create_shared_context(bool share) {
 }
 bool gl_make_current(void* ctx) { return SDL_GL_MakeCurrent(g_window, (SDL_GLContext)ctx); }
 void gl_swap() { if (g_window) SDL_GL_SwapWindow(g_window); }
+void gl_set_vsync(int v) {
+    if (!SDL_GL_SetSwapInterval(v)) {
+        LOG_W("swap interval %d: %s", v, SDL_GetError());
+        if (v < 0 && !SDL_GL_SetSwapInterval(1)) LOG_W("swap interval 1: %s", SDL_GetError());
+    }
+}
+void window_set_fullscreen(bool on) { g_want_fullscreen = on ? 1 : 0; }
+void window_set_size(int w, int h) {
+    if (w >= 320 && h >= 180) g_want_size = (u32)std::min(w, 0xFFFF) << 16 | (u32)std::min(h, 0xFFFF);
+}
 void gl_drawable_size(int* w, int* h) { SDL_GetWindowSizeInPixels(g_window, w, h); }
 float display_refresh_hz() {
     const SDL_DisplayMode* m = g_window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window)) : nullptr;

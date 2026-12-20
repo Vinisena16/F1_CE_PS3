@@ -12,7 +12,8 @@
 // Things that cost time: the parser allows at most 16 operators in one expression chain ("chunk has too many syntax
 // levels"); running Lua can reallocate the thread's stack, so host code keeps stack positions as indices
 // (lua_gettop/lua_settop), never as L->top pointers (a stale one corrupted the engine's next push much later).
-// F1CE_LUA_PATCH=<file> replaces kPatch (development); F1CE_LUA_LOG=1 logs every script load.
+// F1CE_LUA_PATCH=<file> replaces kPatch, F1CE_LUA_SETTINGS_PATCH=<file> kSettingsPatch (development); F1CE_LUA_LOG=1
+// logs every script load.
 // Hooks and probes in tools/recomp.py.
 #include <cstdlib>
 #include <cstring>
@@ -735,180 +736,13 @@ if gClassTextMenu ~= nil then
   H.patchNavigation(getfenv(gClassTextMenu.updateItemHighlight))
 end
 
--- Launcher settings in the game's own menus. Options > Display Settings (Options/DisplaySettings.lua, a ClassConfigMenu
--- titled MEN_DS) gets INTERNAL RESOLUTION, GRAPHICS PRESET and ANTI-ALIASING as its first rows, toggle rows like the
--- screen's own: left/right call their setGetFunction at once, and leaving the screen asks to keep or revert the changes
--- (gNavigationButtons setConfirmRevert: hasChanged / revert, row by row). Values go to the host as the launcher's
--- (hle_settings.cpp): os.getenv("F1CE_GET:<key>") reads one (false: it cannot change in this run, the row is left
--- out), os.getenv("F1CE_SET:<key>=<value>") applies it and saves it in the launcher's ini. The preset row shows the
--- preset the current values match (CUSTOM otherwise), so it follows the ANTI-ALIASING row and the other way round.
--- The screen rebuilds its rows (mMenuObjects, mHelpText) in customActivate (pauseCustomActivate in the race pause
--- menu, which runs the same script) and then calls onActivate, which the config menus take from gClassConfigMenu and
--- the pause menu's dialog from gClassPauseMenu.onPauseActivate: the rows are put in there. Their texts go through localised.string like the game's
--- keys, which answers a string it has no entry for with the string itself: they are given as the text to show, in the
--- language of game.language() (G.text). The row objects delegate to gClassConfigMenuToggleItem, as the game's
--- ClassConfigMenuToggleItem() does.
-local G = {}
-G.specs = {
-  {key = "F1CE_SCALE",
-   title = {en = "INTERNAL RESOLUTION", de = "INTERNE AUFLOESUNG", fr = "RESOLUTION INTERNE", it = "RISOLUZIONE INTERNA",
-            es = "RESOLUCION INTERNA", fi = "SISAINEN RESOLUUTIO", pt = "RESOLUCAO INTERNA"},
-   help = {en = "The resolution the game renders at. 1280x720 is the original.",
-           de = "Die Aufloesung, in der das Spiel rendert. 1280x720 ist das Original.",
-           fr = "La resolution de rendu du jeu. 1280x720 est l'originale.",
-           it = "La risoluzione a cui il gioco viene renderizzato. 1280x720 e' l'originale.",
-           es = "La resolucion a la que se renderiza el juego. 1280x720 es la original.",
-           fi = "Resoluutio, jolla peli piirretaan. 1280x720 on alkuperainen.",
-           pt = "A resolucao em que o jogo e renderizado. 1280x720 e a original."},
-   choices = {{"904x565", "904x565"}, {"1280x720", "1"}, {"1280x800", "1280x800"}, {"1440x900", "1440x900"},
-              {"1920x1080", "1.5"}, {"2560x1080", "2560x1080"}, {"2560x1440", "2"}, {"3440x1440", "3440x1440"},
-              {"3840x2160", "3"}, {"5120x2880", "4"}}},
-  {key = "preset",
-   title = {en = "GRAPHICS PRESET", de = "GRAFIKQUALITAET", fr = "QUALITE GRAPHIQUE", it = "QUALITA GRAFICA",
-            es = "CALIDAD GRAFICA", fi = "GRAFIIKAN LAATU", pt = "QUALIDADE GRAFICA"},
-   help = {en = "Sets anti-aliasing, shadows, reflections, textures, car detail, motion blur and heat haze at once.",
-           de = "Stellt Kantenglaettung, Schatten, Spiegelungen, Texturen, Fahrzeugdetails und Effekte auf einmal ein.",
-           fr = "Regle anticrenelage, ombres, reflets, textures, details des voitures et effets en une fois.",
-           it = "Imposta insieme anti-aliasing, ombre, riflessi, texture, dettaglio delle auto ed effetti.",
-           es = "Ajusta a la vez antialiasing, sombras, reflejos, texturas, detalle de los coches y efectos.",
-           fi = "Asettaa kerralla reunanpehmennyksen, varjot, heijastukset, tekstuurit, autojen tarkkuuden ja efektit.",
-           pt = "Ajusta de uma vez anti-serrilhado, sombras, reflexos, texturas, detalhe dos carros e efeitos."},
-   choices = {{{en = "ORIGINAL", it = "ORIGINALE", fi = "ALKUPERAINEN"}, "original"},
-              {{en = "LOW", de = "NIEDRIG", fr = "BASSE", it = "BASSA", es = "BAJA", fi = "MATALA", pt = "BAIXA"}, "low"},
-              {{en = "MEDIUM", de = "MITTEL", fr = "MOYENNE", it = "MEDIA", es = "MEDIA", fi = "KESKITASO", pt = "MEDIA"},
-               "medium"},
-              {{en = "HIGH", de = "HOCH", fr = "HAUTE", it = "ALTA", es = "ALTA", fi = "KORKEA", pt = "ALTA"}, "high"},
-              {{en = "CUSTOM", de = "EIGENE", fr = "PERSO", it = "PERSONALIZZATA", es = "PERSONALIZADA", fi = "OMA",
-                pt = "PERSONALIZADA"}, "custom"}}},
-  {key = "F1CE_MSAA",
-   title = {en = "ANTI-ALIASING", de = "KANTENGLAETTUNG", fr = "ANTICRENELAGE", es = "ANTIALIASING",
-            fi = "REUNANPEHMENNYS", pt = "ANTI-SERRILHADO"},
-   help = {en = "Smooths the edges of the 3D scene. 4X is the original, off is the lightest on the GPU.",
-           de = "Glaettet die Kanten der 3D-Szene. 4X ist das Original, aus schont die Grafikkarte am meisten.",
-           fr = "Lisse les bords de la scene 3D. 4X est l'original, desactive est le plus leger pour le GPU.",
-           it = "Smussa i bordi della scena 3D. 4X e' l'originale, disattivato e' il piu' leggero per la GPU.",
-           es = "Suaviza los bordes de la escena 3D. 4X es el original, desactivado es lo mas ligero para la GPU.",
-           fi = "Pehmentaa 3D-kuvan reunat. 4X on alkuperainen, pois paalta kuormittaa naytonohjainta vahiten.",
-           pt = "Suaviza as bordas da cena 3D. 4X e o original, desligado e o mais leve para a GPU."},
-   choices = {{"VAR_OFF", "1"}, {"2X", "2"}, {"4X", "4"}, {"8X", "8"}}},   -- (VAR_OFF: the game's own OFF)
-}
-
--- a text table's entry in the game's language (English when it has none), a plain string as it is
-function G.text(t)
-  if type(t) ~= "table" then
-    return t
-  end
-  local langs = {[1] = "de", [2] = "fr", [3] = "it", [4] = "es", [5] = "fi", [10] = "pt"}
-  local l = langs[game.language()]
-  if l ~= nil and t[l] ~= nil then
-    return t[l]
-  end
-  return t.en
-end
-
-function G.delegate(name)
-  return function(a, b, c, d)
-    return gClassConfigMenuToggleItem[name](a, b, c, d)
-  end
-end
-
-function G.newRow(key)
-  local names = {"onInit", "onActivate", "onDeactivate", "onRender", "configXPositions", "setItemPositionX",
-                 "setPositionX", "setPositionY", "getNameWidth", "getToggleOffset", "getNameHeight", "setWidth",
-                 "getValueWidth", "setState", "addValue", "addValue2P", "revert", "hasChanged"}
-  local row = {}
-  for i = 1, table.getn(names) do
-    row[names[i]] = G.delegate(names[i])
-  end
-  row.setGetFunction = function(v)
-    if v == nil then
-      return os.getenv("F1CE_GET:" .. key)
-    end
-    os.getenv("F1CE_SET:" .. key .. "=" .. v)
-  end
-  return row
-end
-
--- the choices, with the current value added when it is none of them (a launcher value set by hand)
-function G.mappings(spec)
-  local cur = os.getenv("F1CE_GET:" .. spec.key)
-  local m, found = {}, false
-  for i = 1, table.getn(spec.choices) do
-    local c = spec.choices[i]
-    m[i] = {G.text(c[1]), c[2]}
-    if c[2] == cur then
-      found = true
-    end
-  end
-  if not found then
-    table.insert(m, {cur, cur})
-  end
-  return m
-end
-
--- rows[menu] holds the menu's row objects by key, and each object as a key (to find them in mMenuObjects)
-function G.addRows(menu)
-  if menu.mMenuTitle ~= "MEN_DS" or type(menu.mMenuObjects) ~= "table" or type(menu.mHelpText) ~= "table" then
-    return
-  end
-  if gClassConfigMenuToggleItem == nil then
-    return
-  end
-  S.rows = S.rows or setmetatable({}, {__mode = "k"})
-  local rows = S.rows[menu]
-  if rows == nil then
-    rows = {}
-    S.rows[menu] = rows
-  end
-  for i = 1, table.getn(menu.mMenuObjects) do
-    if rows[menu.mMenuObjects[i]] then
-      return
-    end
-  end
-  local at = 1
-  for i = 1, table.getn(G.specs) do
-    local spec = G.specs[i]
-    if os.getenv("F1CE_GET:" .. spec.key) then
-      local row = rows[spec.key]
-      if row == nil then
-        row = G.newRow(spec.key)
-        rows[spec.key] = row
-        rows[row] = true
-      end
-      row.mTitle = G.text(spec.title)
-      row.mValueMappings = G.mappings(spec)
-      table.insert(menu.mMenuObjects, at, row)
-      table.insert(menu.mHelpText, at, G.text(spec.help))
-      at = at + 1
-    end
-  end
-end
-
-if gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu) then
-  Q.settingsPatched = tostring(gClassConfigMenu)
-  local onActivate = gClassConfigMenu.onActivate
-  gClassConfigMenu.onActivate = function(self)
-    local ok, err = pcall(G.addRows, self)
-    if not ok then
-      print("F1CE: Display Settings rows failed: " .. tostring(err))
-    end
-    return onActivate(self)
-  end
-  print("F1CE: in-game settings rows installed")
-end
--- the race pause menu's Display Settings: its dialog sets Menu.onActivate = gClassPauseMenu.onPauseActivate when it
--- opens (Dialog.onCustomInit), which goes on to gClassTextMenu.onActivate, not gClassConfigMenu's: wrapped before that
-if gClassPauseMenu ~= nil and Q.pausePatched ~= tostring(gClassPauseMenu) then
-  Q.pausePatched = tostring(gClassPauseMenu)
-  local onPauseActivate = gClassPauseMenu.onPauseActivate
-  gClassPauseMenu.onPauseActivate = function(self)
-    local ok, err = pcall(G.addRows, self)
-    if not ok then
-      print("F1CE: pause Display Settings rows failed: " .. tostring(err))
-    end
-    return onPauseActivate(self)
-  end
-  print("F1CE: in-game settings rows installed (pause menu)")
+-- The Display Settings rows (kSettingsPatch, hle_frontend.cpp): a chunk of its own, run by the host once the menu
+-- classes are there to patch (os.getenv("F1CE_SETTINGS_PATCH")), not after every script like this one: its texts
+-- would make each of those runs allocate a large chunk, and the Lua heap (a fixed pool, no collection when it is
+-- full) ran out.
+if (gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu)) or
+   (gClassPauseMenu ~= nil and Q.pausePatched ~= tostring(gClassPauseMenu)) then
+  os.getenv("F1CE_SETTINGS_PATCH")
 end
 
 -- "START QUICK RACE" in the launcher (F1CE_QR_START, hle_quickrace.cpp): the game goes from its boot straight into a
@@ -1059,6 +893,927 @@ if os.getenv("F1CE_QR_START") and type(graph) == "table" then
 end
 )LUA";
 
+// The Display Settings rows (see kPatch: run once the menu classes are there to patch, by os.getenv("F1CE_SETTINGS_PATCH")).
+const char kSettingsPatch[] = R"LUA(
+local Q = F1CEQuit
+local S = Q.state()
+-- Launcher settings in the game's own menus. Options > Display Settings (Options/DisplaySettings.lua, a ClassConfigMenu
+-- titled MEN_DS) gets INTERNAL RESOLUTION, GRAPHICS PRESET, ANTI-ALIASING and RENDERER as its first rows, then
+-- ADVANCED SETTINGS, which shows the launcher's other video options in the same screen: select on it puts their rows
+-- in place of the screen's (G.showPage), select or back there puts the screen's back. The rows are toggle rows like the
+-- screen's own: left/right call their setGetFunction at once, and leaving the screen asks to keep or revert the changes
+-- (gNavigationButtons setConfirmRevert: hasChanged / revert, row by row; the menu's revertValues and getNumChanged also
+-- go over the page not shown). Values go to the host as the launcher's (hle_settings.cpp): os.getenv("F1CE_GET:<key>")
+-- reads one (false: it cannot change in this run, the row is left out), os.getenv("F1CE_SET:<key>=<value>") applies it
+-- and saves it in the launcher's ini; DEFAULT is the launcher's default choice. The preset row shows the preset the
+-- current values match (CUSTOM otherwise), so it follows the rows of its options and the other way round. Rows marked
+-- restart are saved for the next start only (renderer, GPU...), as their help says.
+-- The screen rebuilds its rows (mMenuObjects, mHelpText) in customActivate (pauseCustomActivate in the race pause
+-- menu, which runs the same script) and then calls onActivate, which the config menus take from gClassConfigMenu and
+-- the pause menu's dialog from gClassPauseMenu.onPauseActivate: the rows are put in there. Their texts go through
+-- localised.string like the game's keys, which answers a string it has no entry for with the string itself: they are
+-- given as the text to show, in the language of game.language() (G.text). The row objects delegate to
+-- gClassConfigMenuToggleItem, as the game's ClassConfigMenuToggleItem() does.
+-- The screen has no scroll frame (Driving Aids has one, built by its script) and shows 8 rows (10 in the race pause
+-- menu's dialog, as its Screen Layout): with more, those are shown, sliding to follow the selection (G.layout, from the
+-- menu's updateItemHighlight, which every selection move and ReActivateMenu end with), with the game's scroll bar
+-- beside them (G.makeBar).
+-- Select and back are the screen script's globals onSelect / onBack / onDeSelect (its P1Select... call them by name),
+-- wrapped in that script's globals table (getfenv of the menu's customActivate).
+local G = {}
+-- words of several rows
+G.W = {
+  orig = {en = "ORIGINAL", it = "ORIGINALE", fi = "ALKUPERAINEN"},
+  on = {en = "ON", de = "AN", fr = "ACTIVE", it = "ATTIVO", es = "ACTIVADO", fi = "PAALLA", pt = "LIGADO"},
+  off = {en = "OFF", de = "AUS", fr = "DESACTIVE", it = "DISATTIVATO", es = "DESACTIVADO", fi = "POIS", pt = "DESLIGADO"},
+  low = {en = "LOW", de = "NIEDRIG", fr = "BASSE", it = "BASSA", es = "BAJA", fi = "MATALA", pt = "BAIXA"},
+  medium = {en = "MEDIUM", de = "MITTEL", fr = "MOYENNE", it = "MEDIA", es = "MEDIA", fi = "KESKITASO", pt = "MEDIA"},
+  high = {en = "HIGH", de = "HOCH", fr = "HAUTE", it = "ALTA", es = "ALTA", fi = "KORKEA", pt = "ALTA"},
+  internal = {en = "INTERNAL RES.", de = "INTERNE AUFL.", fr = "RES. INTERNE", it = "RIS. INTERNA", es = "RES. INTERNA",
+              fi = "SIS. RESOLUUTIO", pt = "RES. INTERNA"},
+  auto = {en = "AUTOMATIC", de = "AUTOMATISCH", fr = "AUTOMATIQUE", it = "AUTOMATICA", es = "AUTOMATICA",
+          fi = "AUTOMAATTINEN", pt = "AUTOMATICA"},
+  near = {en = "NEAR", de = "NAH", fr = "PROCHE", it = "VICINA", es = "CERCA", fi = "LAHELLA", pt = "PERTO"},
+  far = {en = "FAR", de = "WEIT", fr = "LOIN", it = "LONTANA", es = "LEJOS", fi = "KAUKANA", pt = "LONGE"},
+  veryFar = {en = "VERY FAR", de = "SEHR WEIT", fr = "TRES LOIN", it = "MOLTO LONTANA", es = "MUY LEJOS",
+             fi = "HYVIN KAUKANA", pt = "MUITO LONGE"},
+  lod0 = {en = "LOD0 ONLY", de = "NUR LOD0", fr = "LOD0 SEUL", it = "SOLO LOD0", es = "SOLO LOD0", fi = "VAIN LOD0",
+          pt = "SO LOD0"},
+  balanced = {en = "BALANCED", de = "AUSGEWOGEN", fr = "EQUILIBRE", it = "BILANCIATA", es = "EQUILIBRADA",
+              fi = "TASAPAINO", pt = "EQUILIBRADA"},
+  bright = {en = "BRIGHT", de = "HELL", fr = "LUMINEUX", it = "LUMINOSA", es = "BRILLANTE", fi = "KIRKAS",
+            pt = "BRILHANTE"},
+  custom = {en = "CUSTOM", de = "EIGENE", fr = "PERSO", it = "PERSONALIZZATA", es = "PERSONALIZADA", fi = "OMA",
+            pt = "PERSONALIZADA"},
+  adaptive = {en = "ADAPTIVE", de = "ADAPTIV", fr = "ADAPTATIVE", it = "ADATTIVA", es = "ADAPTATIVA", fi = "MUKAUTUVA",
+              pt = "ADAPTATIVA"},
+  none = {en = "NONE", de = "KEINE", fr = "AUCUNE", it = "NESSUNO", es = "NINGUNO", fi = "EI RAJAA", pt = "NENHUM"},
+  live = {en = "LIVE", de = "DYNAMISCH", fr = "DYNAMIQUES", it = "DINAMICI", es = "DINAMICOS", fi = "DYNAAMISET",
+          pt = "DINAMICOS"},
+  static = {en = "STATIC", de = "STATISCH", fr = "STATIQUES", it = "STATICI", es = "ESTATICOS", fi = "STAATTISET",
+            pt = "ESTATICOS"},
+  everyFrame = {en = "EVERY FRAME", de = "JEDES BILD", fr = "CHAQUE IMAGE", it = "OGNI FOTOGRAMMA",
+                es = "CADA FOTOGRAMA", fi = "JOKA KUVA", pt = "CADA QUADRO"},
+  restartTag = {en = "(RESTART GAME)", de = "(NEUSTART)", fr = "(REDEMARRER LE JEU)", it = "(RIAVVIA IL GIOCO)",
+                es = "(REINICIAR JUEGO)", fi = "(KAYNNISTA UUDELLEEN)", pt = "(REINICIAR JOGO)"},
+  restart = {en = " Applies the next time the game starts.", de = " Gilt ab dem naechsten Spielstart.",
+             fr = " Prend effet au prochain lancement du jeu.", it = " Ha effetto al prossimo avvio del gioco.",
+             es = " Se aplica la proxima vez que se inicie el juego.",
+             fi = " Tulee voimaan, kun peli kaynnistetaan seuraavan kerran.",
+             pt = " Aplica-se na proxima vez que o jogo iniciar."},
+}
+-- "<label> (ORIGINAL)"
+function G.o(label)
+  return {cat = {label, " (", G.W.orig, ")"}}
+end
+G.onOff = {{G.o(G.W.on), "DEFAULT"}, {"VAR_OFF", "0"}}   -- (VAR_OFF, VAR_ON: the game's own OFF / ON)
+G.toggle = {{"VAR_OFF", "0"}, {"VAR_ON", "1"}}
+
+-- page main: Display Settings; page adv: Advanced Settings
+G.specs = {
+  {key = "F1CE_SCALE", page = "main",
+   title = {en = "INTERNAL RESOLUTION", de = "INTERNE AUFLOESUNG", fr = "RESOLUTION INTERNE", it = "RISOLUZIONE INTERNA",
+            es = "RESOLUCION INTERNA", fi = "SISAINEN RESOLUUTIO", pt = "RESOLUCAO INTERNA"},
+   help = {en = "The resolution the game renders at. 1280x720 is the original.",
+           de = "Die Aufloesung, in der das Spiel rendert. 1280x720 ist das Original.",
+           fr = "La resolution de rendu du jeu. 1280x720 est l'originale.",
+           it = "La risoluzione a cui il gioco viene renderizzato. 1280x720 e' l'originale.",
+           es = "La resolucion a la que se renderiza el juego. 1280x720 es la original.",
+           fi = "Resoluutio, jolla peli piirretaan. 1280x720 on alkuperainen.",
+           pt = "A resolucao em que o jogo e renderizado. 1280x720 e a original."},
+   choices = {{"904x565", "904x565"}, {"1280x720", "1"}, {"1280x800", "1280x800"}, {"1440x900", "1440x900"},
+              {"1920x1080", "1.5"}, {"2560x1080", "2560x1080"}, {"2560x1440", "2"}, {"3440x1440", "3440x1440"},
+              {"3840x2160", "3"}, {"5120x2880", "4"}}},
+  {key = "preset", page = "main",
+   title = {en = "GRAPHICS PRESET", de = "GRAFIKQUALITAET", fr = "QUALITE GRAPHIQUE", it = "QUALITA GRAFICA",
+            es = "CALIDAD GRAFICA", fi = "GRAFIIKAN LAATU", pt = "QUALIDADE GRAFICA"},
+   help = {en = "Sets anti-aliasing, shadows, reflections, textures, car detail, motion blur and heat haze at once.",
+           de = "Stellt Kantenglaettung, Schatten, Spiegelungen, Texturen, Fahrzeugdetails und Effekte auf einmal ein.",
+           fr = "Regle anticrenelage, ombres, reflets, textures, details des voitures et effets en une fois.",
+           it = "Imposta insieme anti-aliasing, ombre, riflessi, texture, dettaglio delle auto ed effetti.",
+           es = "Ajusta a la vez antialiasing, sombras, reflejos, texturas, detalle de los coches y efectos.",
+           fi = "Asettaa kerralla reunanpehmennyksen, varjot, heijastukset, tekstuurit, autojen tarkkuuden ja efektit.",
+           pt = "Ajusta de uma vez anti-serrilhado, sombras, reflexos, texturas, detalhe dos carros e efeitos."},
+   choices = {{G.W.orig, "original"}, {G.W.low, "low"}, {G.W.medium, "medium"}, {G.W.high, "high"},
+              {G.W.custom, "custom"}}},
+  {key = "F1CE_MSAA", page = "main",
+   title = {en = "ANTI-ALIASING", de = "KANTENGLAETTUNG", fr = "ANTICRENELAGE", es = "ANTIALIASING",
+            fi = "REUNANPEHMENNYS", pt = "ANTI-SERRILHADO"},
+   help = {en = "Smooths the edges of the 3D scene. 4X is the original, off is the lightest on the GPU.",
+           de = "Glaettet die Kanten der 3D-Szene. 4X ist das Original, aus schont die Grafikkarte am meisten.",
+           fr = "Lisse les bords de la scene 3D. 4X est l'original, desactive est le plus leger pour le GPU.",
+           it = "Smussa i bordi della scena 3D. 4X e' l'originale, disattivato e' il piu' leggero per la GPU.",
+           es = "Suaviza los bordes de la escena 3D. 4X es el original, desactivado es lo mas ligero para la GPU.",
+           fi = "Pehmentaa 3D-kuvan reunat. 4X on alkuperainen, pois paalta kuormittaa naytonohjainta vahiten.",
+           pt = "Suaviza as bordas da cena 3D. 4X e o original, desligado e o mais leve para a GPU."},
+   choices = {{"VAR_OFF", "1"}, {"2X", "2"}, {"4X", "4"}, {"8X", "8"}}},
+  {key = "F1CE_RENDERER", page = "main", restart = true,
+   title = {en = "RENDERER", fr = "MOTEUR DE RENDU", es = "RENDERIZADOR", fi = "RENDEROIJA", pt = "RENDERIZADOR"},
+   help = {en = "Vulkan or OpenGL.", de = "Vulkan oder OpenGL.", fr = "Vulkan ou OpenGL.", it = "Vulkan o OpenGL.",
+           es = "Vulkan u OpenGL.", fi = "Vulkan tai OpenGL.", pt = "Vulkan ou OpenGL."},
+   choices = {{"OPENGL", "DEFAULT"}, {"VULKAN", "vulkan"}}},
+  {key = "ADVANCED", page = "main", link = true,
+   title = {en = "ADVANCED SETTINGS", de = "ERWEITERTE EINSTELLUNGEN", fr = "PARAMETRES AVANCES",
+            it = "IMPOSTAZIONI AVANZATE", es = "AJUSTES AVANZADOS", fi = "LISAASETUKSET", pt = "AJUSTES AVANCADOS"},
+   help = {en = "Shadows, textures, reflections, effects, window and frame rate. Select to open.",
+           de = "Schatten, Texturen, Spiegelungen, Effekte, Fenster und Bildrate. Zum Oeffnen auswaehlen.",
+           fr = "Ombres, textures, reflets, effets, fenetre et frequence d'images. Selectionner pour ouvrir.",
+           it = "Ombre, texture, riflessi, effetti, finestra e frame rate. Seleziona per aprire.",
+           es = "Sombras, texturas, reflejos, efectos, ventana y tasa de fotogramas. Selecciona para abrir.",
+           fi = "Varjot, tekstuurit, heijastukset, efektit, ikkuna ja kuvataajuus. Valitse avataksesi.",
+           pt = "Sombras, texturas, reflexos, efeitos, janela e taxa de quadros. Selecione para abrir."},
+   choices = {{"", "open"}}},
+
+  {key = "F1CE_GPU", page = "adv", restart = true, gpus = true,
+   title = {en = "GPU", de = "GRAFIKKARTE", fr = "CARTE GRAPHIQUE", it = "SCHEDA VIDEO", es = "TARJETA GRAFICA",
+            fi = "NAYTONOHJAIN", pt = "PLACA DE VIDEO"},
+   help = {en = "The graphics card the game runs on.", de = "Die Grafikkarte, auf der das Spiel laeuft.",
+           fr = "La carte graphique utilisee par le jeu.", it = "La scheda video su cui gira il gioco.",
+           es = "La tarjeta grafica en la que se ejecuta el juego.", fi = "Naytonohjain, jolla peli toimii.",
+           pt = "A placa de video em que o jogo roda."},
+   choices = {{G.W.auto, "DEFAULT"}}},
+  {key = "F1CE_SHADOW_RES", page = "adv",
+   title = {en = "SHADOW MAPS", de = "SCHATTEN", fr = "OMBRES", it = "OMBRE", es = "SOMBRAS", fi = "VARJOT",
+            pt = "SOMBRAS"},
+   help = {en = "Sharper car and track shadows cost GPU time. 1024x2048 is the original.",
+           de = "Schaerfere Schatten kosten GPU-Zeit. 1024x2048 ist das Original.",
+           fr = "Des ombres plus nettes coutent du temps GPU. 1024x2048 est l'original.",
+           it = "Ombre piu' nitide costano tempo di GPU. 1024x2048 e' l'originale.",
+           es = "Sombras mas nitidas cuestan tiempo de GPU. 1024x2048 es el original.",
+           fi = "Teravammat varjot kuormittavat naytonohjainta. 1024x2048 on alkuperainen.",
+           pt = "Sombras mais nitidas custam tempo de GPU. 1024x2048 e o original."},
+   choices = {{"512x1024", "0.5"}, {G.o("1024x2048"), "1"}, {G.W.internal, "DEFAULT"}, {"2048x4096", "2"}}},
+  {key = "F1CE_TEX_RES", page = "adv",
+   title = {en = "TEXTURES", de = "TEXTUREN", it = "TEXTURE", es = "TEXTURAS", fi = "TEKSTUURIT", pt = "TEXTURAS"},
+   help = {en = "Smaller textures save video memory on small GPUs.",
+           de = "Kleinere Texturen sparen Grafikspeicher auf kleinen GPUs.",
+           fr = "Des textures plus petites economisent la memoire video des petits GPU.",
+           it = "Texture piu' piccole risparmiano memoria video sulle GPU piccole.",
+           es = "Texturas mas pequenas ahorran memoria de video en GPU pequenas.",
+           fi = "Pienemmat tekstuurit saastavat videomuistia pienilla naytonohjaimilla.",
+           pt = "Texturas menores economizam memoria de video em GPUs pequenas."},
+   choices = {{G.o(G.W.high), "DEFAULT"}, {G.W.medium, "1"}, {G.W.low, "2"}}},
+  {key = "F1CE_ANISO", page = "adv", restart = true,
+   title = {en = "ANISOTROPIC FILTER", de = "ANISOTROPER FILTER", fr = "FILTRAGE ANISOTROPE", it = "FILTRO ANISOTROPICO",
+            es = "FILTRO ANISOTROPICO", fi = "ANISOTROOPPINEN SUODATUS", pt = "FILTRO ANISOTROPICO"},
+   help = {en = "Sharper track, kerbs and walls seen at a shallow angle.",
+           de = "Schaerfere Strecke, Randsteine und Mauern unter flachem Winkel.",
+           fr = "Piste, vibreurs et murs plus nets vus en angle rasant.",
+           it = "Pista, cordoli e muri piu' nitidi visti di scorcio.",
+           es = "Pista, pianos y muros mas nitidos vistos en angulo.",
+           fi = "Teravampi rata, reunakivet ja seinat loivassa kulmassa.",
+           pt = "Pista, zebras e muros mais nitidos vistos em angulo."},
+   choices = {{G.o(G.W.off), "DEFAULT"}, {"2X", "2"}, {"4X", "4"}, {"8X", "8"}}},
+  {key = "F1CE_CAR_LOD", page = "adv",
+   title = {en = "CAR DETAIL DISTANCE", de = "FAHRZEUGDETAILS", fr = "DETAIL DES VOITURES", it = "DETTAGLIO AUTO",
+            es = "DETALLE DE COCHES", fi = "AUTOJEN TARKKUUS", pt = "DETALHE DOS CARROS"},
+   help = {en = "How far away the cars switch to their simpler models. Costs CPU and GPU time.",
+           de = "Ab welcher Entfernung die Autos einfachere Modelle nutzen. Kostet CPU- und GPU-Zeit.",
+           fr = "Distance a laquelle les voitures passent a des modeles simplifies. Coute du temps CPU et GPU.",
+           it = "Distanza a cui le auto passano ai modelli semplificati. Costa tempo di CPU e GPU.",
+           es = "Distancia a la que los coches pasan a modelos simples. Cuesta tiempo de CPU y GPU.",
+           fi = "Etaisyys, jolla autot vaihtuvat yksinkertaisempiin malleihin. Kuormittaa suoritinta ja naytonohjainta.",
+           pt = "Distancia em que os carros mudam para modelos simples. Custa tempo de CPU e GPU."},
+   choices = {{G.W.near, "0.5"}, {G.o("15/25/50 M"), "DEFAULT"}, {G.W.far, "2"}, {G.W.veryFar, "4"},
+              {G.W.lod0, "0"}}},
+  {key = "F1CE_CROWD", page = "adv",
+   title = {en = "CROWD", de = "ZUSCHAUER", fr = "PUBLIC", it = "PUBBLICO", es = "PUBLICO", fi = "YLEISO",
+            pt = "PUBLICO"},
+   help = {en = "Off: empty grandstands, a little lighter on the CPU and GPU. The crowd's sound stays.",
+           de = "Aus: leere Tribuenen, etwas leichter fuer CPU und GPU. Der Ton bleibt.",
+           fr = "Desactive : tribunes vides, un peu plus leger pour le CPU et le GPU. Le son reste.",
+           it = "Disattivato: tribune vuote, un po' piu' leggero per CPU e GPU. Il suono resta.",
+           es = "Desactivado: gradas vacias, algo mas ligero para la CPU y la GPU. El sonido se mantiene.",
+           fi = "Pois: tyhjat katsomot, hieman kevyempi suorittimelle ja naytonohjaimelle. Aani sailyy.",
+           pt = "Desligado: arquibancadas vazias, um pouco mais leve para CPU e GPU. O som continua."},
+   choices = G.onOff},
+  {key = "F1CE_FULLSCREEN", page = "adv",
+   title = {en = "FULL SCREEN", de = "VOLLBILD", fr = "PLEIN ECRAN", it = "SCHERMO INTERO", es = "PANTALLA COMPLETA",
+            fi = "KOKO NAYTTO", pt = "TELA CHEIA"},
+   help = {en = "F11 also switches it.", de = "F11 schaltet ebenfalls um.", fr = "F11 bascule aussi.",
+           it = "Anche F11 lo attiva e disattiva.", es = "F11 tambien lo cambia.", fi = "Myos F11 vaihtaa sen.",
+           pt = "F11 tambem alterna."},
+   choices = G.toggle},
+  {key = "F1CE_WINDOW", page = "adv",
+   title = {en = "WINDOW SIZE", de = "FENSTERGROESSE", fr = "TAILLE DE FENETRE", it = "DIMENSIONE FINESTRA",
+            es = "TAMANO DE VENTANA", fi = "IKKUNAN KOKO", pt = "TAMANHO DA JANELA"},
+   help = {en = "The window's size when not in full screen.", de = "Die Fenstergroesse ausserhalb des Vollbilds.",
+           fr = "La taille de la fenetre hors plein ecran.", it = "La dimensione della finestra fuori dallo schermo intero.",
+           es = "El tamano de la ventana fuera de pantalla completa.", fi = "Ikkunan koko, kun ei olla koko naytossa.",
+           pt = "O tamanho da janela fora da tela cheia."},
+   choices = {{"1280x720", "DEFAULT"}, {"1600x900", "1600x900"}, {"1920x1080", "1920x1080"},
+              {"2560x1080", "2560x1080"}, {"2560x1440", "2560x1440"}, {"3440x1440", "3440x1440"},
+              {"3840x2160", "3840x2160"}}},
+  {key = "F1CE_STRETCH", page = "adv",
+   title = {en = "STRETCH TO FILL", de = "STRECKEN", fr = "ETIRER", it = "ADATTA ALLO SCHERMO", es = "ESTIRAR",
+            fi = "VENYTA", pt = "ESTICAR"},
+   help = {en = "Stretches the picture to fill the window instead of keeping its aspect ratio.",
+           de = "Streckt das Bild auf die Fenstergroesse statt das Seitenverhaeltnis zu halten.",
+           fr = "Etire l'image a la fenetre au lieu de garder ses proportions.",
+           it = "Allarga l'immagine a tutta la finestra invece di mantenerne le proporzioni.",
+           es = "Estira la imagen a la ventana en lugar de mantener su proporcion.",
+           fi = "Venyttaa kuvan ikkunan kokoiseksi kuvasuhteen sailyttamisen sijaan.",
+           pt = "Estica a imagem para a janela em vez de manter a proporcao."},
+   choices = G.toggle},
+  {key = "F1CE_EXPOSURE", page = "adv",
+   title = {en = "SUN EXPOSURE", de = "SONNENBLENDUNG", fr = "EXPOSITION AU SOLEIL", it = "ESPOSIZIONE AL SOLE",
+            es = "EXPOSICION AL SOL", fi = "AURINGON VALOTUS", pt = "EXPOSICAO AO SOL"},
+   help = {en = "How dark the picture may get facing the sun. F9 / Shift+F9 adjust it (custom).",
+           de = "Wie dunkel das Bild gegen die Sonne werden darf. F9 / Umschalt+F9 stellen es ein (eigene).",
+           fr = "A quel point l'image s'assombrit face au soleil. F9 / Maj+F9 la reglent (perso).",
+           it = "Quanto si scurisce l'immagine controsole. F9 / Maiusc+F9 la regolano (personalizzata).",
+           es = "Cuanto se oscurece la imagen frente al sol. F9 / Mayus+F9 la ajustan (personalizada).",
+           fi = "Kuinka tummaksi kuva saa menna aurinkoa kohti. F9 / Vaihto+F9 saatavat sita (oma).",
+           pt = "Quanto a imagem escurece contra o sol. F9 / Shift+F9 ajustam (personalizada)."},
+   choices = {{G.W.orig, "DEFAULT"}, {G.W.balanced, "4"}, {G.W.bright, "2.5"}, {G.W.custom, "custom"}}},
+  {key = "F1CE_VSYNC", page = "adv",
+   title = {en = "VERTICAL SYNC", de = "VSYNC", fr = "SYNCHRO VERTICALE", it = "SINCRONIA VERTICALE",
+            es = "SINCRONIZACION VERTICAL", fi = "PYSTYTAHDISTYS", pt = "SINCRONIA VERTICAL"},
+   help = {en = "Adaptive: no wait when a frame is late.", de = "Adaptiv: kein Warten, wenn ein Bild zu spaet ist.",
+           fr = "Adaptative : pas d'attente quand une image est en retard.",
+           it = "Adattiva: nessuna attesa quando un fotogramma e' in ritardo.",
+           es = "Adaptativa: sin espera cuando un fotograma llega tarde.", fi = "Mukautuva: ei odotusta, kun kuva myohastyy.",
+           pt = "Adaptativa: sem espera quando um quadro atrasa."},
+   choices = {{"VAR_ON", "DEFAULT"}, {"VAR_OFF", "0"}, {G.W.adaptive, "-1"}}},
+  {key = "F1CE_60FPS", page = "adv", restart = true,
+   title = {en = "UP TO 60 FPS", de = "BIS ZU 60 FPS", fr = "JUSQU'A 60 IPS", it = "FINO A 60 FPS", es = "HASTA 60 FPS",
+            fi = "JOPA 60 FPS", pt = "ATE 60 FPS"},
+   help = {en = "Experimental: game speed unchanged, some shadows can flash.",
+           de = "Experimentell: Spieltempo unveraendert, manche Schatten koennen flackern.",
+           fr = "Experimental : vitesse du jeu inchangee, des ombres peuvent clignoter.",
+           it = "Sperimentale: velocita' di gioco invariata, alcune ombre possono lampeggiare.",
+           es = "Experimental: velocidad del juego sin cambios, algunas sombras pueden parpadear.",
+           fi = "Kokeellinen: pelin nopeus ennallaan, jotkin varjot voivat valkkya.",
+           pt = "Experimental: velocidade do jogo inalterada, algumas sombras podem piscar."},
+   choices = G.toggle},
+  {key = "F1CE_FPS_CAP", page = "adv",
+   title = {en = "60 FPS MODE CAP", de = "60-FPS-BEGRENZUNG", fr = "LIMITE MODE 60 IPS", it = "LIMITE MODALITA 60 FPS",
+            es = "LIMITE MODO 60 FPS", fi = "60 FPS -TILAN RAJA", pt = "LIMITE MODO 60 FPS"},
+   help = {en = "With up to 60 fps: a steady 30 or 45 fps on machines that cannot hold 60.",
+           de = "Mit bis zu 60 FPS: konstante 30 oder 45 FPS auf Rechnern, die 60 nicht halten.",
+           fr = "Avec jusqu'a 60 ips : 30 ou 45 ips stables sur les machines qui ne tiennent pas 60.",
+           it = "Con fino a 60 fps: 30 o 45 fps stabili sui PC che non reggono i 60.",
+           es = "Con hasta 60 fps: 30 o 45 fps estables en equipos que no mantienen 60.",
+           fi = "Jopa 60 fps -tilassa: tasaiset 30 tai 45 fps koneilla, jotka eivat pysty 60:een.",
+           pt = "Com ate 60 fps: 30 ou 45 fps estaveis em maquinas que nao mantem 60."},
+   choices = {{G.W.none, "DEFAULT"}, {"30 FPS", "30"}, {"45 FPS", "45"}}},
+  {key = "F1CE_FXAA", page = "adv",
+   title = {en = "FXAA"},
+   help = {en = "FXAA on the final image (softens what MSAA leaves).",
+           de = "FXAA auf dem fertigen Bild (glaettet, was MSAA uebrig laesst).",
+           fr = "FXAA sur l'image finale (adoucit ce que le MSAA laisse).",
+           it = "FXAA sull'immagine finale (ammorbidisce cio' che l'MSAA lascia).",
+           es = "FXAA sobre la imagen final (suaviza lo que deja el MSAA).",
+           fi = "FXAA lopulliseen kuvaan (pehmentaa sen, mita MSAA jattaa).",
+           pt = "FXAA na imagem final (suaviza o que o MSAA deixa)."},
+   choices = G.toggle},
+  {key = "F1CE_POSTFX", page = "adv",
+   title = {en = "POST-PROCESSING", de = "NACHBEARBEITUNG", fr = "POST-TRAITEMENT", es = "POSTPROCESADO",
+            fi = "JALKIKASITTELY", pt = "POS-PROCESSAMENTO"},
+   help = {en = "Off: no motion blur, bloom, light rays, depth of field or heat haze.",
+           de = "Aus: keine Bewegungsunschaerfe, kein Bloom, keine Lichtstrahlen, Tiefenschaerfe oder Hitzeflimmern.",
+           fr = "Desactive : ni flou de mouvement, ni flou lumineux, rayons, profondeur de champ ou brume de chaleur.",
+           it = "Disattivato: niente sfocatura di movimento, bloom, raggi di luce, profondita' di campo o distorsione.",
+           es = "Desactivado: sin desenfoque de movimiento, resplandor, rayos de luz, profundidad de campo ni calima.",
+           fi = "Pois: ei liike-epatarkkuutta, hehkua, valonsateita, syvyysteravyytta eika lampovareilya.",
+           pt = "Desligado: sem desfoque de movimento, brilho, raios de luz, profundidade de campo ou distorcao."},
+   choices = G.onOff},
+  {key = "F1CE_MOTION_BLUR", page = "adv",
+   title = {en = "MOTION BLUR", de = "BEWEGUNGSUNSCHAERFE", fr = "FLOU DE MOUVEMENT", it = "SFOCATURA DI MOVIMENTO",
+            es = "DESENFOQUE DE MOVIMIENTO", fi = "LIIKE-EPATARKKUUS", pt = "DESFOQUE DE MOVIMENTO"},
+   help = {en = "The game's motion blur.", de = "Die Bewegungsunschaerfe des Spiels.", fr = "Le flou de mouvement du jeu.",
+           it = "La sfocatura di movimento del gioco.", es = "El desenfoque de movimiento del juego.",
+           fi = "Pelin liike-epatarkkuus.", pt = "O desfoque de movimento do jogo."},
+   choices = G.onOff},
+  {key = "F1CE_BLOOM", page = "adv",
+   title = {en = "BLOOM", fr = "FLOU LUMINEUX", es = "RESPLANDOR", fi = "HEHKU", pt = "BRILHO"},
+   help = {en = "The glow around bright parts of the picture.", de = "Das Leuchten um helle Bildteile.",
+           fr = "Le halo autour des parties claires de l'image.", it = "Il bagliore attorno alle parti luminose.",
+           es = "El brillo alrededor de las zonas claras.", fi = "Hehku kuvan kirkkaiden kohtien ymparilla.",
+           pt = "O brilho em volta das partes claras da imagem."},
+   choices = G.onOff},
+  {key = "F1CE_LIGHT_RAYS", page = "adv",
+   title = {en = "LIGHT RAYS", de = "LICHTSTRAHLEN", fr = "RAYONS DE LUMIERE", it = "RAGGI DI LUCE", es = "RAYOS DE LUZ",
+            fi = "VALONSATEET", pt = "RAIOS DE LUZ"},
+   help = {en = "The rays of light from the sun.", de = "Die Lichtstrahlen der Sonne.", fr = "Les rayons du soleil.",
+           it = "I raggi di luce del sole.", es = "Los rayos de luz del sol.", fi = "Auringon valonsateet.",
+           pt = "Os raios de luz do sol."},
+   choices = G.onOff},
+  {key = "F1CE_DOF", page = "adv",
+   title = {en = "DEPTH OF FIELD", de = "TIEFENSCHAERFE", fr = "PROFONDEUR DE CHAMP", it = "PROFONDITA DI CAMPO",
+            es = "PROFUNDIDAD DE CAMPO", fi = "SYVYYSTERAVYYS", pt = "PROFUNDIDADE DE CAMPO"},
+   help = {en = "The blur of what is out of focus (replays, garage and menu scenes).",
+           de = "Die Unschaerfe ausserhalb des Fokus (Wiederholungen, Garage, Menues).",
+           fr = "Le flou de ce qui n'est pas net (ralentis, garage, menus).",
+           it = "La sfocatura di cio' che e' fuori fuoco (replay, garage e menu).",
+           es = "El desenfoque de lo que esta fuera de foco (repeticiones, garaje y menus).",
+           fi = "Epatarkkuus tarkennuksen ulkopuolella (uusinnat, talli ja valikot).",
+           pt = "O desfoque do que esta fora de foco (replays, garagem e menus)."},
+   choices = G.onOff},
+  {key = "F1CE_HEAT_HAZE", page = "adv",
+   title = {en = "HEAT HAZE", de = "HITZEFLIMMERN", fr = "BRUME DE CHALEUR", it = "DISTORSIONE DA CALORE",
+            es = "CALIMA", fi = "LAMPOVAREILY", pt = "DISTORCAO DE CALOR"},
+   help = {en = "The shimmer behind the cars' exhausts, from the next session.",
+           de = "Das Flimmern hinter den Auspuffen, ab der naechsten Sitzung.",
+           fr = "Le scintillement derriere les echappements, a la prochaine session.",
+           it = "Il tremolio dietro gli scarichi, dalla prossima sessione.",
+           es = "La vibracion tras los escapes, desde la proxima sesion.",
+           fi = "Vareily pakoputkien takana, seuraavasta sessiosta alkaen.",
+           pt = "A ondulacao atras dos escapes, a partir da proxima sessao."},
+   choices = G.onOff},
+  {key = "F1CE_REFLECTIONS", page = "adv",
+   title = {en = "REFLECTIONS", de = "SPIEGELUNGEN", fr = "REFLETS", it = "RIFLESSI", es = "REFLEJOS", fi = "HEIJASTUKSET",
+            pt = "REFLEXOS"},
+   help = {en = "Static: the scene at the start. Off: a plain sheen. Both save CPU time.",
+           de = "Statisch: die Szene vom Start. Aus: ein einfacher Glanz. Beide sparen CPU-Zeit.",
+           fr = "Statiques : la scene du depart. Desactive : un simple brillant. Les deux economisent le CPU.",
+           it = "Statici: la scena alla partenza. Disattivati: una semplice lucentezza. Entrambi risparmiano CPU.",
+           es = "Estaticos: la escena del inicio. Desactivados: un brillo simple. Ambos ahorran CPU.",
+           fi = "Staattiset: alun nakyma. Pois: pelkka kiilto. Molemmat saastavat suoritinta.",
+           pt = "Estaticos: a cena do inicio. Desligado: um brilho simples. Ambos economizam CPU."},
+   choices = {{G.o(G.W.live), "DEFAULT"}, {G.W.static, "static"}, {"VAR_OFF", "0"}}},
+  {key = "F1CE_CUBE_HZ", page = "adv",
+   title = {en = "REFLECTION UPDATES", de = "SPIEGELUNGS-UPDATES", fr = "MAJ DES REFLETS", it = "AGGIORNAMENTO RIFLESSI",
+            es = "ACTUALIZAR REFLEJOS", fi = "HEIJASTUSTEN PAIVITYS", pt = "ATUALIZAR REFLEXOS"},
+   help = {en = "How often the reflections are drawn again. 1/2: half of them every frame.",
+           de = "Wie oft die Spiegelungen neu gezeichnet werden. 1/2: jedes Bild die Haelfte.",
+           fr = "Frequence a laquelle les reflets sont redessines. 1/2 : la moitie a chaque image.",
+           it = "Quanto spesso i riflessi vengono ridisegnati. 1/2: meta' a ogni fotogramma.",
+           es = "Con que frecuencia se redibujan los reflejos. 1/2: la mitad en cada fotograma.",
+           fi = "Kuinka usein heijastukset piirretaan uudelleen. 1/2: puolet joka kuvassa.",
+           pt = "Com que frequencia os reflexos sao redesenhados. 1/2: metade a cada quadro."},
+   choices = {{G.o("30/S"), "DEFAULT"}, {G.W.everyFrame, "0"}, {{cat = {G.W.everyFrame, " 1/2"}}, "half"},
+              {"20/S", "20"}, {"15/S", "15"}, {"10/S", "10"}}},
+  {key = "F1CE_CUBE_RES", page = "adv",
+   title = {en = "REFLECTION RESOLUTION", de = "SPIEGELUNGSAUFLOESUNG", fr = "RESOLUTION DES REFLETS",
+            it = "RISOLUZIONE RIFLESSI", es = "RESOLUCION REFLEJOS", fi = "HEIJASTUSTEN RESOLUUTIO",
+            pt = "RESOLUCAO REFLEXOS"},
+   help = {en = "The reflection map's faces. 256x256 is the original.",
+           de = "Die Seiten der Spiegelungskarte. 256x256 ist das Original.",
+           fr = "Les faces de la carte des reflets. 256x256 est l'original.",
+           it = "Le facce della mappa dei riflessi. 256x256 e' l'originale.",
+           es = "Las caras del mapa de reflejos. 256x256 es el original.",
+           fi = "Heijastuskartan sivut. 256x256 on alkuperainen.",
+           pt = "As faces do mapa de reflexos. 256x256 e o original."},
+   choices = {{"64x64", "0.25"}, {"128x128", "0.5"}, {G.o("256x256"), "1"}, {G.W.internal, "DEFAULT"},
+              {"512x512", "2"}}},
+  {key = "F1CE_CUBE_DIST", page = "adv",
+   title = {en = "REFLECTION DISTANCE", de = "SPIEGELUNGSDISTANZ", fr = "DISTANCE DES REFLETS", it = "DISTANZA RIFLESSI",
+            es = "DISTANCIA REFLEJOS", fi = "HEIJASTUSTEN ETAISYYS", pt = "DISTANCIA REFLEXOS"},
+   help = {en = "How far the reflections show the scenery. Shorter saves some CPU time.",
+           de = "Wie weit die Spiegelungen die Umgebung zeigen. Kuerzer spart etwas CPU-Zeit.",
+           fr = "Jusqu'ou les reflets montrent le decor. Plus court economise un peu de CPU.",
+           it = "Fin dove i riflessi mostrano lo scenario. Piu' corta risparmia un po' di CPU.",
+           es = "Hasta donde muestran los reflejos el escenario. Mas corta ahorra algo de CPU.",
+           fi = "Kuinka kauas heijastukset nayttavat maiseman. Lyhyempi saastaa hieman suoritinta.",
+           pt = "Ate onde os reflexos mostram o cenario. Mais curta economiza um pouco de CPU."},
+   choices = {{G.W.orig, "DEFAULT"}, {"200 M", "200"}, {"100 M", "100"}, {"50 M", "50"}, {"25 M", "25"}}},
+}
+G.advTitle = G.specs[5].title
+
+-- a text table's entry in the game's language (English when it has none), {cat = {...}} its parts joined, a plain
+-- string as it is
+function G.text(t)
+  if type(t) ~= "table" then
+    return t
+  end
+  if t.cat ~= nil then
+    local s = ""
+    for i = 1, table.getn(t.cat) do
+      s = s .. G.text(t.cat[i])
+    end
+    return s
+  end
+  local langs = {[1] = "de", [2] = "fr", [3] = "it", [4] = "es", [5] = "fi", [10] = "pt"}
+  local l = langs[game.language()]
+  if l ~= nil and t[l] ~= nil then
+    return t[l]
+  end
+  return t.en
+end
+
+function G.help(spec)
+  if spec.restart then
+    return G.text(spec.help) .. G.text(G.W.restart)
+  end
+  return G.text(spec.help)
+end
+
+function G.delegate(name)
+  return function(a, b, c, d)
+    return gClassConfigMenuToggleItem[name](a, b, c, d)
+  end
+end
+
+function G.newRow(spec)
+  local names = {"onInit", "onActivate", "onDeactivate", "onRender", "configXPositions", "setItemPositionX",
+                 "setPositionX", "setPositionY", "getNameWidth", "getToggleOffset", "getNameHeight", "setWidth",
+                 "getValueWidth", "setState", "addValue", "addValue2P", "revert", "hasChanged"}
+  local row = {}
+  for i = 1, table.getn(names) do
+    row[names[i]] = G.delegate(names[i])
+  end
+  local key = spec.key
+  if spec.link then
+    row.setGetFunction = function(v)
+      return "open"
+    end
+    -- no value, box nor arrows: a way into another page, like the Options menu's entries. The row draws the value
+    -- whose entry matches setGetFunction among mValueCount ones: none
+    row.onActivate = function(self, font)
+      gClassConfigMenuToggleItem.onActivate(self, font)
+      self.mValueCount = 0
+    end
+    row.addValue = function()
+    end
+    row.addValue2P = row.addValue
+  else
+    row.setGetFunction = function(v)
+      if v == nil then
+        return os.getenv("F1CE_GET:" .. key)
+      end
+      os.getenv("F1CE_SET:" .. key .. "=" .. v)
+    end
+  end
+  if spec.restart then
+    row.onRender = function(self)
+      gClassConfigMenuToggleItem.onRender(self)
+      local ok, err = pcall(G.drawTag, self)
+      if not ok and not G.tagFailed then
+        G.tagFailed = true
+        print("F1CE: Display Settings restart tag failed: " .. tostring(err))
+      end
+    end
+  end
+  return row
+end
+
+-- a next-start row's (RESTART GAME) after its title, in the small font, drawn as the row draws its title (shadow, then
+-- the title's colour: highlighted when selected)
+function G.drawTag(row)
+  if row.mTag == nil or row.mNamePos == nil or row.mNamePen == nil or row.mDrawRect == nil then
+    return
+  end
+  -- (as the row: nothing while the screen's transition has it off to the left)
+  if row.mDrawRect.x <= -((row.mNameWidth or 0) + (row.mValueWidth or 0) + 72) then
+    return
+  end
+  if row.mTagPen == nil then
+    row.mTagPen = pen(gFonts.Small)
+    row.mTagPos = point(0, 0)
+  end
+  local tp, pos = row.mTagPen, row.mTagPos
+  pos.x = row.mNamePos.x + row.mNamePen:width(row.mLTitle) + 12
+  pos.y = row.mNamePos.y
+  local col = row.mNameCol
+  if row.mState == 1 then
+    col = row.mButton.mHighlightCol
+  end
+  tp:position(pos)
+  -- (PenShadow is a global of the game's menu scripts: the row class's)
+  local shadow = getfenv(gClassConfigMenuToggleItem.onRender).PenShadow
+  if row.mState ~= 2 and shadow ~= nil then
+    shadow.DrawShadow(row.mTag, col, row.mDropShadowCol, tp, pos)
+  end
+  tp:colour(col)
+  tp:draw(row.mTag)
+end
+
+-- the choices, with the current value added when it is none of them (a launcher value set by hand); the GPU row
+-- lists the host's GPUs after Automatic
+function G.mappings(spec)
+  local cur = spec.link and "open" or os.getenv("F1CE_GET:" .. spec.key)
+  local m, found = {}, false
+  local choices = spec.choices
+  if spec.gpus then
+    choices = {spec.choices[1]}
+    local i = 1
+    while i <= 16 and os.getenv("F1CE_GET:F1CE_GPU_VALUE:" .. i) do
+      table.insert(choices, {os.getenv("F1CE_GET:F1CE_GPU_LABEL:" .. i), os.getenv("F1CE_GET:F1CE_GPU_VALUE:" .. i)})
+      i = i + 1
+    end
+  end
+  for i = 1, table.getn(choices) do
+    local c = choices[i]
+    m[i] = {G.text(c[1]), c[2]}
+    if c[2] == cur then
+      found = true
+    end
+  end
+  if not found then
+    table.insert(m, {cur, cur})
+  end
+  return m
+end
+
+-- the rows of a page that the host has (row objects by key, kept per menu), with their help texts; not the rows
+-- for the next start in the race pause menu (the game has to be restarted for them, not just the race)
+function G.pageRows(rows, page, pause)
+  local objs, help = {}, {}
+  for i = 1, table.getn(G.specs) do
+    local spec = G.specs[i]
+    if spec.page == page and not (pause and spec.restart) and (spec.link or os.getenv("F1CE_GET:" .. spec.key)) then
+      local row = rows[spec.key]
+      if row == nil then
+        row = G.newRow(spec)
+        rows[spec.key] = row
+        rows[row] = spec
+      end
+      row.mTitle = G.text(spec.title)
+      if spec.restart then
+        row.mTag = G.text(G.W.restartTag)
+      end
+      row.mValueMappings = G.mappings(spec)
+      table.insert(objs, row)
+      table.insert(help, G.help(spec))
+    end
+  end
+  return objs, help
+end
+
+-- S.pages[menu]: page = "main" / "adv", main and adv = {objs, help, cur}, seen = rows activated on this visit (their
+-- mOldValue is what revert goes back to), visible = the rows drawn on the screen (the pause dialog's last one cut by
+-- its edge), window = those the selection moves in, y0 / top = their place, pause = in the race pause menu's dialog
+function G.addRows(menu, pause)
+  if menu.mMenuTitle ~= "MEN_DS" or type(menu.mMenuObjects) ~= "table" or type(menu.mHelpText) ~= "table" then
+    return
+  end
+  if gClassConfigMenuToggleItem == nil then
+    return
+  end
+  S.rows = S.rows or setmetatable({}, {__mode = "k"})
+  S.pages = S.pages or setmetatable({}, {__mode = "k"})
+  local rows = S.rows[menu]
+  if rows == nil then
+    rows = {}
+    S.rows[menu] = rows
+  end
+  for i = 1, table.getn(menu.mMenuObjects) do
+    if rows[menu.mMenuObjects[i]] then
+      return
+    end
+  end
+  local objs, help = G.pageRows(rows, "main", pause)
+  for i = 1, table.getn(objs) do
+    table.insert(menu.mMenuObjects, i, objs[i])
+    table.insert(menu.mHelpText, i, help[i])
+  end
+  local p = {page = "main", seen = {}, top = 1, visible = pause and 10 or 8, window = pause and 9 or 8, pause = pause}
+  p.main = {objs = menu.mMenuObjects, help = menu.mHelpText}
+  p.adv = {cur = 1}
+  p.adv.objs, p.adv.help = G.pageRows(rows, "adv", pause)
+  for i = 1, table.getn(menu.mMenuObjects) do
+    p.seen[menu.mMenuObjects[i]] = true
+  end
+  S.pages[menu] = p
+  G.wrapMenu(menu, p)
+  G.wrapRender(menu)
+  p.env = G.wrapScreen(menu)
+end
+
+-- methods replaced in the menu object (the screen's Menu holds its class's methods itself): the placed rows, and both
+-- pages in revert / changed count
+function G.wrapMenu(menu, p)
+  S.menuWrapped = S.menuWrapped or setmetatable({}, {__mode = "k"})
+  if not S.menuWrapped[menu] then
+    S.menuWrapped[menu] = true
+    local highlight, reactivate = menu.updateItemHighlight, menu.ReActivateMenu
+    local revert, changed = menu.revertValues, menu.getNumChanged
+    menu.updateItemHighlight = function(self, d)
+      local ok, y = pcall(G.layout, self)
+      if not ok then
+        print("F1CE: Display Settings layout failed: " .. tostring(y))
+      end
+      ok, y = pcall(G.arrowY, self)
+      local row = self.mMenuObjects[self.mCurrentMenuItem]
+      if not ok or y == nil or row == nil then
+        return highlight(self, d)
+      end
+      local now = row.mPosY
+      row.mPosY = y
+      local r = highlight(self, d)
+      row.mPosY = now
+      return r
+    end
+    menu.ReActivateMenu = function(self)
+      local q = S.pages[self]
+      if q ~= nil then
+        q.y0 = nil
+      end
+      return reactivate(self)
+    end
+    menu.revertValues = function(self)
+      revert(self)
+      local hidden = G.hiddenRows(self)
+      for i = 1, table.getn(hidden) do
+        hidden[i]:revert()
+      end
+    end
+    menu.getNumChanged = function(self)
+      return changed(self) + table.getn(G.hiddenRows(self))
+    end
+  end
+end
+
+-- the rows of the page not shown that were changed on this visit
+function G.hiddenRows(menu)
+  local p = S.pages[menu]
+  local list = {}
+  if p == nil then
+    return list
+  end
+  local other = p.page == "main" and p.adv.objs or p.main.objs
+  for i = 1, table.getn(other) do
+    local row = other[i]
+    if p.seen[row] and row:hasChanged() then
+      table.insert(list, row)
+    end
+  end
+  return list
+end
+
+-- The rows in one column scrolled by the rows above the shown ones, each drawn through a clip rectangle over the
+-- shown rows (p.clip: there is one): draw.rectangle(r) puts the origin at r's corner and clips to it, as the game's clip frames use it, and every
+-- toggle row calls it with its mDrawRect before drawing (and the selection arrow is drawn right after them). Rows are
+-- placed in that rectangle's space. A change of the first shown row slides there in G.SLIDE seconds, linearly, as the
+-- game's scroll frames (scrollTimeConst, their drawRect moved); G.place again each frame meanwhile (G.wrapRender).
+-- y0 = where ReActivateMenu put the first row, y grows upwards.
+G.SLIDE = 0.2
+
+function G.layout(menu)
+  local p = S.pages[menu]
+  if p == nil then
+    return
+  end
+  local objs = menu.mMenuObjects
+  local n = table.getn(objs)
+  if n <= p.window then
+    p.bar = nil
+    p.clip = nil
+    return
+  end
+  if p.y0 == nil then
+    local spacing, pen = menu.mMenuSpacingY, menu.MenuPen:height()
+    p.y0, p.spacing, p.top, p.start = objs[1].mPosY, spacing, 1, nil
+    p.clipBottom = p.y0 - (p.visible - 1) * spacing - (spacing - pen) * 0.5
+    if p.pause then   -- (the 10th row goes under the dialog's bottom edge, as in Screen Layout's)
+      local d = gDimensionDefs
+      p.clipBottom = math.max(p.clipBottom, (d.screenHeight - d.pauseDialogHeight) / 2 + d.dialogGridTextureHeight)
+    end
+    p.clipHeight = p.y0 + pen + (spacing - pen) * 0.5 - p.clipBottom
+    p.clip = true
+    p.restore = rectangle(gLayoutDefs.screenLeft, 0, gDimensionDefs.screenWidth, gDimensionDefs.scrollPanelHeight)
+    p.bar = G.makeBar(menu, p, n)
+  end
+  local cur = menu.mCurrentMenuItem
+  local top = p.top
+  if cur < top then
+    top = cur
+  elseif cur > top + p.window - 1 then
+    top = cur - p.window + 1
+  end
+  top = math.max(1, math.min(top, n - p.window + 1))
+  if top ~= p.top then
+    p.from = G.offset(p)
+    p.start = os.time()
+    p.top = top
+  end
+  G.place(menu, p)
+  local bar = p.bar
+  if bar ~= nil then
+    bar.ScrollFrame.scrollOffset = top - 1
+    gClassClipFrame.updateMarkerPosition(bar)
+  end
+end
+
+-- how far the column is scrolled now (rows above the first shown one, sliding there)
+function G.offset(p)
+  local to = (p.top - 1) * p.spacing
+  if p.start == nil then
+    return to
+  end
+  local t = (os.time() - p.start) / G.SLIDE
+  if t >= 1 or t < 0 then
+    p.start = nil
+    return to
+  end
+  return p.from + (to - p.from) * t
+end
+
+-- each row its own clip rectangle (the screen's transition slides the rows in one by one: setPositionX moves their
+-- mDrawRect), made again when the row's activation made it a new mDrawRect
+function G.place(menu, p)
+  local d = G.offset(p) - p.clipBottom
+  local objs = menu.mMenuObjects
+  for i = 1, table.getn(objs) do
+    local row = objs[i]
+    row:setPositionY(p.y0 - (i - 1) * p.spacing + d)
+    if row.mDrawRect ~= row.mClipRect or row.mClipBottom ~= p.clipBottom then
+      local x = row.mDrawRect ~= nil and row.mDrawRect.x or gLayoutDefs.screenLeft
+      row.mClipRect = rectangle(x, p.clipBottom, gDimensionDefs.screenWidth, p.clipHeight)
+      row.mClipBottom = p.clipBottom
+      row.mDrawRect = row.mClipRect
+    end
+  end
+end
+
+-- the selection arrow's place: the selected row's where the slide ends, on the screen (the arrows set their own draw
+-- rectangle)
+function G.arrowY(menu)
+  local p = S.pages[menu]
+  if p == nil or p.clip == nil then
+    return nil
+  end
+  return p.y0 - (menu.mCurrentMenuItem - p.top) * p.spacing
+end
+
+-- The game's scroll bar (gClassClipFrame's: bar, ends, arrows and a marker sized rows shown / rows) beside the shown
+-- rows. Its methods take a clip frame (drawn in its own space through its drawRect) and a scroll frame's counts: here a
+-- table standing for both. Main menu: at the layout's scroll bar x, as on the screens with a scroll frame; pause
+-- dialog: past the rows' right edge, as Driving Aids places it.
+function G.makeBar(menu, p, n)
+  if gClassClipFrame == nil then
+    return nil
+  end
+  local spacing = menu.mMenuSpacingY
+  local bottom = p.y0 - (p.visible - 1) * spacing - spacing * 0.25
+  if p.pause then   -- (within the dialog, as the rows)
+    bottom = math.max(bottom, p.clipBottom + spacing * 0.25)
+  end
+  local height = p.y0 + menu.MenuPen:height() + spacing * 0.25 - bottom
+  local bar = setmetatable({clipBottom = bottom, clipHeight = height,
+                            drawRect = rectangle(0, bottom, gDimensionDefs.screenWidth, height),
+                            ScrollFrame = {scrollItemCount = n, scrollItemsOnScreen = p.window, scrollOffset = 0,
+                                           scrollActive = true}}, {__index = gClassClipFrame})
+  gClassClipFrame.onInit(bar)
+  gClassClipFrame.setupScrollbar(bar)
+  if p.pause then
+    local d = gDimensionDefs
+    gClassClipFrame.setScrollBarPositionX(bar, (d.screenWidth - d.pauseDialogWidth) * 0.5 + d.pauseDialogWidth -
+                                          d.dialogTextHorizantalBuffer)
+  end
+  return bar
+end
+
+-- the menu's render (the screen's own, or the pause dialog's onPauseRender put there when the dialog opens) with the
+-- rows where the slide is, then the scroll bar; the draw rectangle the rows leave otherwise is put back after
+function G.wrapRender(menu)
+  S.renderWrapped = S.renderWrapped or setmetatable({}, {__mode = "k"})
+  local render = menu.onRender
+  if type(render) ~= "function" or S.renderWrapped[render] then
+    return
+  end
+  local wrapped = function(self, a, b)
+    local p = S.pages[self]
+    if p ~= nil and p.clip ~= nil and p.start ~= nil then
+      G.place(self, p)
+    end
+    local r = render(self, a, b)
+    if p ~= nil and p.clip ~= nil then
+      if p.bar ~= nil then
+        draw.rectangle(p.bar.drawRect)
+        local ok, err = pcall(gClassClipFrame.onRender, p.bar)
+        if not ok then
+          print("F1CE: Display Settings scroll bar failed: " .. tostring(err))
+          p.bar = nil
+        end
+      end
+      draw.rectangle(p.restore)
+    end
+    return r
+  end
+  S.renderWrapped[wrapped] = true
+  menu.onRender = wrapped
+end
+
+-- shows a page in place of the other: the rows' values read again (the preset follows the advanced rows), and the
+-- value each row had when the screen opened kept for revert (onActivate takes the current one). The race pause menu's
+-- dialog (the screen's Dialog, its body the menu) has its own title, and puts the rows' right edge at its own after
+-- activating its body (as there).
+function G.showPage(menu, page)
+  local p = S.pages[menu]
+  local from, to = p[p.page], p[page]
+  from.cur = menu.mCurrentMenuItem
+  local rows = S.rows[menu]
+  local old = {}
+  for i = 1, table.getn(to.objs) do
+    local row = to.objs[i]
+    if p.seen[row] then
+      old[row] = row.mOldValue
+    end
+    if rows[row] ~= nil then
+      row.mValueMappings = G.mappings(rows[row])
+    end
+  end
+  p.page = page
+  menu.mMenuObjects = to.objs
+  menu.mHelpText = to.help
+  menu.mCurrentMenuItem = to.cur or 1
+  menu.mPreviousMenuItem = menu.mCurrentMenuItem
+  menu:ReActivateMenu()
+  for i = 1, table.getn(to.objs) do
+    local row = to.objs[i]
+    if old[row] ~= nil then
+      row.mOldValue = old[row]
+    end
+    p.seen[row] = true
+  end
+  local title = page == "adv" and G.text(G.advTitle) or localised.string(menu.mMenuTitle)
+  local dialog = p.env and rawget(p.env, "Dialog")
+  if p.pause and type(dialog) == "table" and dialog.mBody == menu then
+    local d = gDimensionDefs
+    local x = (d.screenWidth - d.pauseDialogWidth) * 0.5 + d.pauseDialogWidth - d.dialogTextHorizantalBuffer * 2
+    for i = 1, menu.mMenuItemCount do
+      menu.mMenuObjects[i]:setItemPositionX(x)
+    end
+    dialog.mDialogTitle = title
+  elseif gNavigationTitle then
+    gNavigationTitle.setText(title, 0.5)
+  end
+end
+
+-- select / back of the screen (p: 1 = pressed). Main page: select on ADVANCED SETTINGS opens it (else the screen's
+-- own: keep the changes and leave). Advanced page: select and back return to the main page.
+function G.press(menu, button, p)
+  local q = S.pages[menu]
+  if q == nil then
+    return false
+  end
+  if q.page == "adv" then
+    if p == 1 then
+      sfx.play(sfx.back)
+      G.showPage(menu, "main")
+    end
+    return true
+  end
+  local row = menu.mMenuObjects[menu.mCurrentMenuItem]
+  if button == "onSelect" and S.rows[menu][row] ~= nil and S.rows[menu][row].link then
+    if p == 1 then
+      sfx.play(sfx.accept)
+      G.showPage(menu, "adv")
+    end
+    return true
+  end
+  return false
+end
+
+function G.wrapScreen(menu)
+  local f = rawget(menu, "customActivate") or rawget(menu, "pauseCustomActivate")
+  if type(f) ~= "function" then
+    return nil
+  end
+  local env = getfenv(f)
+  S.screenWrapped = S.screenWrapped or setmetatable({}, {__mode = "k"})
+  local names = {"onSelect", "onBack", "onDeSelect"}
+  for i = 1, table.getn(names) do
+    local name = names[i]
+    local orig = rawget(env, name)
+    if type(orig) == "function" and not S.screenWrapped[orig] then
+      local wrapped = function(p)
+        local m = rawget(env, "Menu")
+        local ok, handled = pcall(G.press, m, name, p)
+        if not ok then
+          print("F1CE: Display Settings " .. name .. " failed: " .. tostring(handled))
+        elseif handled then
+          return
+        end
+        return orig(p)
+      end
+      S.screenWrapped[wrapped] = true
+      rawset(env, name, wrapped)
+    end
+  end
+  return env
+end
+
+if gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu) then
+  Q.settingsPatched = tostring(gClassConfigMenu)
+  local onActivate = gClassConfigMenu.onActivate
+  gClassConfigMenu.onActivate = function(self)
+    local ok, err = pcall(G.addRows, self, false)
+    if not ok then
+      print("F1CE: Display Settings rows failed: " .. tostring(err))
+    end
+    return onActivate(self)
+  end
+  print("F1CE: in-game settings rows installed")
+end
+-- the race pause menu's Display Settings: its dialog sets Menu.onActivate = gClassPauseMenu.onPauseActivate when it
+-- opens (Dialog.onCustomInit), which goes on to gClassTextMenu.onActivate, not gClassConfigMenu's: wrapped before that
+if gClassPauseMenu ~= nil and Q.pausePatched ~= tostring(gClassPauseMenu) then
+  Q.pausePatched = tostring(gClassPauseMenu)
+  local onPauseActivate = gClassPauseMenu.onPauseActivate
+  gClassPauseMenu.onPauseActivate = function(self)
+    local ok, err = pcall(G.addRows, self, true)
+    if not ok then
+      print("F1CE: pause Display Settings rows failed: " .. tostring(err))
+    end
+    return onPauseActivate(self)
+  end
+  print("F1CE: in-game settings rows installed (pause menu)")
+end
+)LUA";
+
 const bool g_log = getenv("F1CE_LUA_LOG") != nullptr;
 const bool g_print = [] {
     const char* e = getenv("F1CE_LUA_PRINT");
@@ -1077,6 +1832,20 @@ std::string patch_source() {
         LOG_W("F1CE_LUA_PATCH: cannot read %s", path);
     }
     return kPatch;
+}
+
+// F1CE_LUA_SETTINGS_PATCH=<file> replaces kSettingsPatch (development)
+const std::string& settings_source() {
+    static const std::string src = [] {
+        if (const char* path = getenv("F1CE_LUA_SETTINGS_PATCH")) {
+            std::ifstream f(path, std::ios::binary);
+            std::stringstream ss;
+            if (f) return (ss << f.rdbuf(), ss.str());
+            LOG_W("F1CE_LUA_SETTINGS_PATCH: cannot read %s", path);
+        }
+        return std::string(kSettingsPatch);
+    }();
+    return src;
 }
 
 // Calls guest code at addr (not an OPD) and leaves the caller's registers as they were.
@@ -1216,7 +1985,8 @@ bool lua_os_getenv_hook(PPUContext& c) {
     const std::string name = gstr(s, 64);
     bool value = false;
     std::string text;
-    if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
+    if (name == "F1CE_SETTINGS_PATCH") run_lua(c, L, settings_source(), "the settings rows"), value = true;
+    else if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
     else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
     else if (name == "F1CE_CLASSIC_RACES") value = classic_races;
     else if (!ingame_setting(name, value, text) && !quick_start_getenv(name, value, text)) return false;

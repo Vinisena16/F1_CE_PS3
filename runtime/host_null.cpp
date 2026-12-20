@@ -29,6 +29,9 @@ void fatal_error(const char* title, const char* text) { LOG_W("%s: %s", title, t
 bool gl_begin() { return false; }
 void* gl_proc(const char*) { return nullptr; }
 void gl_swap() {}
+void gl_set_vsync(int) {}
+void window_set_fullscreen(bool) {}
+void window_set_size(int, int) {}
 void* gl_create_shared_context(bool) { return nullptr; }
 bool gl_make_current(void*) { return false; }
 void gl_drawable_size(int* w, int* h) { *w = *h = 0; }
