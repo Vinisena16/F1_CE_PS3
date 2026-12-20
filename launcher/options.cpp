@@ -338,7 +338,8 @@ std::vector<Option> make_options() {
                         {"904x565 (16:10)", "904x565"}, {"1280x720 (16:9, original)", nullptr},
                         {"1280x800 (16:10)", "1280x800"}, {"1440x900 (16:10)", "1440x900"},
                         {"1920x1080 (16:9)", "1.5"}, {"2560x1080 (21:9)", "2560x1080"}, {"2560x1440 (16:9)", "2"},
-                        {"3440x1440 (21:9)", "3440x1440"}, {"3840x2160 (16:9)", "3"}, {"5120x2880 (16:9)", "4"}},
+                        {"3440x1440 (21:9)", "3440x1440"}, {"3840x1080 (32:9)", "3840x1080"},
+                        {"3840x2160 (16:9)", "3"}, {"5120x1440 (32:9)", "5120x1440"}, {"5120x2880 (16:9)", "4"}},
                        5, "The resolution the game renders at. 1280x720 is the original."));
     v.push_back(header(VIDEO, "Detail"));
     v.push_back(choice(VIDEO, "Shadow maps", "F1CE_SHADOW_RES",
@@ -367,7 +368,8 @@ std::vector<Option> make_options() {
     v.push_back(greyed(choice(VIDEO, "Window size", "F1CE_WINDOW",
                        {{"1280x720", nullptr}, {"1600x900", "1600x900"}, {"1920x1080", "1920x1080"},
                         {"2560x1080 (21:9)", "2560x1080"}, {"2560x1440", "2560x1440"},
-                        {"3440x1440 (21:9)", "3440x1440"}, {"3840x2160", "3840x2160"}},
+                        {"3440x1440 (21:9)", "3440x1440"}, {"3840x1080 (32:9)", "3840x1080"},
+                        {"3840x2160", "3840x2160"}, {"5120x1440 (32:9)", "5120x1440"}},
                        0, "The window's size when not in full screen."), "F1CE_FULLSCREEN", "1"));
     v.push_back(toggle(VIDEO, "Stretch to fill", "F1CE_STRETCH",
                        "Stretch the picture to fill the window or the screen instead of keeping its aspect ratio "

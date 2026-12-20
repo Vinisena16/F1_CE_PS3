@@ -76,7 +76,7 @@ With the default settings you get the original game. Everything below is set in 
 the PS3 behaviour.
 
 **Display and graphics**
-- Any resolution up to 4K and beyond, including ultrawide 21:9 (the 3D scene widens, the interface stays 16:9),
+- Any resolution up to 4K and beyond, including ultrawide 21:9 and 32:9 (the 3D scene widens, the interface stays 16:9),
   window or full screen, v-sync on/off/adaptive.
 - OpenGL or Vulkan renderer, and a GPU choice for laptops with two GPUs.
 - MSAA off/2x/4x/8x, FXAA, anisotropic filtering, reflection quality and distance, texture and shadow resolution,
