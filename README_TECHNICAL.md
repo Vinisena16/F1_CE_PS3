@@ -155,7 +155,12 @@ Or use the launcher, `build-win/f1ce_launcher_new.exe` (`f1ce_launcher.exe` in t
 options below, remembers them in `f1ce_launcher.ini` next to it and starts the game in its folder, without a console.
 Sections: General, Video, Quick Race (`F1CE_QR_*` below), Keyboard, Gamepad, Steering Wheel, Multiplayer and, with
 `F1CE_DEV_MODE=1`, Developer (the debugging variables below; "Other variables" takes any `NAME=value` list). See
-[Launchers](#launchers).
+[Launchers](#launchers). General > Clean shader cache deletes the compiled shaders in `shader_cache/` (or
+`F1CE_CACHE_DIR`) but keeps `programs.bin`, so the next start compiles them all again up front.
+
+`f1ce_quick_launch.exe` (target `f1ce_quick_launch`, next to the launcher) starts the game with the launcher's
+settings without opening its window, for desktop or Steam shortcuts. Without a usable game folder it says so and offers
+to open the launcher.
 
 A 1280x720 window opens. Log in `f1ce_recomp.log`, saves in `ps3_data/` (both in the current folder).
 The console shows warnings and errors only; the log file has everything (`F1CE_LOG_CONSOLE=1` prints every line,

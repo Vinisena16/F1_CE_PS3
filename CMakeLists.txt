@@ -301,6 +301,20 @@ if(F1CE_HOST STREQUAL "SDL")
     find_package(Threads REQUIRED)
     target_link_libraries(f1ce_launcher_new PRIVATE Threads::Threads)
   endif()
+  # Quick Launch: the game with the launcher's settings, without the launcher's window (launcher/quick_launch.cpp)
+  add_executable(f1ce_quick_launch launcher/quick_launch.cpp launcher/options.cpp launcher/ini.cpp runtime/self_decrypt.cpp)
+  set_target_properties(f1ce_quick_launch PROPERTIES COMPILE_OPTIONS "" LINK_OPTIONS "")   # no PGO/LTO
+  target_link_libraries(f1ce_quick_launch PRIVATE SDL3::SDL3-static)
+  if(WIN32)
+    set_source_files_properties(launcher/quick_launch.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/version.h")
+    set_target_properties(f1ce_quick_launch PROPERTIES WIN32_EXECUTABLE ON)
+    target_sources(f1ce_quick_launch PRIVATE launcher/quick_launch.rc)
+    target_compile_definitions(f1ce_quick_launch PRIVATE _WIN32_WINNT=0x0A00)
+    target_link_options(f1ce_quick_launch PRIVATE -static)
+    target_link_libraries(f1ce_quick_launch PRIVATE dxgi)
+  else()
+    target_link_libraries(f1ce_quick_launch PRIVATE Threads::Threads)
+  endif()
   # the Content Manager (season packs, helmet packs): the launcher's look; its Python tools run on the Python shipped
   # next to it (tools/cm_bundle.py stages python/ and cm_tools/), else the repository's tools/
   add_executable(f1ce_content_manager launcher/cm/main.cpp launcher/cm/widgets.cpp launcher/cm/pages.cpp launcher/cm/preview.cpp

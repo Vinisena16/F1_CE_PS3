@@ -117,6 +117,14 @@ std::vector<Option> make_options() {
                                {"Español", "spanish"}, {"Português", "portuguese"}, {"Suomi", "finnish"}},
                               0, "With Skip intro: the game's language, in place of its language menu."),
                        "F1CE_SKIP_INTRO", nullptr));
+    v.push_back(header(GENERAL, "Shaders"));
+    {
+        Option o{GENERAL, ACTION, "Clean shader cache", "clean_shaders"};
+        o.help = "Deletes the compiled shaders (the shader_cache folder). Use it after a graphics driver update or when "
+                 "the graphics look wrong. The next start compiles every shader again before the menus, which takes a "
+                 "while once.";
+        v.push_back(o);
+    }
     v.push_back(header(GENERAL, "Debug"));
     v.push_back(toggle(GENERAL, "No log file", "F1CE_NO_LOG",
                        "No f1ce_recomp.log. Keep it off when reporting a bug: the log is what tells what went wrong."));
@@ -905,6 +913,7 @@ std::string Option::value_label() const {
         case CHOICE: return choices[sel].label;
         case TOGGLE: return sel ? "On" : "Off";
         case TEXT: return text.empty() ? "(not set)" : text;
+        case ACTION: return text;
         default: return {};
     }
 }
@@ -948,6 +957,7 @@ void init(const std::string& exe_dir) {
     add_packs("F1CE_TT_ENV", "ENVIRONMENTS");
     add_tv_logos();
     add_gpus();
+    update_shader_cache_label();
 }
 const std::string& exe_dir() { return g_exe_dir; }
 const std::string& data_dir() { return g_data_dir; }
@@ -988,6 +998,7 @@ void game_exited(Ini& ini) {
         take(CUSTOM_SECTION, k);
     }
     load(ini);
+    update_shader_cache_label();   // (the game compiles and caches shaders as it runs)
 }
 
 void load(const Ini& ini) {
@@ -1081,6 +1092,58 @@ std::string gpu_summary() {
         for (const Gpu& x : g_gpus)
             if (gpu.empty() || x.pref == 2) gpu = x.label.substr(0, x.label.find(" ("));
     return r.choices[r.sel].label + (gpu.empty() ? "" : " · " + gpu);
+}
+
+std::string shader_cache_dir() {
+    const char* e = getenv("F1CE_CACHE_DIR");   // (the Linux AppImage sets it for the launcher too)
+    return e && *e ? std::string(e) : S(P(g_exe_dir) / "shader_cache");
+}
+
+namespace {
+// what cleaning deletes: everything in the folder but the program database
+bool cleaned(const fs::path& p) { return p.filename() != "programs.bin"; }
+}  // namespace
+
+std::string clean_shader_cache(std::atomic<size_t>& done, std::atomic<size_t>& total) {
+    std::error_code ec;
+    const fs::path dir = P(shader_cache_dir());
+    std::vector<fs::path> files, tops;   // (one by one for the progress, then the emptied folders)
+    for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it.depth() == 0) {
+            if (!cleaned(it->path())) continue;
+            tops.push_back(it->path());
+        }
+        if (it->is_regular_file(ec)) files.push_back(it->path());
+    }
+    total = files.size();
+    size_t failed = 0;
+    for (const fs::path& p : files) {
+        if (!fs::remove(p, ec) || ec) failed++;
+        done++;
+    }
+    for (const fs::path& p : tops) fs::remove_all(p, ec);   // (folders, files not regular)
+    if (failed)
+        return std::to_string(failed) + " of the files in " + S(dir) + " could not be deleted (the game may still be "
+               "running). Close it and try again.";
+    return {};
+}
+
+void update_shader_cache_label() {
+    std::error_code ec;
+    unsigned long long bytes = 0, files = 0;
+    for (auto it = fs::recursive_directory_iterator(P(shader_cache_dir()), ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (it.depth() == 0 && !cleaned(it->path())) continue;
+        if (it->is_regular_file(ec)) {
+            bytes += it->file_size(ec);
+            files++;
+        }
+    }
+    char b[64];
+    if (!files) snprintf(b, sizeof(b), "Empty");
+    else if (bytes >= (1ull << 30)) snprintf(b, sizeof(b), "Clean (%.1f GB)", bytes / double(1ull << 30));
+    else snprintf(b, sizeof(b), "Clean (%.0f MB)", std::max(1.0, bytes / double(1ull << 20)));
+    if (Option* o = find("clean_shaders")) o->text = b;
 }
 
 std::vector<Profile> profiles() {

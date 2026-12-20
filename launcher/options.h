@@ -2,6 +2,7 @@
 // "Debugging aids"), kept in f1ce_launcher.ini next to the launcher ([options], [developer], [custom preset], [game];
 // the same keys as the Win32 launcher), and the game started with them from the launcher's folder.
 #pragma once
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -11,7 +12,8 @@ class Ini;
 namespace opts {
 // TOP_BAND: in no section, set from the launcher's top band (the theme)
 enum Page { GENERAL, VIDEO, MODS, AI, QUICK_RACE, KEYBOARD, GAMEPAD, WHEEL, MULTIPLAYER, DEVELOPER, PAGES, TOP_BAND = PAGES };
-enum Kind { CHOICE, TOGGLE, TEXT, HEADER };   // HEADER: a group title in a page's list
+// HEADER: a group title in a page's list; ACTION: a button row (the launcher's own: not saved, not passed)
+enum Kind { CHOICE, TOGGLE, TEXT, HEADER, ACTION };
 
 struct Choice { std::string label; const char* value; };   // value nullptr: the variable stays unset
 struct Option {
@@ -30,7 +32,7 @@ struct Option {
     const char* off_value = nullptr;
     // state
     int sel = 0;                // CHOICE: the choice; TOGGLE: 0 / 1
-    std::string text;           // TEXT
+    std::string text;           // TEXT; ACTION: the value shown
     std::string value_label() const;
 };
 
@@ -61,6 +63,15 @@ void changed(Option& o, Ini& ini);
 std::string& game_path();
 std::string game_path_problem();   // empty: a PS3_GAME folder whose executable decrypts and is the right one
 std::string gpu_summary();         // "Vulkan · AMD Radeon RX 6600"
+
+// the game's shader cache (runtime/rsx_common.cpp shader_cache_dir(): F1CE_CACHE_DIR, else shader_cache/ next to the
+// executables). Cleaning deletes the compiled shaders (GL program binaries, Vulkan SPIR-V and pipeline cache), which
+// belong to one GPU driver; the program database programs.bin (the game's own microcode, shipped with the release)
+// stays, so the next start compiles every shader up front again. Returns an error message, or empty. Runs on another
+// thread (thousands of files): total is set once they are listed, done counts the ones deleted.
+std::string shader_cache_dir();
+std::string clean_shader_cache(std::atomic<size_t>& done, std::atomic<size_t>& total);
+void update_shader_cache_label();   // the Clean shader cache row's value: the size of what it would delete
 
 // how the game starts: its menus; straight into Multiplayer (f1ce_online, as the game's own menu entry starts it;
 // leaving it goes on to the main game); straight into a Quick Race with the QUICK RACE settings (F1CE_QR_START: the

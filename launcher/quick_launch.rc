@@ -1,0 +1,38 @@
+// Resources of Quick Launch: the launcher's icon, version information (as f1ce_launcher.rc: an unsigned exe without
+// metadata that starts another exe looks like a dropper to Windows Defender's heuristics) and the DPI manifest.
+#include <windows.h>
+
+#include "version.h"
+
+101 ICON "f1ce_launcher.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     F1CE_VERSION
+PRODUCTVERSION  F1CE_VERSION
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "F1 CE recompilation project"
+            VALUE "FileDescription",  "Formula One: Championship Edition (PS3 recompilation) quick launch"
+            VALUE "FileVersion",      F1CE_VERSION_STR
+            VALUE "InternalName",     "f1ce_quick_launch"
+            VALUE "LegalCopyright",   "Launcher of a static recompilation for personal use; game data is the owner's own copy"
+            VALUE "OriginalFilename", "f1ce_quick_launch.exe"
+            VALUE "ProductName",      "F1 Championship Edition recompilation"
+            VALUE "ProductVersion",   F1CE_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+1 24 "f1ce_launcher.manifest"

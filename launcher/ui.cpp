@@ -10,9 +10,11 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../third_party/imgui-1.93.0/backends/imgui_impl_sdl3.h"
@@ -461,6 +463,8 @@ bool capture_event(const SDL_Event& e) {
     return e.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
 }
 
+void clean_shaders();   // (the Clean shader cache row's dialog, below)
+
 // one row per option of the section from row index first; returns the index after the last one
 int option_rows(int page, int first) {
     int index = first;
@@ -471,8 +475,8 @@ int option_rows(int page, int first) {
             continue;
         }
         ImGui::PushID(&o);
-        const RowOut r = row_widget("row", o.label, o.value_label(), index++, o.kind != opts::TEXT, o.experimental,
-                                    o.help, nullptr, opts::disabled(o));
+        const RowOut r = row_widget("row", o.label, o.value_label(), index++, o.kind != opts::TEXT && o.kind != opts::ACTION,
+                                    o.experimental, o.help, nullptr, opts::disabled(o));
         if (r.delta && o.kind == opts::CHOICE) {
             o.sel = (o.sel + r.delta + (int)o.choices.size()) % (int)o.choices.size();
             opts::changed(o, g_ini);
@@ -491,6 +495,8 @@ int option_rows(int page, int first) {
                 });
             } else if (o.kind == opts::TEXT) {
                 open_edit(o.text, [&o](const std::string& t) { o.text = t; });
+            } else if (o.kind == opts::ACTION && !strcmp(o.key, "clean_shaders")) {
+                clean_shaders();
             }
         }
         ImGui::PopID();
@@ -626,16 +632,17 @@ void start_game(opts::Start how = opts::Start::MENUS, const std::string& profile
     SDL_HideWindow(g_window);
 }
 
-// ---------------------------------------------------------------- START QUICK RACE: the profile
-// One profile: the race starts with it. Several: a dialog picks one. None: a dialog says the race has the game's
-// default settings. (The game itself would open its Manage Profiles menu, or create a profile.)
-struct ProfileDialog {
+// ---------------------------------------------------------------- dialogs: START QUICK RACE's profile, Clean shader cache
+struct Dialog {
     bool on = false, open_request = false;
     std::string title, message;
-    std::vector<std::string> items, dirs;   // dirs[i]: the profile of items[i] ("": no profile); the last item cancels
+    std::vector<std::string> items;   // the last item cancels
+    std::function<void(int)> pick;    // an item but the last one picked
 };
-ProfileDialog g_pd;
+Dialog g_pd;
 
+// One profile: the race starts with it. Several: a dialog picks one. None: a dialog says the race has the game's
+// default settings. (The game itself would open its Manage Profiles menu, or create a profile.)
 void start_quick_race() {
     const std::vector<opts::Profile> ps = opts::profiles();
     if (ps.size() == 1) {
@@ -643,22 +650,110 @@ void start_quick_race() {
         return;
     }
     g_pd = {};
+    std::vector<std::string> dirs;   // dirs[i]: the profile of items[i] ("": no profile)
     if (ps.empty()) {
         g_pd.title = "NO PROFILE FOUND";
         g_pd.message = "The Quick Race starts with the game's default settings, without the options or progress of a "
                        "profile.";
         g_pd.items = {"START QUICK RACE"};
-        g_pd.dirs = {""};
+        dirs = {""};
     } else {
         g_pd.title = "CHOOSE A PROFILE";
         g_pd.message = "The Quick Race starts with this profile's options.";
         for (const opts::Profile& p : ps) {
             g_pd.items.push_back(p.name);
-            g_pd.dirs.push_back(p.dir);
+            dirs.push_back(p.dir);
         }
     }
     g_pd.items.push_back("CANCEL");
+    g_pd.pick = [dirs](int i) { start_game(opts::Start::QUICK_RACE, dirs[i]); };
     g_pd.on = g_pd.open_request = true;
+}
+
+// the cleaning itself runs on a thread (thousands of files: seconds); a dialog shows its progress meanwhile
+struct Cleaning {
+    bool on = false;
+    std::thread thread;
+    std::atomic<size_t> done{0}, total{0};
+    std::atomic<bool> finished{false};
+    std::string err;   // (written before finished)
+};
+Cleaning g_clean;
+
+void clean_shaders() {
+    g_pd = {};
+    g_pd.title = "CLEAN SHADER CACHE";
+    g_pd.message = "Deletes the compiled shaders in " + opts::shader_cache_dir() + ". The next start compiles them "
+                   "all again before the menus.";
+    g_pd.items = {"CLEAN", "CANCEL"};
+    g_pd.pick = [](int) {
+        g_clean.done = g_clean.total = 0;
+        g_clean.finished = false;
+        g_clean.on = true;
+        g_clean.thread = std::thread([] {
+            g_clean.err = opts::clean_shader_cache(g_clean.done, g_clean.total);
+            g_clean.finished = true;
+        });
+    };
+    g_pd.on = g_pd.open_request = true;
+}
+
+// the progress dialog, centred over the window, until the thread has finished (no cancel: half a cache is no use)
+void clean_progress() {
+    if (!g_clean.on) return;
+    if (!ImGui::IsPopupOpen("cleaning")) ImGui::OpenPopup("cleaning");
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(ds.x / 2, ds.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(560 * S, 0));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, G(250));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(22, 22, 22, 255));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 120));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 2 * S);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18 * S, 16 * S));
+    bool ended = false;
+    if (ImGui::BeginPopupModal("cleaning", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
+                                                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float cw = ImGui::GetContentRegionAvail().x;
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        text(dl, F.black, 22, p, INK, "CLEANING SHADER CACHE");
+        ImGui::Dummy(ImVec2(cw, 34 * S));
+        const size_t done = g_clean.done, total = g_clean.total;
+        char line[96];
+        if (!total) snprintf(line, sizeof(line), "Listing the files...");
+        else snprintf(line, sizeof(line), "Deleting %zu / %zu files. Please wait.", done, total);
+        p = ImGui::GetCursorScreenPos();
+        text(dl, F.medium, 15, p, HELP, line);
+        ImGui::Dummy(ImVec2(cw, 26 * S));
+        // the bar: grey track, red fill; while listing, a red block sweeping across
+        p = ImGui::GetCursorScreenPos();
+        const float bh = 14 * S;
+        dl->AddRectFilled(p, ImVec2(p.x + cw, p.y + bh), G(226));
+        if (total) {
+            dl->AddRectFilled(p, ImVec2(p.x + cw * (float)done / (float)total, p.y + bh), RED);
+        } else {
+            const float t = (float)fmod(ImGui::GetTime() * 0.8, 1.0), bw = cw * 0.25f;
+            const float x0 = p.x + (cw + bw) * t - bw;
+            dl->AddRectFilled(ImVec2(std::max(x0, p.x), p.y), ImVec2(std::min(x0 + bw, p.x + cw), p.y + bh), RED);
+        }
+        ImGui::Dummy(ImVec2(cw, bh + 4 * S));
+        if (g_clean.finished) {
+            ImGui::CloseCurrentPopup();
+            ended = true;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
+    if (ended) {
+        g_clean.thread.join();
+        g_clean.on = false;
+        g_focus_request = true;
+        opts::update_shader_cache_label();
+        const std::string& err = g_clean.err;
+        SDL_ShowSimpleMessageBox(err.empty() ? SDL_MESSAGEBOX_INFORMATION : SDL_MESSAGEBOX_ERROR, "F1 CE",
+                                 err.empty() ? "Shader cache cleaned." : err.c_str(), g_window);
+    }
 }
 
 // the dialog, centred over the window; Esc / ○ cancels
@@ -712,7 +807,7 @@ void profile_dialog() {
             g_focus_request = true;
         }
         ImGui::EndPopup();
-        if (picked >= 0 && picked < n - 1) start_game(opts::Start::QUICK_RACE, g_pd.dirs[picked]);
+        if (picked >= 0 && picked < n - 1) g_pd.pick(picked);
     } else {
         g_pd.on = false;
     }
@@ -741,7 +836,7 @@ void frame() {
     const float W = io.DisplaySize.x, H = io.DisplaySize.y;
     S = std::max(std::min(W / 1280.0f, H / 760.0f), 0.3f);
     if (opts::dark_theme() != g_dark) set_theme(opts::dark_theme());   // (the theme button)
-    const bool modal = g_list_on || g_edit_on || g_pd.on || g_modal_last || g_cap.on || g_pad_quiet;
+    const bool modal = g_list_on || g_edit_on || g_pd.on || g_clean.on || g_modal_last || g_cap.on || g_pad_quiet;
 
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(io.DisplaySize);
@@ -1028,9 +1123,10 @@ void frame() {
     choice_list();
     text_edit();
     profile_dialog();
+    clean_progress();
     // start: the gamepad's Start, F5 (also while nothing is modal)
     if (!modal && (ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false) || ImGui::IsKeyPressed(ImGuiKey_F5, false))) start_game();
-    g_modal_last = g_list_on || g_edit_on || g_pd.on;
+    g_modal_last = g_list_on || g_edit_on || g_pd.on || g_clean.on;
 }
 
 void style() {
@@ -1138,7 +1234,7 @@ int run() {
         bool any = false;
         // idle: wait for input (a few frames after the last one: ImGui settles hover and nav), unless the wheel's
         // live views are on screen
-        const bool live = g_page == opts::WHEEL && !g_game_running;
+        const bool live = (g_page == opts::WHEEL && !g_game_running) || g_clean.on;   // (or the cleaning's progress)
         if ((g_game_running || (idle > 4 && !live)) && SDL_WaitEventTimeout(&e, g_game_running ? -1 : 500)) {
             handle(e);
             any = true;
@@ -1189,6 +1285,7 @@ int run() {
             wheel::start(g_ini);
         }
     }
+    if (g_clean.thread.joinable()) g_clean.thread.join();   // (the window closed while cleaning)
     save_all();
     wheel::release();
     release_renderer();
