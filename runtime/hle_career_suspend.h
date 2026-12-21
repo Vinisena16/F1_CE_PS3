@@ -69,3 +69,4 @@ void hle_mfd_import_suspend(const SuspendMfdSnapshot& in);
 void hle_weather_export_suspend(SuspendWeatherSnapshot& out);
 void hle_weather_import_suspend(const SuspendWeatherSnapshot& in);
 void hle_weather_apply_pending_resume();
+void hle_career_suspend_on_save_ok();

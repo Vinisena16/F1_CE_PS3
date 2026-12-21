@@ -14,7 +14,9 @@
 //   3) sub_0024777C (suspend loader): natively accepts only modes 8 and 9. For mode 10 we
 //      route to sub_002474F4(3, stream, 0), which calls sub_0060E974 -> sub_0060E21C
 //      (which natively restores mgr+5140 and the Career player driver 0xA006D293).
+#include <atomic>
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,7 +25,9 @@
 #include <string>
 
 #include "hle_career_suspend.h"
+#include "host.h"
 #include "kernel.h"
+#include "overlay.h"
 
 namespace fs = std::filesystem;
 
@@ -65,7 +69,7 @@ __attribute__((weak)) void sub_000759F0(PPUContext& __restrict c);
 namespace {
 
 bool g_resumed_career_active = false;
-bool g_saved_ingame_this_run = false;
+std::atomic<bool> g_saved_ingame_this_run{false};
 
 bool career_suspend_enabled() {
     static const bool enabled = [] {
@@ -74,10 +78,36 @@ bool career_suspend_enabled() {
         if (!e || !*e) return false;
         std::string s(e);
         for (char& ch : s) ch = (char)tolower((unsigned char)ch);
-        return s == "1" || s == "true" || s == "on" || s == "yes";
+        return s == "1" || s == "true" || s == "on" || s == "yes" ||
+               s == "autoexit" || s == "2";
     }();
     return enabled;
 }
+
+bool career_suspend_autoexit_enabled() {
+    static const bool enabled = [] {
+        if (g_online_image) return false;
+        const char* e = getenv("F1CE_CAREER_SUSPEND");
+        if (!e || !*e) return false;
+        std::string s(e);
+        for (char& ch : s) ch = (char)tolower((unsigned char)ch);
+        const bool v = (s == "autoexit" || s == "2");
+        if (v) LOG_I("career_suspend: auto-close after successful mid-race save enabled");
+        return v;
+    }();
+    return enabled;
+}
+
+}  // namespace
+
+void hle_career_suspend_on_save_ok() {
+    if (!career_suspend_autoexit_enabled()) return;
+    if (!g_saved_ingame_this_run.exchange(false)) return;
+    LOG_I("career_suspend: mid-race auto save finished ok — requesting clean quit");
+    host::request_quit();
+}
+
+namespace {
 
 constexpr u32 kSidecarMagic = 0x46314353u; // "F1CS"
 constexpr u32 kSidecarVersion = 4;
@@ -95,6 +125,10 @@ struct SuspendSidecarFile {
     u8 career_blob[kCareerBlobSize] = {};
     SuspendWeatherSnapshot weather{};
 };
+static_assert(offsetof(SuspendSidecarFile, career_blob) + kCareerBlobSize <= offsetof(SuspendSidecarFile, weather),
+              "career_blob must stay before weather in SuspendSidecarFile");
+static_assert(offsetof(SuspendSidecarFile, weather) < sizeof(SuspendSidecarFile),
+              "weather must be at the tail of SuspendSidecarFile");
 
 bool g_loaded_career_blob_valid = false;
 u8 g_loaded_career_blob[kCareerBlobSize] = {};
@@ -192,8 +226,17 @@ void load_host_sidecar(u32 expected_profile_id, u32 expected_save_type) {
     SuspendSidecarFile data{};
     in.read(reinterpret_cast<char*>(&data), sizeof(data));
     const std::streamsize got = in.gcount();
-    if (got < (std::streamsize)sizeof(data) || data.magic != kSidecarMagic || data.version != kSidecarVersion) {
-        LOG_W("career_suspend: ignoring invalid/old host sidecar");
+    const std::streamsize min_v3_size = (std::streamsize)offsetof(SuspendSidecarFile, weather);
+    const std::streamsize hdr_size = (std::streamsize)offsetof(SuspendSidecarFile, pen);
+
+    const bool magic_ok = (got >= hdr_size && data.magic == kSidecarMagic);
+    const bool exact_current = (magic_ok && data.version == kSidecarVersion && got >= (std::streamsize)sizeof(data));
+    const bool legacy_compatible = (magic_ok && (data.version == 3u || data.version == 4u) && got >= min_v3_size);
+
+    if (!exact_current && !legacy_compatible) {
+        LOG_W("career_suspend: ignoring invalid/old host sidecar (magic=%08x ver=%u expected_ver=%u got=%lld expected=%zu min_v3=%lld)",
+              data.magic, data.version, kSidecarVersion, (long long)got, sizeof(data), (long long)min_v3_size);
+        overlay::show_note("WARNING: Old mid-race save sidecar ignored (career fallback active)", 5000000);
         return;
     }
     if (expected_profile_id && data.profile_id != expected_profile_id) {
@@ -203,15 +246,18 @@ void load_host_sidecar(u32 expected_profile_id, u32 expected_save_type) {
     }
     hle_penalties_import_suspend(data.pen);
     hle_mfd_import_suspend(data.mfd);
-    if (data.version >= 3 && got >= (std::streamsize)sizeof(data) && data.weather.valid) {
+    if (exact_current && data.weather.valid) {
         hle_weather_import_suspend(data.weather);
+    } else if (!exact_current) {
+        LOG_I("career_suspend: migrated legacy sidecar v%u (%lld/%zu bytes), preserving career_blob/pen/mfd (weather reset)",
+              data.version, (long long)got, sizeof(data));
     }
     if (data.has_career_blob) {
         std::memcpy(g_loaded_career_blob, data.career_blob, kCareerBlobSize);
         g_loaded_career_blob_valid = true;
     }
-    LOG_I("career_suspend: restored host optional state sidecar (profile_id=%08x type=%u mode=%u career_blob=%u dt=%u rel=%u tyre=%d fuel_laps=%d wing=%u)",
-          data.profile_id, expected_save_type, data.game_mode, (unsigned)data.has_career_blob,
+    LOG_I("career_suspend: restored host optional state sidecar (profile_id=%08x type=%u mode=%u ver=%u career_blob=%u dt=%u rel=%u tyre=%d fuel_laps=%d wing=%u)",
+          data.profile_id, expected_save_type, data.game_mode, data.version, (unsigned)data.has_career_blob,
           (unsigned)data.pen.dt_active, (unsigned)data.pen.has_rel_grid, data.mfd.next_tyre,
           data.mfd.next_fuel_laps, (unsigned)data.mfd.next_wing_repair);
 }
@@ -516,9 +562,8 @@ bool career_resume_loop_hook(PPUContext& c) {
     inside = false;
 
     if (g_resumed_career_active) {
-        const bool saved_again = g_saved_ingame_this_run;
+        const bool saved_again = g_saved_ingame_this_run.exchange(false);
         g_resumed_career_active = false;
-        g_saved_ingame_this_run = false;
 
         if (!saved_again) {
             LOG_I("career_suspend: resumed Career race finished — committing Career results and entering Career calendar");
@@ -589,6 +634,16 @@ bool career_resume_loop_hook(PPUContext& c) {
             }
         } else {
             LOG_I("career_suspend: resumed Career race saved again — returning to Main Menu without advancing Career");
+            if (career_suspend_autoexit_enabled()) {
+                LOG_I("career_suspend: auto-close requested after mid-race save");
+                host::request_quit();
+            }
+        }
+    } else if (g_saved_ingame_this_run) {
+        g_saved_ingame_this_run = false;
+        if (career_suspend_autoexit_enabled()) {
+            LOG_I("career_suspend: first mid-race save completed — requesting clean quit");
+            host::request_quit();
         }
     }
 
