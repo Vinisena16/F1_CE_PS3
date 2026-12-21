@@ -213,6 +213,9 @@ void loaded(const Reply& r, int index) {
     if (const Json* v = res.get("driver_positions_game")) s.driver_pos_game = *v;
     if (const Json* v = res.get("engines")) s.engines = *v;
     if (const Json* v = res.get("engine_cars")) s.engine_cars = *v;
+    if (const Json* v = res.get("tracks_meta")) s.tracks_meta = *v;
+    if (const Json* v = res.get("stock_tracks")) s.stock_tracks = *v;
+    s.stray_entities = strings_of(res.get("stray_entities"));
     forms_reset();
     preview_reset();
     request_rims();
@@ -1092,7 +1095,10 @@ void frame() {
         std::string state;
         if (A.loading) state = "LOADING...";
         else if (pack()->season && !A.season.has_template && season_open()) state = "NO TEMPLATE: FILES ONLY";
-        if (!state.empty()) text(dl, F.xbold, 12.5f, ImVec2(W - 20 * S - text_w(F.xbold, 12.5f, state), tabs_y + 20 * S), GREY, state);
+        if (!state.empty()) {
+            const float sx = W - 20 * S - text_w(F.xbold, 12.5f, state);
+            if (sx > tx + 10 * S) text(dl, F.xbold, 12.5f, ImVec2(sx, tabs_y + 20 * S), GREY, state);
+        }
         dl->AddLine(ImVec2(20 * S, tabs_y + tabs_h), ImVec2(W - 20 * S, tabs_y + tabs_h), G(230), 1);
     }
     if (!pack()) {

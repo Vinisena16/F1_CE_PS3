@@ -49,7 +49,8 @@ const char* USED_LEGEND =
     "(white = reflective, black = matte); the cars that had one reflectivity all over get a white mask, which Build adds to "
     "the car once it is edited.";
 const char* NAMES[SECTIONS] = {"TEAMS", "DRIVERS", "RIMS & TYRES", "STEERING WHEELS", "PIT CREWS & GARAGE",
-                               "CLASSIC CARS", "EXTRA DRIVERS", "DRIVER PREVIEWS", "POINTS", "AUDIO", "PLAYER HELMETS", "LIVERY EDITOR"};
+                               "CLASSIC CARS", "EXTRA DRIVERS", "DRIVER PREVIEWS", "POINTS", "AUDIO", "TRACKS",
+                               "PLAYER HELMETS", "LIVERY EDITOR"};
 
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 
@@ -1656,6 +1657,143 @@ void helmets_page(float x0, float y0, float x1, float y1) {
     card_grid_end();
     detail_end();
 }
+// ---------------------------------------------------------------- tracks (Track Manager MVP)
+bool g_track_busy = false;
+
+void import_track_src(const std::string& src) {
+    if (src.empty() || !pack() || !pack()->season || g_track_busy) return;
+    if (A.dirty && !save()) return;
+    if (usrdir().empty()) {
+        message("Import track", "Choose the game folder first (importing a track needs the stock offline.wad).");
+        return;
+    }
+    Json req = Json::object();
+    req["cmd"] = Json::string("track_import");
+    req["game"] = Json::string(A.game_dir);
+    req["pack"] = Json::string(pack()->path);
+    req["src"] = Json::string(src);
+    g_track_busy = true;
+    const int index = A.cur;
+    backend::request(req, [index](const Reply& r) {
+        g_track_busy = false;
+        if (index != A.cur) return;
+        for (const std::string& l : r.log) log(l);
+        if (!r.ok) {
+            message("Import track", "Track could not be imported:\n\n" + r.error);
+            return;
+        }
+        const std::string slot = r.result.str("slot");
+        const std::string name = r.result.str("name");
+        if (!slot.empty()) A.sel[TRACKS] = slot;
+        reload_pack();
+        toast("Imported " + (name.empty() ? slot : name));
+    });
+}
+
+void ask_import_track_zip() {
+    pick_file("Import a track mod (.zip)", {{"Zip files", "zip"}}, [](const std::string& p) { import_track_src(p); });
+}
+
+void ask_import_track_folder() {
+    pick_folder(pack() ? pack()->path : "", [](const std::string& p) { import_track_src(p); });
+}
+
+void revert_track_slot(const std::string& slot) {
+    if (slot.empty() || !pack() || !pack()->season || g_track_busy) return;
+    if (A.dirty && !save()) return;
+    if (usrdir().empty()) {
+        message("Revert track", "Choose the game folder first (reverting a track needs the stock offline.wad).");
+        return;
+    }
+    Json req = Json::object();
+    req["cmd"] = Json::string("track_revert");
+    req["game"] = Json::string(A.game_dir);
+    req["pack"] = Json::string(pack()->path);
+    req["slot"] = Json::string(slot);
+    g_track_busy = true;
+    const int index = A.cur;
+    backend::request(req, [index, slot](const Reply& r) {
+        g_track_busy = false;
+        if (index != A.cur) return;
+        for (const std::string& l : r.log) log(l);
+        if (!r.ok) {
+            message("Revert track", "Track could not be reverted:\n\n" + r.error);
+            return;
+        }
+        reload_pack();
+        toast("Reverted " + slot + " to stock");
+    });
+}
+
+void track_detail(Json& t, bool editable) {
+    const std::string id = t.str("id");
+    const std::string circuit = t.str("circuit_name");
+    const std::string folder = t.str("folder");
+    const Json* meta = A.season.tracks_meta.get(id);
+    const bool custom = meta && meta->type == Json::OBJ;
+    detail_header(circuit.empty() ? id : circuit, "Slot id: " + id + (folder.empty() ? "" : "   ·   " + folder),
+                  custom ? "CUSTOM" : "STOCK");
+
+    if (!A.season.stray_entities.empty()) {
+        std::string list;
+        for (size_t i = 0; i < A.season.stray_entities.size(); i++)
+            list += (i ? ", " : "") + A.season.stray_entities[i];
+        note("WARNING: This pack contains stray entities.bin outside DATABASE/ (" + list +
+                 "). Remove those files and import custom tracks here so custom drivers are not overwritten in-game.",
+             RED);
+        ImGui::Dummy(ImVec2(0, 6 * S));
+    }
+
+    {
+        Row row;
+        if (row("imp_zip", "Import Track (.zip)", Btn::PRIMARY,
+                "Import a custom track .zip (native track.json or legacy mod)", !g_track_busy))
+            ask_import_track_zip();
+        if (row("imp_dir", "Import Track (Folder)", Btn::LIGHT,
+                "Import an extracted custom track folder", !g_track_busy))
+            ask_import_track_folder();
+        if (custom && row("rev_trk", "Revert to Stock", Btn::LIGHT,
+                          "Remove custom track files for this slot and restore stock track data", !g_track_busy)) {
+            const std::string mod_name = meta->str("name");
+            confirm("Revert track to stock",
+                    "Remove custom track \"" + (mod_name.empty() ? id : mod_name) + "\" from slot " + id +
+                        " and restore the original track data?\n\nDrivers, teams, cars, and other custom tracks will stay untouched.",
+                    "Revert", [id] { revert_track_slot(id); });
+        }
+    }
+
+    if (custom) {
+        std::string info = "Installed mod: " + meta->str("name");
+        if (!meta->str("version").empty()) info += " v" + meta->str("version");
+        if (!meta->str("author").empty()) info += " by " + meta->str("author");
+        if (const Json* files = meta->get("files"); files && files->type == Json::ARR)
+            info += "   ·   " + std::to_string(files->a.size()) + " file(s) in TRACKS/" + meta->str("slot_folder") + "/";
+        note(info);
+    } else {
+        note("Stock track slot. Use Import Track (.zip or Folder) to install a custom track into its target slot "
+             "(merges only the track record into DATABASE/entities.json and DATABASE/offline.wad/entities.bin).");
+    }
+
+    if (editable) {
+        group_title("Track information", "Metadata stored in DATABASE/entities.json (Save and Build after editing)");
+        Grid g = grid_begin(3, 220);
+        const std::string p = "tracks|" + id + "|";
+        record_field(g, p, t, "circuit_name", "Circuit name");
+        record_field(g, p, t, "short_name", "Short name");
+        record_field(g, p, t, "city", "City");
+        record_field(g, p, t, "gp_name", "Grand Prix");
+        record_field(g, p, t, "official_gp_name", "Official GP name");
+        nationality_field(g, t);
+        record_field(g, p, t, "laps", "Laps");
+        record_field(g, p, t, "length_km", "Length (km)");
+        record_field(g, p, t, "first_gp_year", "First GP year");
+        grid_end(g);
+    } else {
+        group_title("Stock track info", "This pack has no DATABASE/entities.json yet; importing a track creates it automatically.");
+        note(t.str("gp_name") + "   ·   " + t.str("city") + " (" + t.str("nationality") + ")   ·   " +
+             fmt(t.get("laps")) + " laps   ·   " + fmt(t.get("length_km")) + " km");
+    }
+}
 }  // namespace
 
 // ---------------------------------------------------------------- rows of the season
@@ -1696,6 +1834,12 @@ std::vector<Json*> rows_of(int section) {
         if (Json* ds = A.season.ents.get("drivers"))
             for (Json& d : ds->a)
                 if (contains(s.race_drivers, d.str("id")) == (section == DRIVERS)) v.push_back(&d);
+    } else if (section == TRACKS) {
+        if (Json* ts = A.season.ents.get("tracks"); ts && !ts->a.empty()) {
+            for (Json& t : ts->a) v.push_back(&t);
+        } else if (A.season.stock_tracks.type == Json::ARR) {
+            for (Json& t : A.season.stock_tracks.a) v.push_back(&t);
+        }
     }
     return v;
 }
@@ -1788,6 +1932,11 @@ void page(int s, float x0, float y0, float x1, float y1) {
                 auto e = EXTRA_DRIVERS.find(id);
                 const std::string who = e != EXTRA_DRIVERS.end() ? e->second : classic_cars.count(id) ? classic_cars[id] : id;
                 rows.push_back({who, r->str("display_name") + "   (" + id + ")"});
+            } else if (s == TRACKS) {
+                std::string n = r->str("circuit_name");
+                if (n.empty()) n = r->str("short_name");
+                const bool custom = A.season.tracks_meta.has(id);
+                rows.push_back({n.empty() ? id : n, id, custom ? "Custom" : "Stock"});
             } else {
                 rows.push_back({team_name(*r), id});
             }
@@ -1814,6 +1963,15 @@ void page(int s, float x0, float y0, float x1, float y1) {
         help = "Each team's pit crew and its parts of the pit garages: edit the pictures, then Build.";
     } else if (s == EXTRA) {
         help = "The drivers who are not on the entry list: the player, the classic cars' drivers, the safety car and the ghost car. Their order is fixed.";
+    } else if (s == TRACKS) {
+        buttons = [] {
+            Row row;
+            if (row("imp_zip_l", "Import ZIP", Btn::PRIMARY, "Import a custom track .zip", !g_track_busy))
+                ask_import_track_zip();
+            if (row("imp_dir_l", "Folder", Btn::LIGHT, "Import an extracted custom track folder", !g_track_busy))
+                ask_import_track_folder();
+        };
+        help = "Import custom tracks without touching drivers or teams.";
     }
     const int sel = left_list(s, rows, ids, x0, y0, x0 + lw, y1, buttons, help);
     if (!detail_begin("detail", x0 + lw + gap, y0, x1, y1)) return detail_end();
@@ -1842,7 +2000,13 @@ void page(int s, float x0, float y0, float x1, float y1) {
         }
         return detail_end();
     }
-    Json* r = sel >= 0 ? find_row(s == DRIVERS || s == EXTRA ? "drivers" : "teams", ids[sel]) : nullptr;
+    const char* sec_key = s == DRIVERS || s == EXTRA ? "drivers" : s == TRACKS ? "tracks" : "teams";
+    Json* r = sel >= 0 ? find_row(sec_key, ids[sel]) : nullptr;
+    bool track_editable = (r != nullptr);
+    if (!r && s == TRACKS && sel >= 0 && A.season.stock_tracks.type == Json::ARR) {
+        for (Json& t : A.season.stock_tracks.a)
+            if (t.str("id") == ids[sel]) { r = &t; break; }
+    }
     if (!r) {
         empty_page(ids.empty() ? "Nothing in this pack" : "Choose a row on the left");
     } else {
@@ -1850,6 +2014,7 @@ void page(int s, float x0, float y0, float x1, float y1) {
         if (s == TEAMS || s == CLASSIC) team_detail(s, *r);
         else if (s == DRIVERS || s == EXTRA) driver_detail(s, *r);
         else if (s == RIMS) rims_detail(*r);
+        else if (s == TRACKS) track_detail(*r, track_editable);
         ImGui::PopID();
     }
     detail_end();

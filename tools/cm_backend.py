@@ -43,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import audio  # noqa: E402
 import gtf  # noqa: E402
 import season_pack  # noqa: E402
+import track_merge  # noqa: E402
 from season_pack import entities  # noqa: E402
 
 PROTOCOL = sys.stdout
@@ -312,6 +313,10 @@ def cmd_open(a):
     pos = load_json(pack / season_pack.DRIVER_POSITIONS) or {}
     driver_positions = {t: {k: pos.get(t, {}).get(k, p[k]) for k in season_pack.DRIVER_POSITION_KEYS}
                         for t, p in game_pos.items()}
+    stray_entities = track_merge.find_stray_entities_bins(pack)
+    if stray_entities:
+        log.append(f'WARNING: stray entities.bin outside DATABASE/ ({", ".join(stray_entities)}) — '
+                   f'this can override custom drivers in-game; import tracks via the Tracks tab instead')
     return {
         'ents': ents, 'dyn': dyn, 'roles': roles, 'files': files, 'figures': figures,
         'has_template': bool(manifest), 'specular_maps': 'specular_maps' in manifest,
@@ -327,6 +332,8 @@ def cmd_open(a):
         'points_header': season_pack.POINTS_TXT.rsplit('\n', 2)[0],
         'driver_positions': driver_positions, 'driver_positions_game': game_pos,
         'engines': load_json(pack / audio.ENGINES_JSON) or {}, 'engine_cars': engine_cars(ents or original or {}),
+        'tracks_meta': track_merge.load_tracks_state(pack).get('tracks') or {}, 'stray_entities': stray_entities,
+        'stock_tracks': (original or {}).get('tracks') or [],
         'log': log,
     }
 
@@ -541,9 +548,32 @@ def cmd_driver_model(a):
     return info
 
 
+def cmd_track_import(a):
+    usr = usrdir(a.get('game'))
+    if not usr:
+        raise ValueError('importing a track needs the game folder')
+    res = track_merge.import_track(Path(a['pack']), Path(a['src']), usr)
+    msg = (f"track '{res['name']}' imported into slot {res['slot']} ({res['slot_folder']}): "
+           f"{res['installed_count']} file(s) ({res['source']})")
+    if res['stripped']:
+        msg += f"; stripped {', '.join(res['stripped'])}"
+    print(msg)
+    return res
+
+
+def cmd_track_revert(a):
+    usr = usrdir(a.get('game'))
+    if not usr:
+        raise ValueError('reverting a track needs the game folder')
+    res = track_merge.revert_track(Path(a['pack']), a['slot'], usr)
+    print(f"track slot {res['slot']} ({res['slot_folder']}) reverted to stock")
+    return res
+
+
 COMMANDS = {'open': cmd_open, 'rims': cmd_rims, 'new_maker': cmd_new_maker, 'backdrop': cmd_backdrop,
             'helmet_model': cmd_helmet_model, 'driver_model': cmd_driver_model, 'commentary': cmd_commentary,
             'clip_play': cmd_clip_play, 'engine_play': cmd_engine_play, 'music': cmd_music, 'play': cmd_play, 'stop': cmd_stop,
+            'track_import': cmd_track_import, 'track_revert': cmd_track_revert,
             'ping': lambda a: 'pong'}
 
 
