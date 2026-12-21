@@ -325,6 +325,23 @@ whenever a draw samples them. Uploaded textures can stay SHADER_READ_ONLY_OPTIMA
 **Expected.** The MSAA-off main pass at or below the 4x time, possibly 10-20% off other passes; on the Deck the gain
 depends on W8's result. High effort: do it after W1, W5 and W8.
 
+**Tried 2026-12-21, no gain, reverted** (patch: `out/w9_w10_layouts_barriers.patch`, local only, with W10). `Img::tracked` = single-sample images with attachment + sampled
+usage (surfaces, depth buffers): created in TRANSFER_DST (clear_new / a blit), then the read-only layout at rest
+(descriptors written with it, `sampled_layout`), the attachment layout while their pass is open (`begin_pass` /
+`resolve_ms` move them, `end_pass` moves them back inside its barrier: `layout_to` / `layout_rest`), TRANSFER_SRC/DST
+around copies and blits (read_image, write-back, rescale, cube copies, present, `method_2d`; a copy within one image in
+GENERAL). A draw that samples the depth buffer it tests against without writing depth gets a read-only depth pass
+(DEPTH_STENCIL_READ_ONLY attachment, STORE_OP_NONE; `begin_pass(s, DEPTH_READ)`; such a pass is not ended by that
+sampling); any other feedback loop demotes the image to GENERAL for good with new descriptors (`demote_layout`, logged).
+With MSAA off the main depth was demoted before the read-only depth pass existed; now nothing is. `F1CE_VK_LAYOUTS=0`:
+everything GENERAL as before. PC (exe `build-base/f1ce_w9b.exe`, same-exe A/B): neutral, MSAA 4x GPU 11.1 vs 11.2 ms,
+MSAA off main pass 7.4-7.6 -> 7.3 ms but between passes +0.2 ms, GPU 11.0-11.1 both. Visuals (30 fps dumps, MSAA 4x
+and off), `F1CE_HEAP_CHECK=1` 0 hazards, no "sampled in layout" warnings. **Deck** (user, 2026-12-21, 60 fps, MSAA 4x,
+2 rounds of base / W9 / W9+W10 from one AppImage via the switches): driving fps 49.2/48.3 vs 48.3/48.4 vs 48.8/48.5, GPU
+16.2-16.6 ms, the single-sample post passes 1.2 ms each in all: no change, no glitches. RADV (like the Windows driver)
+already keeps sampled images compressed in GENERAL; W8 paid only because the MSAA images had no sampled usage. Not
+measured: the Deck with MSAA off.
+
 ### W10. GPU: narrower barriers at pass ends
 
 `end_pass()` (`:516`) always emits `memory_barrier()` (`:379`): ALL_COMMANDS -> ALL_COMMANDS, MEMORY_WRITE ->
@@ -334,6 +351,15 @@ MEMORY_READ | MEMORY_WRITE (a full drain plus cache flush / invalidate, host sco
 the barrier at a "target change" when nothing written since the last barrier is read next (a per-image "written since
 the last barrier" flag). Also narrow `memory_barrier(s.ucb)` in `submit()` to transfer / compute -> graphics. Expected
 0.2-0.5 ms on the PC; low priority.
+
+**Tried 2026-12-21, no gain, reverted** (same patch as W9). `memory_barrier`, `layout_to` and so every pass end use
+`GFX_STAGES` (vertex / fragment shader, fragment tests, colour output, transfer) with attachment / transfer writes ->
+sampled / attachment / transfer reads (`gfx_scope`); the upload command buffer keeps the full barrier at submit
+(`full_barrier`); copies the host reads (write-back, read_image) get `host_read_barrier`. The "nothing read next" skip
+was not done. `F1CE_VK_BARRIERS=full`: as before. PC (exe `build-base/f1ce_w10.exe`, 3 dry pairs + 1 rain pair): GPU
+11.1 vs 11.1-11.2 ms, rain 11.8 both, between passes 1.4 both (rain 1.9 -> 1.8): neutral on the Windows AMD driver.
+Visuals, heap check, the lighting-table write-back as before. Deck (see W9): between passes 3.2 ms with full or narrow
+barriers: the pass-break cost is the resolves themselves, not the cache flushes.
 
 ### W11. GPU experiment (Deck): hardware sRGB decode instead of the shader polynomial
 
@@ -345,12 +371,31 @@ decodes before filtering (today: after), so compare the FW18 tyres, the Bahrain 
 reference images before keeping it: the user is sensitive to tone changes ([[f1ce-fw18-black-tyres]]). Behind a switch,
 measured on the Deck.
 
+**Measured 2026-12-21.** Upper bound with a temporary switch that drops the decode (wrong colours): PC GPU 11.0 ->
+~10.55 ms per frame (main pass 6.7 -> 5.9). Deck (user, 2026-12-21, same kit as W12): without the decode driving fps
+50.6-50.9 vs 49.2-49.6 with it (+3-4%), GPU 13.6-14.4 vs 16.1-16.4 ms even at a lower GPU clock (600-640 vs ~890 MHz):
+the decode is costly there, but without it the Deck becomes CPU-limited (CPU clock up to 3.0 GHz). **Not done**
+(user, 2026-12-21): at most ~4% on the Deck for a large change and a tone change (hardware decodes before filtering,
+the shader after; the GeForce 7-era RSX probably also converted after filtering). The Deck at 60 fps is near its CPU
+limit too: CPU items (W14, W15) come first.
+
 ### W12. GPU, investigate: vertex pulling cost
 
 `va_fetch()` (`rsx_common.cpp:243-267`) decodes each attribute per vertex through a runtime type switch, one buffer
 select (ring / heap) and a 32-bit load per component (16-bit formats load the same word twice). Measure first
 (`F1CE_GPU_DRAW_PROF=1`, or Radeon GPU Profiler if the user installs it) whether the vertex shaders matter in the 7 ms
 main pass before changing anything (e.g. one load per 4 bytes of record, or variants per attribute-format set).
+
+**Measured + done 2026-12-21.** Temporary switches (removed again), same exe: a 1x1 scissor on every draw
+(vertex work only) and `va_fetch` returning a made-up value (no attribute loads). RX 6600, 1920x1080 MSAA 4x main pass:
+6.3-6.7 ms in full, 1.7-2.1 ms vertex-only, 0.7-0.8 ms vertex-only without fetching: the attribute fetch was ~1.2 ms.
+New `va_fetch` (rsx_common.cpp, GL and Vulkan): the buffer chosen once per attribute (the per-load ring / heap `?:` may
+load both), one load per word the attribute spans (at most five), a funnel shift for unaligned records, every component
+from those registers; same values. Vertex-only 1.94 -> 1.56 ms (-0.38), but the full frame is unchanged on the PC (GPU
+11.1 vs 11.1-11.2 ms, 3 pairs): the vertex work overlaps the pixel work there. Visuals (30 fps dumps: cars, crowd,
+start lights, HUD; OpenGL too), heap check 0. Every vertex shader changes: a one-time compile on the first start
+(Vulkan ~140 modules; OpenGL rebuilt all 1257 programs, 241 s in a hidden window). **Deck** (user, 2026-12-21, 60 fps,
+MSAA 4x, 2 rounds): driving fps 48.4/48.9 -> 49.2/49.6 (+1.6%), minimum 43.9-44.0 -> 44.7-45.0.
 
 ### W13. CPU: the `usbd` thread polls every 2 ms forever
 
@@ -399,11 +444,10 @@ index conversion 0.4-0.6 ms for ~400-460k geometry-job indices per frame, alread
 index), so nothing cheap there. Moving the hashing to the parse thread saves at most ~1.6 ms (PC) / ~2.7 ms (Deck, 1.7x)
 of render-thread time; it needs the region bookkeeping (RawRegion first/count, sentinels) split between two threads.
 
-## Product questions for the user (ask, do not decide)
+## Product questions for the user (answered 2026-12-21)
 
-- Vulkan as the default renderer on Windows (W4).
-- Steam Deck at 60 fps: MSAA 2x or off in the Deck preset until W8 is measured (MSAA off = -3..-4.5 ms GPU per frame
-  there, 2026-12-10).
+- Vulkan as the default renderer on Windows (W4): **no**, the renderer stays the player's choice; do not change defaults.
+- Steam Deck MSAA preset at 60 fps: **no Deck preset for now.**
 
 ## Tried, no gain (do not retry)
 
@@ -411,7 +455,8 @@ This session: `F1CE_CUBE_HZ=half` (no pacing gain), 4 instead of 5 SPU workers o
 12: not CPU-bound on this PC). Earlier (memory): any shadow-rate change (forbidden), w0 scheduling / priority / rule-2
 joins (main's wait moves to the renderer), parser blocking without a spin (-5% at 4 CPUs), AVX2 gather or branch-free
 culls (slower on Zen 3), the native job command loop (0 gain), SPU AOT indirect self-loops / leaf inlining,
-`F1CE_LLAR_BLOCK`, split MSAA resolves on the PC, FP hash memo alone, attribute group dedup.
+`F1CE_LLAR_BLOCK`, split MSAA resolves on the PC, FP hash memo alone, attribute group dedup. 2026-12-21: W9 (layouts
+for single-sample targets) and W10 (narrow barriers): no gain on the PC or the Deck, reverted.
 
 ## Measurement protocol
 
