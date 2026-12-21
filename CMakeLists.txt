@@ -63,6 +63,7 @@ set(RUNTIME_SOURCES
   runtime/lineup.cpp
   runtime/grid.cpp
   runtime/classic_race.cpp
+  runtime/career_start.cpp
   runtime/car_log.cpp
   runtime/ai_skill.cpp
   runtime/hle_sys.cpp

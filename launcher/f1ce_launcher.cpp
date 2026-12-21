@@ -266,6 +266,14 @@ Combo g_combos[] = {
      GAME, L"The light of races, Grands Prix and practice. The folders of ENVIRONMENTS are your own presets."},
     {L"Time Trial environment", L"F1CE_TT_ENV", {{L"Sunset (original)", nullptr}, {L"Early afternoon", L"afternoon"}},
      0, GAME, L"The light of Time Trial and tests. The folders of ENVIRONMENTS are your own presets."},
+    // the offers at the start of a new career (runtime/career_start.cpp)
+    {L"Career start", L"F1CE_CAREER_START",
+     {{L"Living legend (very easy)", L"legend"}, {L"Famous driver (easy)", L"famous"},
+      {L"Rising star (medium)", L"rising"}, {L"Pay driver (hard)", L"pay"},
+      {L"Who are you? (very hard, original)", nullptr}}, 4, GAME,
+     L"New careers only. Living legend: every team offers its first seat, no trial. Famous driver: every team offers "
+     L"its second seat, no trial. Rising star: every team offers a trial for its second seat. Pay driver: Toro Rosso, "
+     L"Super Aguri and Midland offer their second seat, no trial. Who are you?: the original, three trials."},
     // the game's language when its menu is skipped (F1CE_SKIP_INTRO); otherwise the one the menu starts on
     // (runtime/hle_boot.cpp)
     {L"Language", L"F1CE_LANGUAGE",

@@ -159,6 +159,17 @@ std::vector<Option> make_options() {
         o.experimental = true;
         v.push_back(o);
     }
+    v.push_back(header(MODS, "Career"));
+    v.push_back(choice(MODS, "Career start", "F1CE_CAREER_START",
+                       {{"Living legend (very easy)", "legend"}, {"Famous driver (easy)", "famous"},
+                        {"Rising star (medium)", "rising"}, {"Pay driver (hard)", "pay"},
+                        {"Who are you? (very hard, original)", nullptr}}, 4,
+                       "The offers at the start of a new career. Living legend: every team offers you its first "
+                       "driver's seat, no trial. Famous driver: every team offers its second seat, no trial. Rising "
+                       "star: every team offers a trial for its second seat. Pay driver: the backmarker teams that offer "
+                       "a trial in the original game (Toro Rosso, Super Aguri, Midland) offer their second seat, no "
+                       "trial. Who are you?: the original, three trials. Only for careers started with it: a saved "
+                       "career keeps the start it had."));
     v.push_back(header(MODS, "Environment"));
     v.push_back(choice(MODS, "Race environment", "F1CE_RACE_ENV",
                        {{"Early afternoon (original)", nullptr}, {"Sunset", "sunset"}}, 0,
