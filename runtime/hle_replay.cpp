@@ -278,6 +278,34 @@ void step_car(const Replay& r, int dir) {
     LOG_I("replay: watching car %d/%zu entity %08x (index %d)", i + 1, (int)cars.size(), e, (s32)ld32(e + 0x6C));
 }
 
+}  // namespace
+
+int replay_watched_slot() {
+    if (!alive()) return -1;
+    const Replay r = find_replay();
+    if (!r.world || !mem::readable(r.world + 0x208, 4)) return -1;
+    const s32 slot = (s32)ld32(r.world + 0x208);
+    return (slot >= 0 && slot < 22) ? (int)slot : -1;
+}
+
+bool replay_watch_slot(int slot) {
+    if (!alive() || slot < 0 || slot >= 22) return false;
+    const Replay r = find_replay();
+    if (!r.world) return false;
+    const std::vector<u32>& cars = race_cars(r.world);
+    for (u32 e : cars) {
+        if (mem::readable(e + 0x6C, 4) && (int)ld32(e + 0x6C) == slot) {
+            st32(r.world + 0x21C, e);
+            st32(r.world + 0x208, (u32)slot);
+            LOG_I("replay: watching car slot %d entity %08x (tower click)", slot, e);
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+
 void handle_input(const Replay& r) {
     const host::PadState p = host::pad_state();
     const u16 d1 = p.digital1, d2 = p.digital2;

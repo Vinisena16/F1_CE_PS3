@@ -246,6 +246,16 @@ Combo g_combos[] = {
       {L"km/h", L"kmh"},
       {L"mph", L"mph"}}, 0, FRAMERATE,
      L"Shows a clean digital speed readout next to the bottom-right tachometer while driving."},
+    {L"22-car timing tower", L"F1CE_TIMING_TOWER",
+     {{L"Off", nullptr},
+      {L"On sector (auto)", L"1"},
+      {L"Always on", L"2"}}, 0, FRAMERATE,
+     L"Shows a 22-driver leaderboard with live gaps to your car (F1 06 style), either popping up "
+     L"for ~8.5 s at each sector crossing or staying on screen. Press F8 in-game to cycle modes."},
+    {L"Timing tower player label", L"F1CE_TIMING_TOWER_DRIVER",
+     {{L"YOU", nullptr},
+      {L"Driver code (e.g. RAI)", L"1"}}, 0, FRAMERATE,
+     L"Choose whether your highlighted row in the 22-car timing tower displays YOU or the driver's 3-letter code."},
     // in-game cameras (runtime/hle_camera.cpp): the second TV pod camera of the view cycle as a broadcast T-cam, and
     // the right stick turning the chase cameras
     {L"Onboard TV camera", L"F1CE_TVCAM",
