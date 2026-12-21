@@ -519,7 +519,7 @@ template <class F> bool wait_until(std::unique_lock<std::mutex>& lk, u64 timeout
         g.cv.wait(lk, ready);
         return true;
     }
-    return g.cv.wait_for(lk, std::chrono::microseconds(timeout_us), ready);
+    return cv_wait_us(g.cv, lk, timeout_us, ready);
 }
 bool readable(const VSock& s) {
     if (s.type == 2) return !s.rxq.empty();
@@ -823,7 +823,7 @@ HLE_FUNC(socketpoll) {
     if (!r && timeout != 0) {
         auto pred = [&] { return scan() != 0; };
         if (timeout < 0) g.cv.wait(lk, pred);
-        else g.cv.wait_for(lk, std::chrono::milliseconds(timeout), pred);
+        else cv_wait_us(g.cv, lk, (u64)timeout * 1000, pred);
         r = scan();
     }
     RET(r);
@@ -857,7 +857,7 @@ HLE_FUNC(socketselect) {
     if (!r && us) {
         auto pred = [&] { return scan() != 0; };
         if (us == ~0ull) g.cv.wait(lk, pred);
-        else g.cv.wait_for(lk, std::chrono::microseconds(us), pred);
+        else cv_wait_us(g.cv, lk, us, pred);
         r = scan();
     }
     for (int k = 0; k < 3; k++)

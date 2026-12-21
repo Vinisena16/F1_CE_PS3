@@ -15,7 +15,7 @@ namespace {
 template <typename Pred>
 bool wait_for(std::unique_lock<std::mutex>& lk, std::condition_variable& cv, u64 timeout_us, Pred pred) {
     if (!timeout_us) { cv.wait(lk, pred); return true; }
-    return cv.wait_for(lk, microseconds(timeout_us), pred);
+    return cv_wait_us(cv, lk, timeout_us, pred);
 }
 
 // ------------------------------------------------------------------ mutex / cond
@@ -89,7 +89,7 @@ void timer_thread(std::shared_ptr<Timer> t) {
     while (!t->destroyed) {
         if (!t->running) { t->cv.wait(lk); continue; }
         u64 now = time_usec();
-        if (now < t->next) { t->cv.wait_for(lk, microseconds(t->next - now)); continue; }
+        if (now < t->next) { t->cv.wait_for(lk, cv_slice(t->next - now)); continue; }
         if (t->queue) event_queue_push(t->queue, t->source, t->d1, t->d2, t->next);
         if (t->period) t->next += t->period;
         else t->running = false;
@@ -226,7 +226,7 @@ SYS(cond_wait) {
     u64 timeout = ARG(1);
     bool ok;
     if (timeout)
-        ok = cd->cv.wait_for(clk, microseconds(timeout), [&] { return cd->pending > 0; });
+        ok = cv_wait_us(cd->cv, clk, timeout, [&] { return cd->pending > 0; });
     else {
         cd->cv.wait(clk, [&] { return cd->pending > 0; });
         ok = true;

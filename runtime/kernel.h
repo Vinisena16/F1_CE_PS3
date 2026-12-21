@@ -5,6 +5,7 @@
 #include <x86intrin.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
@@ -213,6 +214,26 @@ extern const u64 g_tsc_scale;   // microseconds per tick, 32.32 fixed point
 FORCE_INLINE u64 prof_usec() { return (u64)(((unsigned __int128)__rdtsc() * g_tsc_scale) >> 32); }
 void sleep_usec(u64 us);
 void sleep_until_precise(u64 t);   // core.cpp: until time_usec() == t, without the ~2 ms overshoot of sleep_for
+// Timed condition-variable waits without libc++'s spin on Windows: its Win32 backend truncates the remaining time to
+// whole ms, so the predicate overload of wait_for re-waits 0 ms (returns at once) over the sub-ms tail of every timeout
+// (measured 2026-12-21: ~175 us of CPU per 2 ms wait, ~620 us per 1 ms wait). cv_slice rounds a wait up to whole ms
+// instead: a timeout ends up to ~1 ms after its deadline, never before.
+inline std::chrono::microseconds cv_slice(u64 us) {
+#ifdef _WIN32
+    return std::chrono::microseconds((us + 999) / 1000 * 1000 + 500);   // (the backend truncates it to the rounded-up ms)
+#else
+    return std::chrono::microseconds(us);
+#endif
+}
+template <class CV, class Lock, class Pred> bool cv_wait_us(CV& cv, Lock& lk, u64 timeout_us, Pred pred) {
+    const u64 deadline = time_usec() + timeout_us;
+    while (!pred()) {
+        const u64 now = time_usec();
+        if (now >= deadline) return false;
+        cv.wait_for(lk, cv_slice(deadline - now));
+    }
+    return true;
+}
 void raise_thread_priority(bool highest = false);   // core.cpp: threads on the frame's critical path (F1CE_PRIO=0: off)
 void lower_thread_priority(int nice);               // core.cpp: background threads, Linux only (F1CE_PRIO=0: off)
 u64 process_cpu_usec();   // user + kernel time of all threads

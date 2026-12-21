@@ -149,7 +149,7 @@ HLE_FUNC(sys_lwmutex_lock) {
     u64 timeout = ARG(1);
     auto handed = [&] { return m->owner == me; };
     if (timeout) {
-        if (!m->cv.wait_for(lk, std::chrono::microseconds(timeout), handed)) {
+        if (!cv_wait_us(m->cv, lk, timeout, handed)) {
             m->waiters.erase(std::find(m->waiters.begin(), m->waiters.end(), me));
             RET(CELL_ETIMEDOUT);
         }

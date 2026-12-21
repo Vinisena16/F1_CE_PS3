@@ -214,8 +214,12 @@ void usbd_thread(PPUContext& c) {
         Transfer t{};
         bool have = false, attach = false, detach = false;
         {
+            // Every 2 ms with a wheel, every 100 ms without one (wheel_sdl.cpp scans for one once a second); queued
+            // transfers wake the thread. No predicate overload: libc++ on Windows truncates the timeout to whole ms and
+            // its predicate loop then spins over the sub-ms remainder (~175 us of CPU per 2 ms wait, 0.18 cores).
             std::unique_lock lk(g_mutex);
-            g_cv.wait_for(lk, std::chrono::microseconds(2000), [] { return !g_queue.empty(); });
+            if (g_queue.empty())
+                g_cv.wait_for(lk, std::chrono::milliseconds(was_connected || g_attached ? 2 : 100));
             if (!g_queue.empty()) {
                 t = g_queue.front();
                 g_queue.pop_front();

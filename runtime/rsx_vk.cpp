@@ -312,6 +312,7 @@ struct Img {
     u32 w = 0, h = 0, nlevels = 1, id = 0;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     bool cube = false;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;   // for good (attachment-only images: the attachment layout)
     bool ms_target = false;   // receives a multisampled surface's resolve (its colour, or the depth attached to it)
     std::vector<std::pair<u64, u32>> slots;   // descriptor array entries using it
     u32 last_sampler = ~0u, last_slot = 0;    // the entry tex_slot gave last (no map lookup when drawn again the same way)
@@ -400,7 +401,9 @@ void memory_barrier(VkCommandBuffer cb) {
 constexpr VkFormat COLOR_FMT = VK_FORMAT_R8G8B8A8_UNORM;
 bool is_depth(VkFormat f) { return f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT; }
 
-// a new image in the GENERAL layout (the transition runs first, in the upload command buffer)
+// A new image in the GENERAL layout (the transition runs first, in the upload command buffer). Attachment-only images (the
+// multisampled targets, the null depth) live in the attachment layout instead: RADV keeps colour (FMASK/DCC) and depth
+// (HTILE) compression in GENERAL only for images it makes TC-compatible, which needs sampled / transfer usage.
 Img* make_image(u32 w, u32 h, u32 levels, VkFormat fmt, VkImageUsageFlags usage, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool cube = false) {
     Img* im = new Img;
     im->w = w; im->h = h; im->nlevels = levels; im->fmt = fmt; im->cube = cube; im->id = g_img_id++;
@@ -428,8 +431,10 @@ Img* make_image(u32 w, u32 h, u32 levels, VkFormat fmt, VkImageUsageFlags usage,
     if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
         im->att = make_view(im->img, fmt, vt, depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layers);    if (usage & VK_IMAGE_USAGE_STORAGE_BIT)
         for (u32 l = 0; l < levels; l++) im->levels[l] = make_view(im->img, fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, l, 1, 1);
+    constexpr VkImageUsageFlags ATT = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (!(usage & ~ATT)) im->layout = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     image_barrier(g_ucb, im->img, depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                  VK_IMAGE_LAYOUT_UNDEFINED, im->layout);
     return im;
 }
 void destroy_image(Img* im) {
@@ -593,7 +598,7 @@ bool resolve_ms(Surface& s) {
     end_pass("msaa resolve");
     VkRenderingAttachmentInfo c{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     c.imageView = s.ms_color->att;
-    c.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    c.imageLayout = s.ms_color->layout;
     c.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
     c.resolveImageView = s.tex->att;
     c.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -601,7 +606,7 @@ bool resolve_ms(Surface& s) {
     c.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingAttachmentInfo d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     d.imageView = s.ms_depth->att;
-    d.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    d.imageLayout = s.ms_depth->layout;
     d.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
     d.resolveImageView = s.attached_depth ? s.attached_depth->att : 0;
     d.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -612,7 +617,7 @@ bool resolve_ms(Surface& s) {
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &c;
-    if (s.attached_depth) { ri.pDepthAttachment = &d; ri.pStencilAttachment = &d; }
+    if (s.attached_depth) ri.pDepthAttachment = &d;   // (no stencil resolve: no pipeline tests stencil, nothing samples it)
     vkCmdBeginRendering(g_cb, &ri);
     vkCmdEndRendering(g_cb);
     memory_barrier(g_cb);
@@ -840,11 +845,12 @@ void begin_pass(Surface* s) {
     end_pass(!g_pass.on ? "" : g_pass.color != c->att ? "target change" : g_pass.depth != d->att ? "depth change" : "size change");
     VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     ca.imageView = c->att;
-    ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ca.imageLayout = c->layout;
     ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingAttachmentInfo da = ca;
     da.imageView = d->att;
+    da.imageLayout = d->layout;
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {pw, ph}};
     ri.layerCount = 1;

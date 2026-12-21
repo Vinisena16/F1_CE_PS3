@@ -291,6 +291,20 @@ depth only when the resolved depth is read before the next resolve (the shelved 
 and 4x, the in-game MSAA switch (`drop_msaa_images`). PC: main pass and "between passes" in perf_summary. The real test
 is the Deck: ask the user for `tools/deck_bench.sh` runs (60 fps, MSAA 4x, before / after).
 
+**Done 2026-12-21.** `Img::layout`: images with attachment usage only (`ms_color`,
+`ms_depth`, the null depth) are moved once to COLOR / DEPTH_STENCIL_ATTACHMENT_OPTIMAL in `make_image` and `begin_pass` /
+`resolve_ms` use the image's layout; the stencil resolve is gone (no Vulkan pipeline enables the stencil test, stencil is
+only ever cleared, sampled depth views are depth-aspect only). Exe `build-base/f1ce_w8.exe` (includes W13). PC A/B against
+`f1ce_w13.exe`, 3 dry pairs, 60 fps: GPU 11.1-11.2 ms both, between passes 1.6 -> 1.3 ms, MSAA main pass 6.4-6.5 ->
+6.6-6.8 ms (the Windows AMD driver moves the cost, net zero), p99 / 1% low unchanged (17.7-18.5 ms, 54-57). Visuals
+(30 fps frame dumps, MSAA 4x and 2x: edges, motion blur, mirrors, depth effects) as before, `F1CE_HEAP_CHECK=1` 0
+hazards. Not tested: the in-game MSAA switch, validation layers.
+**Deck 2026-12-21 (user, `tools/deck_bench.sh`, Silverstone, 60 fps mode, MSAA 4x, 3 alternating pairs, AppImages
+base = 12a59ae vs main + W13 + W8):** driving fps 45.4/45.9/45.4 -> 48.0/48.1/48.4 (+5.7%), min 41.1-41.5 -> 43.4-44.5,
+grid/start 42.6 -> 45.1; GPU busy ~17.8 -> ~17.0 ms per frame, MSAA main pass ~9.5 -> ~8.9 ms, between passes 3.8-3.9 ->
+3.2 ms; same APU power (14.5-14.7 W). Unlike the PC driver, RADV gains in both parts. Results in
+`out/deck_bench_w8/dbg/`.
+
 ### W9. GPU: layouts (compression) for the single-sample render targets
 
 **Why.** On this PC the main pass costs **7.4-7.6 ms with MSAA off but 6.7-7.1 ms with 4x MSAA** (same scene). The 4x
@@ -347,6 +361,20 @@ is queued and no wheel is connected (wake on transfer submission and on wheel ho
 `std::condition_variable::wait_for` itself is expensive: micro-benchmark it, because `runtime/lv2.cpp` (`:16`, `:92`,
 `:229`, `:278`, `:331`) implements the game's timed waits with it; if it spins, use `futex_wait` with a timeout there.
 
+**Done 2026-12-21.** Micro-benchmark (llvm-mingw libc++, `timeBeginPeriod(1)` as in the game): the
+predicate overload of `wait_for` costs ~175 us of CPU per 2 ms wait and ~620 us per 1 ms wait (0.57 cores at 1 ms).
+libc++'s Win32 backend truncates the remaining time to whole ms, so the predicate loop re-waits 0 ms over the sub-ms
+tail = a busy spin to the deadline; a single `wait_for` without a predicate costs ~0. Fixes: `kernel.h` `cv_slice()` /
+`cv_wait_us()` (round each slice up to whole ms; a timeout ends up to ~1 ms late, never early; plain wait_for on Linux),
+used by lv2 mutex / cond / semaphore / event queue / timer thread, `sys_lwmutex_lock` (hle_sys.cpp) and the net waits
+(hle_net.cpp); `usbd` waits without the predicate, every 2 ms with a wheel, 100 ms without (wheel_sdl.cpp scans once a
+second anyway; transfers notify). Also found: with a wheel the game's G25 driver re-arms a one-shot lv2 timer 8 ms ahead
+~125 times a second; its `timer` thread used 0.05-0.07 cores through the same spin, now not measurable. A/B against
+`build-base/f1ce_12a59ae.exe` (exe `build-base/f1ce_w13.exe`): 4 CPUs x4 pairs fps 49.1 -> 49.4 (noise), process
+3.20 -> 3.15 cores, usbd 0.05-0.06 -> not listed; heavy rain (1 pair) 4.32 -> 4.03 cores (usbd 0.16 gone), p99 18.1 vs
+19.4 (one 26 ms window in the new run; single runs vary that much). Scripted wheel (`F1CE_WHEEL_INPUT`, 30 fps): attach,
+reports (throttle / steer reach the game) and ffb as before. Not tested: a real wheel, online play, Linux.
+
 ### W14. CPU: SPURS task start at the race start
 
 `run_task()` (`runtime/hle_spurs.cpp:938-941`) compares all 2048 local-store lines with the ELF image and rewrites the
@@ -364,6 +392,12 @@ vertex regions under 64 KB every frame, sparse checks above) and recording. The 
 cores) and sees each draw's registers (`g_rq_shadow`, `hle_gcm.cpp:644`) before the renderer: hashing the draw's
 vertex/texture ranges there (data is final once the draw is in the FIFO) would take the hashing off the render thread.
 Design-heavy; consider only after W1-W9 and with a Deck profile.
+
+**Measured 2026-12-21 (not started).** From the renderer's own `perf vtx` / `perf tex` lines (5600G, user settings, dry
+race): vertex hashing 0.7-1.0 ms + texture hashing ~0.65 ms per frame = ~1.6 ms of the ~6.3 ms draw-call time (~18%);
+index conversion 0.4-0.6 ms for ~400-460k geometry-job indices per frame, already AVX2 and memory-bound (~1 ns per
+index), so nothing cheap there. Moving the hashing to the parse thread saves at most ~1.6 ms (PC) / ~2.7 ms (Deck, 1.7x)
+of render-thread time; it needs the region bookkeeping (RawRegion first/count, sentinels) split between two threads.
 
 ## Product questions for the user (ask, do not decide)
 
