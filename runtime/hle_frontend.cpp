@@ -495,6 +495,53 @@ if os.getenv("F1CE_UNLOCK_ALL") and type(getmetatable(game)) == "table" then
   end
 end
 
+-- Season packs and the career's team logos: Career/Recruitment/Offer.lua (the job offer's TeamLogos/Big/<id>.pct) and
+-- Include/ClassPDA.lua (the career menu's PDA: TeamLogos/Small/<id>.pct, backdrop PDA_Backdrop_<id>_<status>) make
+-- Lookup = the 2006 full team names -> team id, then index it with the team's full name (job:GetClient(),
+-- player.GetTeam()). A pack's full name ("ING Renault F1 Team") is not in it, and the concatenation with nil ends the
+-- game (screen code runs unprotected). Both call platform.IsPS3() between making Lookup and using it: that call gives
+-- the caller's Lookup a fallback, the id of the record with that full name (os.getenv "F1CE_TEAM_ID <name>"); packs
+-- keep the ids, which name the logo files.
+if F1CETeamLogos == nil then
+  xmove("F1CETeamLogos", {})
+end
+do
+  local T = F1CETeamLogos
+  local fns = platform
+  if type(fns) ~= "table" then
+    fns = getmetatable(platform)
+  end
+  local isPS3 = type(fns) == "table" and rawget(fns, "IsPS3")
+  if type(isPS3) == "function" and isPS3 ~= T.isPS3 then
+    local fallback = {__index = function(t, name)
+      local id = nil
+      if type(name) == "string" then
+        id = os.getenv("F1CE_TEAM_ID " .. name)
+      end
+      if id ~= nil then
+        rawset(t, name, id)
+      end
+      return id
+    end}
+    T.isPS3 = function()
+      -- (the caller is level 3 here: pcall is level 1, this function 2)
+      for level = 3, 4 do
+        local ok, env = pcall(getfenv, level)
+        local lookup = ok and type(env) == "table" and rawget(env, "Lookup")
+        if type(lookup) == "table" then
+          if getmetatable(lookup) == nil then
+            setmetatable(lookup, fallback)
+          end
+          break
+        end
+      end
+      return isPS3()
+    end
+    rawset(fns, "IsPS3", T.isPS3)
+    print("F1CE: team logo names from the database")
+  end
+end
+
 -- "Races with classic cars" (launcher: F1CE_CLASSIC_RACES): the classic cars in Quick Race, each race a grid of the
 -- player's classic car only (cars of different eras cannot race each other), the drivers the season's.
 -- The classic cars are the team records after the num_teams() season teams, numclassiccars() of them (free ones,
@@ -1967,9 +2014,21 @@ bool lua_os_exit_hook(PPUContext& c) {
 // 0x5A8EF0 os.getenv (never called by the game's scripts): os.getenv("F1CE_SCENE3D") is true while the frame shown
 // is a 3D scene (garage, race, pause menus: >= 800 draws), where the patch keeps the button away;
 // os.getenv("F1CE_UNLOCK_ALL") and ("F1CE_CLASSIC_RACES") are launcher options; F1CE_QR_*: the launcher's START QUICK RACE (hle_quickrace.cpp,
-// some answer a string: lua_pushstring 0x5898FC, as the original os.getenv does)
+// some answer a string: lua_pushstring 0x5898FC, as the original os.getenv does); "F1CE_TEAM_ID <full name>": the id of
+// the team record with that full name (season packs and the career's team logos, see kPatch)
 bool quick_start_getenv(const std::string& name, bool& value, std::string& text);   // hle_quickrace.cpp
 bool ingame_setting(const std::string& name, bool& value, std::string& text);   // hle_settings.cpp (F1CE_GET: / F1CE_SET:)
+namespace {
+// team records (vector 0x1011087C: +4 begin, +8 end): +0xC string pool (the id first), +0x30 the full name's offset
+std::string team_id(const std::string& full_name) {
+    const u32 begin = ld32(0x1011087C + 4), end = ld32(0x1011087C + 8);
+    for (u32 p = begin; begin && p < end; p += 4) {
+        const u32 rec = ld32(p), pool = ld32(rec + 0xC), off = ld32(rec + 0x30);
+        if (off != 0xFFFFFFFF && gstr(pool + off, 128) == full_name) return gstr(pool, 64);
+    }
+    return {};
+}
+}  // namespace
 bool lua_os_getenv_hook(PPUContext& c) {
     static const bool unlock_all = [] {
         const char* e = getenv("F1CE_UNLOCK_ALL");
@@ -1982,10 +2041,13 @@ bool lua_os_getenv_hook(PPUContext& c) {
     const u32 L = (u32)c.r[3];
     const u32 s = (u32)call_code(c, kLuaToString, {L, 1});
     if (!s) return false;
-    const std::string name = gstr(s, 64);
+    const std::string name = gstr(s, 160);
     bool value = false;
     std::string text;
-    if (name == "F1CE_SETTINGS_PATCH") run_lua(c, L, settings_source(), "the settings rows"), value = true;
+    if (name.rfind("F1CE_TEAM_ID ", 0) == 0) {
+        text = team_id(name.substr(13));
+        if (text.empty()) return false;
+    } else if (name == "F1CE_SETTINGS_PATCH") run_lua(c, L, settings_source(), "the settings rows"), value = true;
     else if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
     else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
     else if (name == "F1CE_CLASSIC_RACES") value = classic_races;
