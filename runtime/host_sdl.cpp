@@ -164,8 +164,10 @@ SDL_JoystickID pick_pad(SDL_JoystickID skip) {
 SDL_Gamepad* open_pad(SDL_JoystickID id) {
     SDL_Gamepad* gp = id ? SDL_OpenGamepad(id) : nullptr;
     if (gp)
-        LOG_I("host: pad %s (%04x:%04x)%s", SDL_GetGamepadName(gp), SDL_GetGamepadVendor(gp), SDL_GetGamepadProduct(gp),
-              steam_pad(id) ? ", Steam Input" : "");
+        LOG_I("host: pad %s (%04x:%04x)%s, %s, rumble %s", SDL_GetGamepadName(gp), SDL_GetGamepadVendor(gp),
+              SDL_GetGamepadProduct(gp), steam_pad(id) ? ", Steam Input" : "",
+              SDL_GetGamepadPath(gp) ? SDL_GetGamepadPath(gp) : "no path",
+              SDL_GetBooleanProperty(SDL_GetGamepadProperties(gp), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false) ? "yes" : "no");
     else if (id)
         LOG_W("host: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError());
     return gp;
@@ -277,7 +279,11 @@ void ui_thread() {
             const u32 r = g_rumble.load();
             const u64 now = time_usec();
             if (r != sent || (r && now - sent_at > 100000)) {
-                SDL_RumbleGamepad(gp, (Uint16)(r >> 16), (Uint16)r, r ? 200 : 0);
+                static bool failed = false;   // (logged once)
+                if (!SDL_RumbleGamepad(gp, (Uint16)(r >> 16), (Uint16)r, r ? 200 : 0) && !failed) {
+                    failed = true;
+                    LOG_W("host: pad %s rumble: %s", SDL_GetGamepadName(gp), SDL_GetError());
+                }
                 sent = r;
                 sent_at = now;
             }
