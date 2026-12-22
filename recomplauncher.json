@@ -1,0 +1,252 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "F1 Championship Edition PC",
+  "repo": "mauricristiano95-hub/F1_CE_PS3",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your PS3_GAME folder of Formula One Championship Edition, European release BCES00005, disc version 01.00.",
+      "help": "The PS3_GAME folder dumped from your disc, with USRDIR/EBOOT.BIN in it. The game decrypts EBOOT.BIN itself. Other releases and updates are not supported.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "USRDIR/EBOOT.BIN", "ids": ["BCES00005"] }
+    }
+  ],
+  "start": {
+    "program": ["f1ce_quick_launch.exe", "F1CE-x86_64.AppImage"],
+    "args": ["--quick"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/f1ce_launcher.ini" }],
+      "game_path": "game/path",
+      "new": {
+        "options/preset": "original",
+        "options/F1CE_RENDERER": "vulkan",
+        "options/F1CE_SHADOW_RES": "1",
+        "options/F1CE_CUBE_RES": "1",
+        "options/F1CE_FULLSCREEN": "1"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/ps3_data/dev_hdd0/home/00000001/savedata",
+    "{data}/ps3_data/f1ce_suspend_host.bin"
+  ],
+  "folders": {
+    "logs": [{ "path": "{data}" }],
+    "mods": [{ "path": "{data}/MODS" }],
+    "data": [{ "path": "{data}" }]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "help": "Season packs go here, one folder each. Pick one in the launcher (f1ce_launcher) under Mods.",
+      "open": "mods"
+    },
+    {
+      "id": "data",
+      "label": "Open Data Folder",
+      "help": "Settings (f1ce_launcher.ini), saves (ps3_data), the log, MODS, PLAYER_HELMETS, ENVIRONMENTS and TV_LOGOS.",
+      "open": "data"
+    }
+  ],
+  "settings": [
+    {
+      "id": "renderer", "label": "Renderer", "group": "Display",
+      "help": "Vulkan or OpenGL. Try the other one if the game doesn't start or looks wrong.",
+      "choices": [
+        { "label": "Vulkan", "set": { "options/F1CE_RENDERER": "vulkan" } },
+        { "label": "OpenGL", "set": { "options/F1CE_RENDERER": "" } }
+      ],
+      "defaults": { "options/F1CE_RENDERER": "" }
+    },
+    {
+      "id": "window", "label": "Window", "group": "Display",
+      "help": "Full screen or a window. F11 or Alt+Enter switches in the game.",
+      "choices": [
+        { "label": "Full screen", "set": { "options/F1CE_FULLSCREEN": "1" } },
+        { "label": "Window", "set": { "options/F1CE_FULLSCREEN": "0" } }
+      ],
+      "defaults": { "options/F1CE_FULLSCREEN": "0" }
+    },
+    {
+      "id": "window_size", "label": "Window size", "group": "Display",
+      "help": "The window's size when not in full screen.",
+      "choices": [
+        { "label": "1280x720", "set": { "options/F1CE_WINDOW": "" } },
+        { "label": "1600x900", "set": { "options/F1CE_WINDOW": "1600x900" } },
+        { "label": "1920x1080", "set": { "options/F1CE_WINDOW": "1920x1080" } },
+        { "label": "2560x1440", "set": { "options/F1CE_WINDOW": "2560x1440" } },
+        { "label": "3840x2160", "set": { "options/F1CE_WINDOW": "3840x2160" } }
+      ],
+      "defaults": { "options/F1CE_WINDOW": "", "options/F1CE_FULLSCREEN": "0" },
+      "when": { "options/F1CE_FULLSCREEN": "0" }
+    },
+    {
+      "id": "resolution", "label": "Internal resolution", "group": "Display",
+      "help": "The resolution the game renders at. 1280x720 is the original. Ultrawide sizes widen the 3D scene; the interface stays 16:9.",
+      "choices": [
+        { "label": "1280x720 (original)", "set": { "options/F1CE_SCALE": "" } },
+        { "label": "1280x800 (16:10)", "set": { "options/F1CE_SCALE": "1280x800" } },
+        { "label": "1440x900 (16:10)", "set": { "options/F1CE_SCALE": "1440x900" } },
+        { "label": "1920x1080", "set": { "options/F1CE_SCALE": "1.5" } },
+        { "label": "2560x1080 (21:9)", "set": { "options/F1CE_SCALE": "2560x1080" } },
+        { "label": "2560x1440", "set": { "options/F1CE_SCALE": "2" } },
+        { "label": "3440x1440 (21:9)", "set": { "options/F1CE_SCALE": "3440x1440" } },
+        { "label": "3840x2160", "set": { "options/F1CE_SCALE": "3" } }
+      ],
+      "defaults": { "options/F1CE_SCALE": "" }
+    },
+    {
+      "id": "vsync", "label": "Vertical sync", "group": "Display",
+      "help": "Adaptive doesn't wait when a frame is late.",
+      "choices": [
+        { "label": "On", "set": { "options/F1CE_VSYNC": "" } },
+        { "label": "Off", "set": { "options/F1CE_VSYNC": "0" } },
+        { "label": "Adaptive", "set": { "options/F1CE_VSYNC": "-1" } }
+      ],
+      "defaults": { "options/F1CE_VSYNC": "" }
+    },
+    {
+      "id": "fps", "label": "Frame rate", "group": "Display",
+      "help": "Up to 60 fps keeps the game speed. It's experimental: shadows can flash and pit stop animations look odd.",
+      "choices": [
+        { "label": "30 fps (original)", "set": { "options/F1CE_60FPS": "0" } },
+        { "label": "Up to 60 fps", "set": { "options/F1CE_60FPS": "1" } }
+      ],
+      "defaults": { "options/F1CE_60FPS": "0" }
+    },
+    {
+      "id": "fps_cap", "label": "60 fps mode cap", "group": "Display",
+      "help": "A steady 30 or 45 fps with the 60 fps mode's frame pacing, for PCs that can't hold 60 (Steam Deck).",
+      "choices": [
+        { "label": "None", "set": { "options/F1CE_FPS_CAP": "" } },
+        { "label": "30 fps", "set": { "options/F1CE_FPS_CAP": "30" } },
+        { "label": "45 fps", "set": { "options/F1CE_FPS_CAP": "45" } }
+      ],
+      "defaults": { "options/F1CE_FPS_CAP": "", "options/F1CE_60FPS": "0" },
+      "when": { "options/F1CE_60FPS": "1" }
+    },
+    {
+      "id": "msaa", "label": "Anti-aliasing (MSAA)", "group": "Graphics",
+      "help": "Smooths the edges of the 3D scene. 4x is the original; Off is the lightest on the GPU.",
+      "choices": [
+        { "label": "Off", "set": { "options/F1CE_MSAA": "1" } },
+        { "label": "2x", "set": { "options/F1CE_MSAA": "2" } },
+        { "label": "4x (original)", "set": { "options/F1CE_MSAA": "" } },
+        { "label": "8x", "set": { "options/F1CE_MSAA": "8" } }
+      ],
+      "defaults": { "options/F1CE_MSAA": "" }
+    },
+    {
+      "id": "fxaa", "label": "FXAA", "group": "Graphics",
+      "help": "Softens the edges MSAA leaves.",
+      "choices": [
+        { "label": "Off", "set": { "options/F1CE_FXAA": "0" } },
+        { "label": "On", "set": { "options/F1CE_FXAA": "1" } }
+      ],
+      "defaults": { "options/F1CE_FXAA": "0" }
+    },
+    {
+      "id": "aniso", "label": "Anisotropic filtering", "group": "Graphics",
+      "help": "Sharper track, kerbs and walls at shallow angles. The first start after changing it prepares the shaders again.",
+      "choices": [
+        { "label": "Off (original)", "set": { "options/F1CE_ANISO": "" } },
+        { "label": "2x", "set": { "options/F1CE_ANISO": "2" } },
+        { "label": "4x", "set": { "options/F1CE_ANISO": "4" } },
+        { "label": "8x", "set": { "options/F1CE_ANISO": "8" } }
+      ],
+      "defaults": { "options/F1CE_ANISO": "" }
+    },
+    {
+      "id": "shadows", "label": "Shadow maps", "group": "Graphics",
+      "help": "Sharper car and track shadows cost GPU time. Internal resolution scales them with the resolution.",
+      "choices": [
+        { "label": "512x1024 (low)", "set": { "options/F1CE_SHADOW_RES": "0.5" } },
+        { "label": "1024x2048 (original)", "set": { "options/F1CE_SHADOW_RES": "1" } },
+        { "label": "Internal resolution", "set": { "options/F1CE_SHADOW_RES": "" } },
+        { "label": "2048x4096 (high)", "set": { "options/F1CE_SHADOW_RES": "2" } }
+      ],
+      "defaults": { "options/F1CE_SHADOW_RES": "" }
+    },
+    {
+      "id": "reflections", "label": "Reflections", "group": "Graphics",
+      "help": "Live: the cars reflect the scene as they move. Static and Off save CPU time.",
+      "choices": [
+        { "label": "Live (original)", "set": { "options/F1CE_REFLECTIONS": "" } },
+        { "label": "Static", "set": { "options/F1CE_REFLECTIONS": "static" } },
+        { "label": "Off", "set": { "options/F1CE_REFLECTIONS": "0" } }
+      ],
+      "defaults": { "options/F1CE_REFLECTIONS": "" }
+    },
+    {
+      "id": "motion_blur", "label": "Motion blur", "group": "Graphics",
+      "choices": [
+        { "label": "On (original)", "set": { "options/F1CE_MOTION_BLUR": "" } },
+        { "label": "Off", "set": { "options/F1CE_MOTION_BLUR": "0" } }
+      ],
+      "defaults": { "options/F1CE_MOTION_BLUR": "" }
+    },
+    {
+      "id": "crowd", "label": "Crowd", "group": "Graphics",
+      "help": "Off: empty grandstands, a little lighter on the CPU and GPU. The crowd's sound stays.",
+      "choices": [
+        { "label": "On (original)", "set": { "options/F1CE_CROWD": "" } },
+        { "label": "Off", "set": { "options/F1CE_CROWD": "0" } }
+      ],
+      "defaults": { "options/F1CE_CROWD": "" }
+    },
+    {
+      "id": "intro", "label": "Intro", "group": "Game",
+      "help": "Skip goes straight to Press Start, without the language menu and the intro movies.",
+      "choices": [
+        { "label": "Language menu and intro", "set": { "options/F1CE_SKIP_INTRO": "0" } },
+        { "label": "Skip", "set": { "options/F1CE_SKIP_INTRO": "1" } }
+      ],
+      "defaults": { "options/F1CE_SKIP_INTRO": "0" }
+    },
+    {
+      "id": "language", "label": "Language", "group": "Game",
+      "help": "The game's language when the intro is skipped.",
+      "choices": [
+        { "label": "English", "set": { "options/F1CE_LANGUAGE": "" } },
+        { "label": "Français", "set": { "options/F1CE_LANGUAGE": "french" } },
+        { "label": "Deutsch", "set": { "options/F1CE_LANGUAGE": "german" } },
+        { "label": "Italiano", "set": { "options/F1CE_LANGUAGE": "italian" } },
+        { "label": "Español", "set": { "options/F1CE_LANGUAGE": "spanish" } },
+        { "label": "Português", "set": { "options/F1CE_LANGUAGE": "portuguese" } },
+        { "label": "Suomi", "set": { "options/F1CE_LANGUAGE": "finnish" } }
+      ],
+      "defaults": { "options/F1CE_LANGUAGE": "", "options/F1CE_SKIP_INTRO": "0" },
+      "when": { "options/F1CE_SKIP_INTRO": "1" }
+    },
+    {
+      "id": "rumble", "label": "Controller vibration", "group": "Game",
+      "choices": [
+        { "label": "Off", "set": { "options/F1CE_RUMBLE": "0" } },
+        { "label": "Light", "set": { "options/F1CE_RUMBLE": "50" } },
+        { "label": "Normal", "set": { "options/F1CE_RUMBLE": "" } },
+        { "label": "Strong", "set": { "options/F1CE_RUMBLE": "150" } }
+      ],
+      "defaults": { "options/F1CE_RUMBLE": "" }
+    }
+  ],
+  "system": {
+    "windows": { "version": "10" },
+    "linux": { "glibc": "2.28" },
+    "minimum": {
+      "os": "Windows 10 or 11 (64-bit), or Linux x86-64 with glibc 2.28 or newer, including the Steam Deck",
+      "cpu": "A CPU with SSE4.2 (Intel Core 1st generation \"Nehalem\" / AMD FX \"Bulldozer\" or newer)",
+      "gpu": "A GPU with OpenGL 4.4 or Vulkan 1.3, with a current driver. Older ones, such as Intel HD 2000/2500/3000/4000 (Sandy Bridge / Ivy Bridge), cannot run it."
+    },
+    "recommended": {
+      "cpu": "4 cores / 8 threads or more. Processors with AVX2 (Intel Core 4th generation \"Haswell\" / AMD Ryzen or newer) run the main build; older ones run f1ce_compat, which is slower.",
+      "cpu_features": ["avx2"]
+    },
+    "notes": "The game is CPU-heavy, the 60 fps mode most of all."
+  }
+}
