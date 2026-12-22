@@ -45,6 +45,7 @@ bool frame(u32, u32, Image*) { return false; }
 bool input_captured() { return false; }
 void toggle_fps() {}
 void toggle_laptimes() {}
+void toggle_timing_tower() {}
 void set_penalty_banner(const PenaltyBanner&) {}
 void set_mfd_state(const MfdState&) {}
 void set_replay_bar(const ReplayBar&) {}

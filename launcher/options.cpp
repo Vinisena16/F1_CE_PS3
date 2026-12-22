@@ -199,6 +199,17 @@ std::vector<Option> make_options() {
     v.push_back(toggle(MODS, "Show fastest lap", "F1CE_SHOW_LAPTIMES",
                        "Shows live AI Fastest Lap vs your best lap and delta during sessions (also logs improvements "
                        "to f1ce_recomp.log). Press F4 in-game to toggle it."));
+    v.push_back(choice(MODS, "22-car timing tower", "F1CE_TIMING_TOWER",
+                       {{"Off", nullptr},
+                        {"On sector (auto)", "1"},
+                        {"Always on", "2"}}, 0,
+                       "Shows a 22-driver leaderboard with live gaps to your car (F1 06 style), either popping up "
+                       "for ~8.5 s at each sector crossing or staying on screen. Press F8 in-game to cycle modes."));
+    v.push_back(choice(MODS, "Timing tower player label", "F1CE_TIMING_TOWER_DRIVER",
+                       {{"YOU", nullptr},
+                        {"Driver code (e.g. RAI)", "1"}}, 0,
+                       "Choose whether your highlighted row in the 22-car timing tower displays YOU or the driver's "
+                       "3-letter code."));
     v.push_back(choice(MODS, "Digital speedometer", "F1CE_SHOW_SPEED",
                        {{"Off", nullptr},
                         {"km/h", "kmh"},
