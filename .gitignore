@@ -40,3 +40,5 @@ tools/.cache/
 
 # Python wheels for the Content Manager tools (tools/cm_bundle.py --vendor tools/_vendor)
 tools/_vendor/
+
+graphify-out/*
