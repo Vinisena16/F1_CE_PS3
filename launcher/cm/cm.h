@@ -119,12 +119,15 @@ void drop_target(ImVec2 a, ImVec2 b, std::function<void(const std::string&)> don
 bool drop_hover(ImVec2 a, ImVec2 b);   // a file is being dragged over the window, above this rectangle
 
 // ---------------------------------------------------------------- packs and the loaded data (main.cpp)
-enum Section { TEAMS, DRIVERS, RIMS, STEERING, CREW, CLASSIC, EXTRA, PREVIEW, POINTS, AUDIO, HELMETS, LIVERY, SECTIONS };
+enum Section { TEAMS, DRIVERS, RIMS, STEERING, CREW, CLASSIC, EXTRA, PREVIEW, POINTS, AUDIO, TRACKS, HELMETS, LIVERY, SECTIONS };
 struct PackRef { std::string name, path; bool season; };
 struct Season {
     Json ents, dyn, roles, figures, orig_drivers, orig_teams, rims;
     Json driver_pos, driver_pos_game;   // DATABASE/driver_positions.json (the game's values for the teams it lacks)
     Json engines, engine_cars;          // DATABASE/engines.json {team: car}; the cars to choose from {id, label, number}
+    Json tracks_meta;                   // TRACKS/tracks.json: custom tracks installed per slot id
+    Json stock_tracks;                  // fallback stock track rows when pack has no DATABASE/entities.json yet
+    std::vector<std::string> stray_entities;   // any entities.bin outside DATABASE/ (e.g. MAPS/offline.wad/entities.bin)
     std::unordered_map<std::string, Json> files;   // template.json pictures: {"used": [...], "mask": true}
     std::vector<std::string> race_teams, race_drivers, steering_teams, crew_teams, known_teams, classic_models;
     bool has_template = false, specular_maps = false, rims_loading = false;

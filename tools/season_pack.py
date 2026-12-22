@@ -190,6 +190,7 @@ import dynamics  # noqa: E402
 import entities  # noqa: E402
 import gtf  # noqa: E402
 import sg  # noqa: E402
+import track_merge  # noqa: E402
 import wad  # noqa: E402
 
 # database team id -> car model folder (Models/<folder>/CarParts.sg)
@@ -1939,14 +1940,25 @@ def cmd_build(usrdir, pack, only=None):
     if selected('PATCHES'):
         build_garage(game, pack, manifest, outputs)
     build_driver_positions(game, pack, outputs, selected)
+    stray = track_merge.find_stray_entities_bins(pack)
+    if stray:
+        print(f'WARNING: stray entities.bin outside DATABASE/ ({", ".join(stray)}) — '
+              f'remove it or import the track via the Tracks tab so DATABASE/offline.wad/entities.bin is not overridden')
     db = pack / 'DATABASE' / 'entities.json'
     database = selected('DATABASE/entities.json')
     if database and db.exists() and sha1(db) != manifest.get('database'):
         ents = entities.parse(game.get('offline.wad', 'entities.bin'))
         edits, original = read_entities(db), entities.export(ents)
         n = entities.apply(ents, edits) + entities.arrange(ents, edits, original)
+        built_bin = entities.build(ents)
+        # Apply bit-exact float32 / raw_words for any managed custom tracks so minimap coords stay bit-exact
+        for slot_id, tinfo in (track_merge.load_tracks_state(pack).get('tracks') or {}).items():
+            row = next((r for r in edits.get('tracks', []) if r.get('id') == slot_id), None)
+            if row:
+                built_bin = track_merge.apply_track_patch_to_bin(built_bin, slot_id, row, tinfo.get('raw_words'))
+                n = max(n, 1)
         if n:
-            outputs['DATABASE/offline.wad/entities.bin'] = entities.build(ents)
+            outputs['DATABASE/offline.wad/entities.bin'] = built_bin
             print(f'DATABASE/entities.json: {n} change(s)')
             build_driver_figures(game, edits, outputs)
     db = pack / 'DATABASE' / 'dynamics.json'
