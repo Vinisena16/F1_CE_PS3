@@ -223,7 +223,12 @@ std::vector<Option> make_options() {
                        "and Suzuka Hard-AI benchmark by lifting under-baked corner speeds in each track's speed table. "
                        "Fast: raises AI cornering pace across every track."));
     v.push_back(choice(AI, "AI pace scale", "F1CE_AI_PACE_SCALE",
-                       {{"95% (-5% slower)", "0.95"},
+                       {{"90% (-10% slower)", "0.90"},
+                        {"91% (-9%)", "0.91"},
+                        {"92% (-8%)", "0.92"},
+                        {"93% (-7%)", "0.93"},
+                        {"94% (-6%)", "0.94"},
+                        {"95% (-5%)", "0.95"},
                         {"96% (-4%)", "0.96"},
                         {"97% (-3%)", "0.97"},
                         {"98% (-2%)", "0.98"},
@@ -233,7 +238,12 @@ std::vector<Option> make_options() {
                         {"102% (+2%)", "1.02"},
                         {"103% (+3%)", "1.03"},
                         {"104% (+4%)", "1.04"},
-                        {"105% (+5% faster)", "1.05"}}, 5,
+                        {"105% (+5%)", "1.05"},
+                        {"106% (+6%)", "1.06"},
+                        {"107% (+7%)", "1.07"},
+                        {"108% (+8%)", "1.08"},
+                        {"109% (+9%)", "1.09"},
+                        {"110% (+10% faster)", "1.10"}}, 10,
                        "Fine-tunes AI cornering speed and simulated practice/qualifying times by a fixed percentage on "
                        "top of Original, Balanced, or Fast AI pace. 100% leaves the selected pace mode unchanged."));
     v.push_back(choice(AI, "AI wet pace", "F1CE_AI_WET_DROP",
@@ -246,10 +256,13 @@ std::vector<Option> make_options() {
                        "skips rain slowdown above 288 km/h. Realistic (-20%) matches human wet pace; Balanced (-22%), "
                        "Cautious (-25%), and Very cautious (-30%) give extra margin in heavy rain."));
     v.push_back(choice(AI, "AI pit strategies", "F1CE_AI_STRATEGIES",
-                       {{"Original", nullptr}, {"Realistic variety (1/2/3-stop)", "1"}}, 0,
+                       {{"Original", nullptr},
+                        {"Realistic variety (1/2/3-stop)", "1"},
+                        {"Realistic + Q3 surprise light fuel", "2"}}, 0,
                        "In 100% races the original game assigns the same pit stop count to every AI team. Realistic "
                        "variety mixes 1-stop, 2-stop and 3-stop strategies across the grid (50%/75%/100% races), "
-                       "staggering teammates and recalculating stint fuel automatically."));
+                       "staggering teammates and recalculating stint fuel automatically. 'Q3 surprise light fuel' also "
+                       "gives midfield/backmarker cars qualifying in the Top 6 a lighter 2/3-stop strategy."));
     v.push_back(choice(AI, "AI pit stop speed", "F1CE_AI_PIT_SPEED",
                        {{"Original (PS3)", nullptr},
                         {"Faster (-0.7s)", "0.7"},
@@ -267,9 +280,11 @@ std::vector<Option> make_options() {
                        "threshold, raises end-of-stint grip loss (soft wears faster than hard), and degrades AI tyres fairly."));
     v.push_back(choice(AI, "Soft tyre grip", "F1CE_SOFT_GRIP",
                        {{"Off (original PS3)", nullptr},
-                        {"On (balanced Soft pace)", "1"}}, 0,
-                       "Adds 2.1% to Dry Soft peak grip (about 4.4% above Hard in total) across practice, qualifying "
-                       "and races. The bonus fades on wet surfaces. AI fresh Soft target cornering speed gains 0.8%."));
+                        {"Mild (+1.1% closer to Hard)", "1.011"},
+                        {"On (+2.1% balanced Soft pace)", "1"}}, 0,
+                       "Boosts Dry Soft peak grip across practice, qualifying and races (fades on wet surfaces). "
+                       "Mild (+1.1%, ~3.4% above Hard) narrows the Soft vs Hard lap-time gap by ~0.6-0.8 s compared "
+                       "to On (+2.1%, ~4.4% above Hard). AI fresh Soft target cornering speed gains 0.8%."));
     v.push_back(choice(AI, "Tyre compound rule", "F1CE_TYRE_RULE",
                        {{"Original (2006)", nullptr},
                         {"2007+ (Soft + Hard mandatory)", "2007"},
@@ -304,6 +319,12 @@ std::vector<Option> make_options() {
                         {"High (dramatic)", "high"}}, 0,
                        "Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
                        "or eligible from lap 1 with no lap protection). High increases native component failure rates."));
+    v.push_back(choice(AI, "Auto gearbox (broken gear)", "F1CE_AUTO_GEAR_FIX",
+                       {{"Original (PS3)", nullptr},
+                        {"Anti-ping-pong hysteresis (auto only)", "1"}}, 0,
+                       "Adds a short hysteresis hold after automatic gearbox skips a broken intermediate gear (2nd-6th) "
+                       "so RPM can stabilise instead of bouncing back and forth (e.g. 1st <-> 3rd). Leaves manual "
+                       "gearbox, AI cars, and 1st/7th gear failures untouched."));
     v.push_back(choice(AI, "Oil stains", "F1CE_OIL_STAINS",
                        {{"Original (PS3)", nullptr},
                         {"Fair (AI also loses grip)", "fair"},

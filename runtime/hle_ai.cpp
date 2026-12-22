@@ -390,6 +390,16 @@ bool strategies_enabled() {
     return on;
 }
 
+bool surprise_top6_enabled() {
+    static const bool on = [] {
+        const char* e = getenv("F1CE_AI_STRATEGIES");
+        const bool v = e && (strcmp(e, "2") == 0 || strcmp(e, "surprise") == 0);
+        if (v) LOG_I("ai strategies: Q3 surprise Top-6 light-fuel boost enabled");
+        return v;
+    }();
+    return on;
+}
+
 struct Strat4 {
     u8 lap[3] = {0, 0, 0};
     u8 stops = 0;
@@ -567,18 +577,27 @@ void diversify_pit_strategies(PPUContext& c, u32 track_logic) {
     auto roll = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
 
     // Realistic 2006 F1 stop-count mix by race distance (front teams 0..3 skew slightly more aggressive,
-    // midfield/backmarker teams 4..10 more willing to run heavy 1-stoppers to gain track position).
-    auto pick_stops = [&](int team) -> int {
+    // midfield/backmarker teams 4..10 more willing to run heavy 1-stoppers to gain track position —
+    // unless a midfield/backmarker car qualified surprisingly high in the Top 6, implying a light Q3 fuel strategy).
+    const bool allow_surprise = surprise_top6_enabled();
+    auto grid_pos_of = [](u32 car) -> int {
+        return (car && mem::readable(car + 0x5E, 1)) ? (int)(s8)ld8(car + 0x5E) : 0;
+    };
+    auto pick_stops = [&](int team, int grid_pos) -> int {
         const int r = roll(0, 99);
+        const bool surprise_top6 = (allow_surprise && team >= 4 && grid_pos >= 1 && grid_pos <= 6);
         if (race_dist >= 0.99f) {
-            if (team < 4) return r < 10 ? 1 : (r < 65 ? 2 : 3);   // top teams: 10% 1-stop, 55% 2-stop, 35% 3-stop
-            return r < 30 ? 1 : (r < 85 ? 2 : 3);                 // midfield/back: 30% 1-stop, 55% 2-stop, 15% 3-stop
+            if (surprise_top6) return r < 5 ? 1 : (r < 45 ? 2 : 3);   // surprise Top-6 qualifier: 55% 3-stop, 40% 2-stop, 5% 1-stop
+            if (team < 4) return r < 10 ? 1 : (r < 65 ? 2 : 3);        // top teams: 10% 1-stop, 55% 2-stop, 35% 3-stop
+            return r < 30 ? 1 : (r < 85 ? 2 : 3);                      // midfield/back: 30% 1-stop, 55% 2-stop, 15% 3-stop
         }
         if (race_dist >= 0.70f) {
-            if (team < 4) return r < 25 ? 1 : (r < 85 ? 2 : 3);   // 75%: mostly 2-stop, some 1-stop & rare 3-stop
+            if (surprise_top6) return r < 10 ? 1 : (r < 60 ? 2 : 3);   // 75% surprise Top-6: 40% 3-stop, 50% 2-stop, 10% 1-stop
+            if (team < 4) return r < 25 ? 1 : (r < 85 ? 2 : 3);        // 75%: mostly 2-stop, some 1-stop & rare 3-stop
             return r < 45 ? 1 : (r < 95 ? 2 : 3);
         }
-        return r < 65 ? 1 : 2;                                    // 50%: mix of 1-stop and aggressive 2-stop
+        if (surprise_top6) return r < 20 ? 1 : 2;                      // 50% surprise Top-6: 80% aggressive 2-stop
+        return r < 65 ? 1 : 2;                                         // 50%: mix of 1-stop and aggressive 2-stop
     };
 
     int counts[4] = {0, 0, 0, 0};
@@ -591,11 +610,16 @@ void diversify_pit_strategies(PPUContext& c, u32 track_logic) {
         const bool ai2 = car2 && !hum2 && mem::readable(car2 + 0xA0, 16) && ld8(car2 + 0x9F) > 0;
         if (!ai1 && !ai2) continue;
 
-        const int stops1 = pick_stops(t);
+        const int gp1 = grid_pos_of(car1);
+        const int gp2 = grid_pos_of(car2);
+        const bool surp1 = (allow_surprise && ai1 && t >= 4 && gp1 >= 1 && gp1 <= 6);
+        const bool surp2 = (allow_surprise && ai2 && t >= 4 && gp2 >= 1 && gp2 <= 6);
+
+        const int stops1 = pick_stops(t, gp1);
         // ~35% of teams split strategies between their two drivers; others run the same stop count staggered.
-        int stops2 = stops1;
-        if (roll(0, 99) < 35) {
-            stops2 = pick_stops(t);
+        int stops2 = surp2 ? pick_stops(t, gp2) : stops1;
+        if (!surp2 && roll(0, 99) < 35) {
+            stops2 = pick_stops(t, gp2);
             if (stops2 == stops1) {
                 if (race_dist >= 0.99f) stops2 = (stops1 == 2) ? (roll(0, 1) ? 1 : 3) : 2;
                 else stops2 = (stops1 == 1) ? 2 : 1;
@@ -606,6 +630,11 @@ void diversify_pit_strategies(PPUContext& c, u32 track_logic) {
         int jit1 = roll(1, max_jit);
         if (roll(0, 1)) jit1 = -jit1;
         int jit2 = -jit1;
+        if (surp1 && stops1 >= 2) jit1 = -roll(1, max_jit);   // lighter fuel -> earlier first stop
+        if (surp2 && stops2 >= 2) jit2 = -roll(1, max_jit);
+
+        if (surp1) LOG_I("ai strategies: surprise Top-6 grid P%d (team %d) -> %d-stop (light stint 1)", gp1, t, stops1);
+        if (surp2) LOG_I("ai strategies: surprise Top-6 grid P%d (team %d) -> %d-stop (light stint 1)", gp2, t, stops2);
 
         Strat4 s1{}, s2{};
         // If one car is human, avoid colliding with the human car's pit laps when assigning the AI teammate

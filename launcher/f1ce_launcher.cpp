@@ -146,7 +146,12 @@ Combo g_combos[] = {
      L"Balances weak AI circuits (Magny-Cours, Bahrain, Hungary, Nürburgring, etc.) up to the Melbourne and Suzuka "
      L"benchmark by lifting under-baked corner speeds at track load. Fast: raises cornering pace on all circuits."},
     {L"AI pace scale", L"F1CE_AI_PACE_SCALE",
-     {{L"95% (-5% slower)", L"0.95"},
+     {{L"90% (-10% slower)", L"0.90"},
+      {L"91% (-9%)", L"0.91"},
+      {L"92% (-8%)", L"0.92"},
+      {L"93% (-7%)", L"0.93"},
+      {L"94% (-6%)", L"0.94"},
+      {L"95% (-5%)", L"0.95"},
       {L"96% (-4%)", L"0.96"},
       {L"97% (-3%)", L"0.97"},
       {L"98% (-2%)", L"0.98"},
@@ -156,7 +161,12 @@ Combo g_combos[] = {
       {L"102% (+2%)", L"1.02"},
       {L"103% (+3%)", L"1.03"},
       {L"104% (+4%)", L"1.04"},
-      {L"105% (+5% faster)", L"1.05"}}, 5, GAME,
+      {L"105% (+5%)", L"1.05"},
+      {L"106% (+6%)", L"1.06"},
+      {L"107% (+7%)", L"1.07"},
+      {L"108% (+8%)", L"1.08"},
+      {L"109% (+9%)", L"1.09"},
+      {L"110% (+10% faster)", L"1.10"}}, 10, GAME,
      L"Fine-tunes AI cornering speed and simulated practice/qualifying times by a fixed percentage on top of Original, "
      L"Balanced, or Fast AI pace. 100% leaves the selected pace mode unchanged."},
     {L"AI wet pace", L"F1CE_AI_WET_DROP",
@@ -168,9 +178,12 @@ Combo g_combos[] = {
      L"Slows AI cornering in light and heavy rain to match human wet-tyre grip (retail only slows AI by 17% in full "
      L"heavy rain and skips slowdown above 288 km/h)."},
     {L"AI pit strategies", L"F1CE_AI_STRATEGIES",
-     {{L"Original", nullptr}, {L"Realistic variety (1/2/3-stop)", L"1"}}, 0, GAME,
+     {{L"Original", nullptr},
+      {L"Realistic variety (1/2/3-stop)", L"1"},
+      {L"Realistic + Q3 surprise light fuel", L"2"}}, 0, GAME,
      L"Mixes 1-stop, 2-stop and 3-stop AI strategies across the grid in 50%/75%/100% races (in the original game, "
-     L"100% races skip the strategy randomiser and give every AI team the same stop count)."},
+     L"100% races skip the strategy randomiser and give every AI team the same stop count). 'Q3 surprise light fuel' "
+     L"also gives midfield/backmarker cars qualifying in the Top 6 a lighter 2/3-stop strategy."},
     {L"AI pit stop speed", L"F1CE_AI_PIT_SPEED",
      {{L"Original (PS3)", nullptr},
       {L"Faster (-0.7s)", L"0.7"},
@@ -187,9 +200,10 @@ Combo g_combos[] = {
      L"(1.5x is ideal for 50% scaled races; 2.0x-2.5x suits 100% races)."},
     {L"Soft tyre grip", L"F1CE_SOFT_GRIP",
      {{L"Off (original PS3)", nullptr},
-      {L"On (balanced Soft pace)", L"1"}}, 0, GAME,
-     L"Adds 2.1% to Dry Soft peak grip (about 4.4% above Hard in total) for the Soft vs Hard "
-     L"speed/wear trade-off in qualifying and races."},
+      {L"Mild (+1.1% closer to Hard)", L"1.011"},
+      {L"On (+2.1% balanced Soft pace)", L"1"}}, 0, GAME,
+     L"Boosts Dry Soft peak grip for the Soft vs Hard speed/wear trade-off. Mild (+1.1%) narrows the gap by ~0.6-0.8 s "
+     L"compared to On (+2.1%, ~4.4% above Hard)."},
     {L"Tyre compound rule", L"F1CE_TYRE_RULE",
      {{L"Original (2006)", nullptr},
       {L"2007+ (Soft + Hard mandatory)", L"2007"},
@@ -217,6 +231,12 @@ Combo g_combos[] = {
       {L"High (dramatic)", L"high"}}, 0, GAME,
      L"Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
      L"or eligible from lap 1 with no lap protection). High increases native component failure rates."},
+    {L"Auto gearbox (broken gear)", L"F1CE_AUTO_GEAR_FIX",
+     {{L"Original (PS3)", nullptr},
+      {L"Anti-ping-pong hysteresis (auto only)", L"1"}}, 0, GAME,
+     L"Adds a short hysteresis hold after automatic gearbox skips a broken intermediate gear (2nd-6th) so RPM can "
+     L"stabilise instead of bouncing back and forth (e.g. 1st <-> 3rd). Leaves manual gearbox, AI cars, and 1st/7th "
+     L"gear failures untouched."},
     {L"Oil stains", L"F1CE_OIL_STAINS",
      {{L"Original (PS3)", nullptr},
       {L"Fair (AI also loses grip)", L"fair"},

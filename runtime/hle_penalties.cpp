@@ -31,6 +31,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -179,6 +180,7 @@ struct PenaltyState {
     int warnings = 0;
     bool dt_active = false;
     bool in_pit_lane = false;
+    bool stopped_in_box = false;
     bool dq_issued = false;
     int dt_deadline_lap = 0;
     int last_banner_laps_left = -999;
@@ -249,6 +251,7 @@ void issue_drive_through(u32 car, u32 total_laps, const char* reason_sub) {
     g_ps.gb_active = false;
     g_ps.dt_active = true;
     g_ps.in_pit_lane = false;
+    g_ps.stopped_in_box = false;
     g_ps.dt_deadline_lap = std::min((int)total_laps, cur_lap + 3);
     const int laps_left = std::max(0, g_ps.dt_deadline_lap - cur_lap);
     g_ps.last_banner_laps_left = laps_left;
@@ -575,8 +578,28 @@ void update_dt_progress(PPUContext& c, u32 car) {
     const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
     const int cur_lap = (int)(s16)ld16(car + 0x5C);
 
+    // Check lap deadline before entering pit lane (covers both track pit_state==0 and pit entry pit_state==1)
+    if (!g_ps.in_pit_lane && !g_ps.stopped_in_box && pit_state != 2 && pit_state != 3 && pit_state != 4 &&
+        cur_lap > g_ps.dt_deadline_lap) {
+        disqualify_unserved_drive_through(c, car, "lap deadline");
+        return;
+    }
+
+    // Stopping in the pit box (states 3/4) is a normal pit stop, NOT a Drive-Through
+    if (pit_state == 3 || pit_state == 4) {
+        if (!g_ps.stopped_in_box) {
+            g_ps.stopped_in_box = true;
+            g_ps.in_pit_lane = false;
+            g_ps.last_banner_laps_left = -999;
+            LOG_I("penalty: pit stop in box (state %u) does not serve Drive-Through (lap %d)", pit_state, cur_lap);
+            show_toast(overlay::PenaltySeverity::DriveThrough, "DRIVE-THROUGH STILL ACTIVE",
+                       "Pit stop does not serve Drive-Through — pass through without stopping", 0);
+        }
+        return;
+    }
+
     if (pit_state == 2) {
-        if (!g_ps.in_pit_lane) {
+        if (!g_ps.stopped_in_box && !g_ps.in_pit_lane) {
             g_ps.in_pit_lane = true;
             LOG_I("penalty: player entered pit lane to serve Drive-Through (lap %d)", cur_lap);
             update_dt_banner(0);
@@ -589,12 +612,8 @@ void update_dt_progress(PPUContext& c, u32 car) {
         return;
     }
 
-    // Still on track (not in pit entry/lane)
     if (pit_state == 0) {
-        if (cur_lap > g_ps.dt_deadline_lap) {
-            disqualify_unserved_drive_through(c, car, "lap deadline");
-            return;
-        }
+        g_ps.stopped_in_box = false;
         const int laps_left = std::max(0, g_ps.dt_deadline_lap - cur_lap);
         if (laps_left != g_ps.last_banner_laps_left) {
             g_ps.last_banner_laps_left = laps_left;
@@ -816,12 +835,119 @@ void reliability_race_results() {
 
 bool hle_get_replay_tick(u32& out_tick, bool& out_playing);  // hle_mfd.cpp
 
+namespace {
+
+bool auto_gear_fix_enabled() {
+    static const bool on = [] {
+        const char* e = getenv("F1CE_AUTO_GEAR_FIX");
+        const bool v = e && *e && std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
+                       std::strcmp(e, "original") != 0;
+        if (v) LOG_I("auto gear fix: anti-ping-pong hysteresis enabled for broken intermediate gears (2..6)");
+        return v;
+    }();
+    return on;
+}
+
+// Approach A: anti-ping-pong hysteresis strictly for the human player driving with
+// automatic gearbox assist (phys + 3972 bit 0x8) when an intermediate gear (2..6) breaks
+// (phys + 2452 bit 0x800, broken gear index at phys + 4048).
+// Leaves manual gearbox, AI cars, other assists, and 1st/7th gear failures untouched.
+void auto_gearbox_broken_gear_tick(u32 phys, u32 car) {
+    if (!auto_gear_fix_enabled()) return;
+    if (!phys || !car || !is_human_car(car)) return;
+    if (!mem::readable(phys + 4248, 4) || !mem::readable(phys + 4048, 4) ||
+        !mem::readable(phys + 4008, 4) || !mem::readable(phys + 3972, 4) ||
+        !mem::readable(phys + 2488, 1) || !mem::readable(phys + 2452, 4)) return;
+
+    struct AutoGearHyst {
+        u32 car = 0;
+        s8 last_gear = -128;
+        s32 last_broken = -2;
+        double cooldown_until = 0.0;
+        int skip_dir = 0; // +1 jumped up over broken gear, -1 jumped down
+    };
+    static AutoGearHyst st{};
+
+    const u32 damage_bits = ld32(phys + 2452);
+    const u32 assist_bits = ld32(phys + 3972);
+    const s32 broken = (s32)ld32(phys + 4048);
+    const s32 max_gear = (s32)ld32(phys + 4248);
+    const bool auto_shift = (assist_bits & 0x8u) != 0;
+    const bool gbx_failed = (damage_bits & 0x800u) != 0;
+
+    // Reset if not auto-gear, no gearbox failure, or broken gear is not intermediate (keeps 1st & 7th untouched).
+    if (!auto_shift || !gbx_failed || max_gear < 3 || broken < 2 || broken >= max_gear) {
+        if (st.car == car) st = {};
+        return;
+    }
+
+    const s8 cur_gear = (s8)ld8(phys + 2488);
+    if (cur_gear <= 0) {
+        st.car = car;
+        st.last_gear = cur_gear;
+        st.last_broken = broken;
+        st.cooldown_until = 0.0;
+        st.skip_dir = 0;
+        return;
+    }
+
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (st.car != car || st.last_broken != broken) {
+        st = {car, cur_gear, broken, 0.0, 0};
+        return;
+    }
+
+    // Detect native jump across the broken gear (e.g., 1 -> 3 or 3 -> 1 when 2nd is broken).
+    if (st.last_gear == broken - 1 && cur_gear == broken + 1) {
+        st.skip_dir = +1;
+        st.cooldown_until = now + 0.85;
+        LOG_I("auto gear fix: jumped broken gear %d (%d -> %d), hold upshift 850ms", broken, (int)st.last_gear, (int)cur_gear);
+    } else if (st.last_gear == broken + 1 && cur_gear == broken - 1) {
+        st.skip_dir = -1;
+        st.cooldown_until = now + 0.55;
+        LOG_I("auto gear fix: jumped broken gear %d (%d -> %d), hold downshift 550ms", broken, (int)st.last_gear, (int)cur_gear);
+    }
+
+    if (now < st.cooldown_until) {
+        s32 queued = (s32)ld32(phys + 4008);
+        if (st.skip_dir > 0) {
+            if (cur_gear == broken + 1 && queued < 0) {
+                st32(phys + 4008, 0);
+            } else if (cur_gear == broken - 1) {
+                // Prevent immediate bounce-back to the lower gear during the hold window.
+                st8(phys + 2488, (u8)(broken + 1));
+                if (queued < 0) st32(phys + 4008, 0);
+                st.last_gear = (s8)(broken + 1);
+                return;
+            }
+        } else if (st.skip_dir < 0) {
+            if (cur_gear == broken - 1 && queued > 0) {
+                st32(phys + 4008, 0);
+            } else if (cur_gear == broken + 1) {
+                st8(phys + 2488, (u8)(broken - 1));
+                if (queued > 0) st32(phys + 4008, 0);
+                st.last_gear = (s8)(broken - 1);
+                return;
+            }
+        }
+    } else {
+        st.skip_dir = 0;
+    }
+
+    st.last_gear = cur_gear;
+}
+
+}  // namespace
+
 // Skip only the scheduled component-failure tick, which its sole caller invokes for side effects.
 bool opening_laps_failure_hook(PPUContext& c) {
     static thread_local bool dispatching = false;
     if (dispatching) return false;
-    if (reliability_mode() == ReliabilityMode::original) return false;
     const u32 phys = (u32)c.r[3];
+    if (phys && mem::readable(phys + 4444, 4)) {
+        auto_gearbox_broken_gear_tick(phys, ld32(phys + 4444));
+    }
+    if (reliability_mode() == ReliabilityMode::original) return false;
     if (!phys || !mem::readable(phys + 4444, 4)) return false;
     const u32 car = ld32(phys + 4444);
     const ReliabilityMode rmode = reliability_mode();
