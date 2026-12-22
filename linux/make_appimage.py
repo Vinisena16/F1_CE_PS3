@@ -3,10 +3,11 @@
 
     python linux/make_appimage.py [--exe build-linux/f1ce] [--out out/F1CE-x86_64.AppImage]
 
-AppDir: AppRun (linux/AppRun, the start script), the .desktop file and icon, usr/bin/f1ce (and f1ce_compat for
+AppDir: AppRun (linux/AppRun, the start script), the .desktop file and icon, recomplauncher.json (RecompLauncher's
+setup of the game, at the root), usr/bin/f1ce (and f1ce_compat for
 processors without AVX2, from build-linux-compat), the ImGui launcher
-usr/bin/f1ce_launcher with the built-in wheel profiles in usr/share/f1ce-recomp/wheels (when build-linux has it) and,
-when it exists, the program
+usr/bin/f1ce_launcher with the built-in wheel profiles in usr/share/f1ce-recomp/wheels (when build-linux has it),
+Quick Launch usr/bin/f1ce_quick_launch (AppRun --quick) and, when it exists, the program
 database usr/share/f1ce-recomp/programs.bin (build-win/shader_cache/programs.bin: the shader microcode the game has
 used, so the first start compiles every shader up front). The image is a SquashFS 4.0 filesystem (zlib, no
 fragments) written by this script, after the AppImage type 2 runtime (downloaded once into
@@ -230,6 +231,8 @@ def main():
                     help="folder with f1ce_compat and f1ce_online_compat (the build for processors without AVX2)")
     ap.add_argument("--launcher", default=os.path.join(top, "build-linux", "f1ce_launcher_new"),
                     help="the ImGui launcher (missing: AppRun starts the game directly)")
+    ap.add_argument("--quick", default=os.path.join(top, "build-linux", "f1ce_quick_launch"),
+                    help="Quick Launch, for AppRun --quick (missing: --quick starts the game directly)")
     ap.add_argument("--out", default=os.path.join(top, "out", "F1CE-x86_64.AppImage"))
     ap.add_argument("--programs", default=os.path.join(top, "build-win", "shader_cache", "programs.bin"),
                     help="program database to include (missing: none)")
@@ -253,6 +256,11 @@ def main():
     add(root, "f1ce-recomp.desktop", desktop, 0o644)
     add(root, "f1ce-recomp.png", icon, 0o644)
     add(root, ".DirIcon", icon, 0o644)
+    manifest = os.path.join(top, "recomplauncher.json")   # read by RecompLauncher from the image's root
+    if os.path.isfile(manifest):
+        add(root, "recomplauncher.json", open(manifest, "rb").read().replace(b"\r\n", b"\n"), 0o644)
+    else:
+        print("warning: no", manifest)
     add(root, "usr/bin/f1ce", exe, 0o755)
     online = os.path.join(os.path.dirname(args.exe), "f1ce_online")   # Multiplayer (ONLINE.BIN), started by f1ce
     if os.path.isfile(online):
@@ -284,6 +292,10 @@ def main():
         print(f"launcher: {args.launcher}")
     else:
         print(f"no launcher at {args.launcher}: AppRun will start the game directly")
+    if os.path.isfile(args.quick):
+        add(root, "usr/bin/f1ce_quick_launch", stripped(args.quick) if not args.no_strip else open(args.quick, "rb").read(), 0o755)
+    else:
+        print(f"no Quick Launch at {args.quick}: AppRun --quick will start the game directly")
     add(root, "usr/share/applications/f1ce-recomp.desktop", desktop, 0o644)
     add(root, "usr/share/icons/hicolor/512x512/apps/f1ce-recomp.png", icon, 0o644)
     if not args.no_programs and os.path.isfile(args.programs):
