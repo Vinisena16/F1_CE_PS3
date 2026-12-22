@@ -93,15 +93,15 @@ s32 open(const std::string& path, s32 flags, u32 fd_out) {
     stdfs::path hp = stdfs::u8path(host);
     bool exists = stdfs::exists(hp);
     if (exists && stdfs::is_directory(hp)) return CELL_EISDIR;
-    if (!exists && !(flags & O_CREAT)) {
+    int acc = flags & O_ACCMODE;
+    std::string repl = acc == 0 ? mods::loose_override(host) : std::string();
+    if (!exists && repl.empty() && !(flags & O_CREAT)) {
         LOG_W("fs open: %s -> not found (%s)", path.c_str(), host.c_str());
         return CELL_ENOENT;
     }
     if (exists && (flags & O_CREAT) && (flags & O_EXCL)) return CELL_EEXIST;
     const char* mode = "rb";
-    int acc = flags & O_ACCMODE;
-    if (acc == 0 && exists) {
-        std::string repl = mods::loose_override(host);
+    if (acc == 0 && (exists || !repl.empty())) {
         std::string env = environment_override(host, repl.empty() ? host : repl);
         if (!env.empty()) repl = env;
         if (!repl.empty()) {
@@ -208,10 +208,11 @@ s32 stat(const std::string& path, u32 out) {
     std::string host = fs_host_path(path);
     stdfs::path hp = stdfs::u8path(host);
     std::error_code ec;
-    if (!stdfs::exists(hp, ec)) return CELL_ENOENT;
-    bool dir = stdfs::is_directory(hp, ec);
+    const bool exists = stdfs::exists(hp, ec);
+    bool dir = exists && stdfs::is_directory(hp, ec);
     if (!dir) {
         std::string repl = mods::loose_override(host);
+        if (!exists && repl.empty()) return CELL_ENOENT;
         std::string env = environment_override(host, repl.empty() ? host : repl);
         if (!env.empty()) repl = env;
         if (!repl.empty()) hp = stdfs::u8path(host = repl);
