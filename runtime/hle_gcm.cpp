@@ -1544,6 +1544,7 @@ u32 gcm_map_more(u32 ea, u32 size) {
     return io;
 }
 u32 gcm_ea_to_io(u32 ea) { return ea_to_io(ea); }
+u32 gcm_io_next() { return g.io_next; }   // the IO offset the next cellGcmMapMainMemory gets
 
 // PPU-side throttle (lv2.cpp timer_usleep)
 // A PPU wait for the RSX's reference register (the PPU throttle, libgcm's wait for command buffer space): blocks until

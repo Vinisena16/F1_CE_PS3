@@ -112,6 +112,8 @@ the PS3 behaviour.
 - **Advanced Replay Mode:** pause, 1/4x to 8x speed, pick any car, switch cameras, and seek on a time bar.
 - Several save profiles, through a recreation of the PS3 save data dialog.
 - Skip the intro videos, a language choice, and unlocking the classic cars and Jerez in Time Trial.
+- **Races with classic cars:** Quick Races in a classic car (Honda RA272, Lotus 72E and the others), a full grid of
+  that car driven by the season's drivers, with your own driving aids.
 - FPS and fastest-lap overlays, Discord Rich Presence.
 
 **Multiplayer** (experimental)

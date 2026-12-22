@@ -1042,7 +1042,64 @@ void frame_buf_reset_probe(PPUContext&) {   // 0x48ABC0, 0x48A524, 0x48AF0C: [S]
     st32(kFrameBufS, frame_buf(index));
     st32(kFrameBufS + 4, frame_buf(index) + frame_buf_size());
 }
+// The geometry jobs' output ring: each frame's kept triangles (u16 indices) and skinned pieces' vertices, in main memory
+// the RSX reads through the IO map. 0x48AA00 takes 5 MB from the game's allocator 0x4F6128 (at 0x35900000) and maps it
+// (0x528B0C, cellGcmMapMainMemory); the frame end 0x48AC34 stores the frame's use and the line's word 8 (bytes that did
+// not fit) and puts the line [TOC+15636] back to the start (word 0 write pointer, word 4 end = start + 5 MB, 0x48AE0C).
+// A job whose output does not fit (SPU 0x4220, geom_op0.cpp ring_alloc) puts nothing, not even its draw: the piece is
+// missing from that frame. 22 classic cars (one LOD: the full model at any distance) fill it with the field in view and
+// the drivers, drawn last and the biggest pieces, came and went (Honda RA272, 2026-12-22); car LOD 0 with a season pack
+// at a heavy track too (the 22 RA272 peak at 8.3 MB). The ring gets F1CE_GEOM_RING_MB (default 32, 5-32; 5 = the game's
+// own) on the HLE heap, less if the IO offsets left under 0x0F000000 are fewer (it is mapped after the main heap's extra
+// memory, hle_gfxmem.cpp): mapped past IO 256 MB (a 64 MB ring) the game's offset table overflowed and the boot hung.
+u32 gcm_io_next();   // hle_gcm.cpp
+namespace {
+u32 g_ring_size = 0x500000;
+u32 ring_size_asked() {
+    static const u32 mb = getenv("F1CE_GEOM_RING_MB") ? std::clamp(atoi(getenv("F1CE_GEOM_RING_MB")), 5, 32) : 32;
+    return mb << 20;
+}
+// 0x48ADAC: r11 = the ring bytes the frame used, r0 = the bytes that did not fit (pieces not drawn)
+void ring_stats(PPUContext& c) {
+    static const bool log = getenv("F1CE_GEOM_POOL_LOG") != nullptr;
+    static u32 peak = 0, lost_frames = 0;
+    static u64 lost_bytes = 0, next = 0;
+    const u32 used = (u32)c.r[11], lost = (u32)c.r[0];
+    if (used <= g_ring_size) peak = std::max(peak, used);   // (before the first reset the line is 0: no use)
+    if (lost) {
+        lost_frames++;
+        lost_bytes += lost;
+    }
+    if ((log || lost_frames) && time_usec() >= next) {
+        next = time_usec() + 5000000;
+        if (lost_frames)
+            LOG_W("geom ring: %u frames had pieces that did not fit (%llu KB in all), peak use %u KB of %u KB", lost_frames,
+                  (unsigned long long)(lost_bytes >> 10), peak >> 10, g_ring_size >> 10);
+        else
+            LOG_I("geom ring: peak use %u KB of %u KB", peak >> 10, g_ring_size >> 10);
+        lost_frames = 0;
+        lost_bytes = 0;
+    }
+}
+}  // namespace
+bool geom_ring_alloc_hook(PPUContext& c) {   // 0x4F6128 (size, align, 0, 0), the game's allocator: the ring's call only
+    if ((u32)c.lr != 0x48AA58 || (u32)c.r[3] != 0x500000) return false;
+    const u32 room = gcm_io_next() < 0x0F000000 ? (0x0F000000 - gcm_io_next()) & ~0xFFFFFu : 0;
+    const u32 size = std::min(ring_size_asked(), room);
+    if (size <= 0x500000) {
+        if (ring_size_asked() > 0x500000) LOG_W("geom: job output ring left at 5 MB (IO offsets from %08x)", gcm_io_next());
+        return false;
+    }
+    g_ring_size = size;
+    c.r[3] = mem::alloc(g_ring_size, 0x100000);
+    LOG_I("geom: job output ring %08x, %u MB (was 5 MB from the game's heap)", (u32)c.r[3], g_ring_size >> 20);
+    return true;
+}
+void geom_ring_map_probe(PPUContext& c) { c.r[4] = g_ring_size; }   // 0x48AA68: 0x528B0C(ring, bytes) maps it
+void geom_ring_reset_probe(PPUContext& c) { c.r[9] = (u32)c.r[11] + g_ring_size; }   // 0x48AE0C: r9 = the end, r11 start
+
 void frame_buf_used_probe(PPUContext& c) {   // 0x48ADAC: r9 = [S] - (old base + index << 22), the frame's used bytes
+    ring_stats(c);
     if (frame_buf_size() == 0x400000) return;
     c.r[9] = (u32)(ld32(kFrameBufS) - frame_buf((u32)c.r[29]));
     static const bool log = getenv("F1CE_GEOM_POOL_LOG") != nullptr;

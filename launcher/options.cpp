@@ -154,9 +154,7 @@ std::vector<Option> make_options() {
         Option o = toggle(MODS, "Races with classic cars", "F1CE_CLASSIC_RACES",
                           "The classic cars in Quick Race (the ones you have unlocked, or all of them with the option "
                           "above). With a classic car, every car of the race is that car: cars of different eras are "
-                          "too different to race each other. Experimental: with a classic car the driving aids stay "
-                          "on whatever your settings, and the Honda RA272's drivers can disappear.");
-        o.experimental = true;
+                          "too different to race each other. Your driving aid settings apply to the classic cars too.");
         v.push_back(o);
     }
     v.push_back(header(MODS, "Career"));

@@ -68,6 +68,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x58DE18: "lua_rawrunprotected_hook", 0x58DDA4: "lua_throw_hook",
          0x5A8EF0: "lua_os_getenv_hook", 0x585A54: "lua_pool_hook",   # hle_frontend.cpp
          0x551FC4: "job_queue_hook", 0x54FEF0: "job_pool_hook", 0x54FF0C: "pool_reset_hook",   # hle_geom.cpp: the frame job buffers get more room
+         0x4F6128: "geom_ring_alloc_hook",   # hle_geom.cpp: the geometry jobs' output ring (its allocation only)
          0x1BFC14: "points_hook",   # mods.cpp: championship points for a finishing position (season pack)
          0x52D504: "gfx_pool_setup_hook", 0x4EEADC: "gfx_main_alloc_hook",   # hle_gfxmem.cpp: graphics memory
          0x4EEC20: "gfx_local_alloc_hook"}
@@ -95,12 +96,16 @@ PROBES = {0x1187EC: "probe_1187ec", 0x11B05C: "probe_11b05c",   # hle_physics.cp
           0x4A528: "wad_entry_name",   # mods.cpp: archive entry names asked for (F1CE_WAD_NAMES)
           0x1F8220: "grid_entrants_probe",   # grid.cpp: Quick Race grid from the season pack
           0x334674: "prop_mount_probe",   # classic_race.cpp: pit crew props on a node the classic cars lack
+          0x1C3F30: "classic_aids_probe", 0x1C3FC0: "classic_aids_probe",   # and the player's driving aids
+          0x1C374C: "classic_aids_probe", 0x1C37DC: "classic_aids_probe",
+          0x1C4734: "classic_aids_probe", 0x1C47C4: "classic_aids_probe",
           0xDDF10: "ai_skill_ddf10_probe", 0x1072A4: "ai_skill_setup_probe",   # ai_skill.cpp: AI driver ratings
           0x107A48: "ai_skill_tick_probe",
           0x4EF4F0: "gfx_pool_counter_probe",   # hle_gfxmem.cpp: the main heap's seam guard and free bytes,
           0x4EF8C8: "gfx_cmdlist_size_probe", 0x4EF8F4: "gfx_cmdlist_probe",   # bigger command lists
           0x48ABC0: "frame_buf_reset_probe", 0x48A524: "frame_buf_reset_probe", 0x48AF0C: "frame_buf_reset_probe",
-          0x48ADAC: "frame_buf_used_probe"}   # hle_geom.cpp: the frame lists' data buffers
+          0x48ADAC: "frame_buf_used_probe",   # hle_geom.cpp: the frame lists' data buffers (and the ring's use)
+          0x48AA68: "geom_ring_map_probe", 0x48AE0C: "geom_ring_reset_probe"}   # the job output ring's size
 # the job manager's waits: they only poll counters the SPUs write (0x5512B4: fn 0x55127C, the wait for every job of a
 # queue, 3% of the main thread's busy time spinning at 4 CPUs before it blocked too)
 SPIN_LOOPS = {0x551228, 0x5513BC, 0x5512B4}
