@@ -292,9 +292,18 @@ def _unwrap_mod_root(root: Path) -> Path:
     return root
 
 
+def _track_dir(pack: Path, slot_folder: str) -> Path:
+    """pack/TRACKS/<slot_folder>. The name comes from a downloaded track.json or a shared pack's TRACKS/tracks.json and
+    the folder is deleted on import and revert: only one plain folder name is accepted."""
+    name = str(slot_folder or '')
+    if not name or name in ('.', '..') or any(c in name for c in '/\\:') or Path(name).name != name:
+        raise ValueError(f"invalid track slot folder '{slot_folder}'")
+    return pack / 'TRACKS' / name
+
+
 def _copy_track_assets(mod_root: Path, pack: Path, slot_folder: str) -> tuple[list[str], list[str]]:
     """Copy non-entities.bin track assets into pack/TRACKS/<slot_folder>/."""
-    dst_base = pack / 'TRACKS' / slot_folder
+    dst_base = _track_dir(pack, slot_folder)
     if dst_base.exists():
         shutil.rmtree(dst_base)
     installed: list[str] = []
@@ -467,7 +476,7 @@ def revert_track(pack: Path, slot_id: str, stock_usrdir: Path) -> dict[str, Any]
     entry = tracks_meta.pop(slot_id, None)
 
     slot_folder = (entry or {}).get('slot_folder') or _slot_folder_from_row(stock_tracks[slot_id], slot_id)
-    slot_dir = pack / 'TRACKS' / slot_folder
+    slot_dir = _track_dir(pack, slot_folder)
     if slot_dir.exists():
         shutil.rmtree(slot_dir)
 
@@ -476,27 +485,34 @@ def revert_track(pack: Path, slot_id: str, stock_usrdir: Path) -> dict[str, Any]
     db_json_path = pack / 'DATABASE' / 'entities.json'
     db_bin_path = pack / 'DATABASE' / 'offline.wad' / 'entities.bin'
 
+    updated_json = None
+    if db_json_path.exists():
+        cur_json = json.loads(db_json_path.read_text(encoding='utf-8'))
+        updated_json, _ = apply_track_patch_to_json(cur_json, slot_id, restore_row)
+        db_json_path.write_text(
+            json.dumps(updated_json, ensure_ascii=False, indent=1), encoding='utf-8', newline='\n'
+        )
+    if db_bin_path.exists():
+        cur_secs = entities.parse(db_bin_path.read_bytes())
+        stk_secs = entities.parse(stock_bin)
+        stk_rec = next(r for r in stk_secs[TRACKS_SECTION_IDX].records if r.id == slot_id)
+        for idx, r in enumerate(cur_secs[TRACKS_SECTION_IDX].records):
+            if r.id == slot_id:
+                cur_secs[TRACKS_SECTION_IDX].records[idx] = stk_rec
+                break
+        db_bin_path.write_bytes(entities.build(cur_secs))
+
     if state.get('bootstrapped_db') and not tracks_meta:
-        # Asset-only pack that had no DATABASE/ before Track Manager imported a track
-        if (pack / 'DATABASE').exists():
-            shutil.rmtree(pack / 'DATABASE')
+        # Asset-only pack that had no DATABASE/ before Track Manager imported a track: remove the two files the
+        # import created, only while they hold nothing but stock data (anything edited since stays), and nothing else
+        if updated_json is None or updated_json == entities.export(entities.parse(stock_bin)):
+            for p in (db_json_path, db_bin_path):
+                if p.exists():
+                    p.unlink()
+            for d in (db_bin_path.parent, db_json_path.parent):
+                if d.exists() and not any(d.iterdir()):
+                    d.rmdir()
         state.pop('bootstrapped_db', None)
-    else:
-        if db_json_path.exists():
-            cur_json = json.loads(db_json_path.read_text(encoding='utf-8'))
-            updated_json, _ = apply_track_patch_to_json(cur_json, slot_id, restore_row)
-            db_json_path.write_text(
-                json.dumps(updated_json, ensure_ascii=False, indent=1), encoding='utf-8', newline='\n'
-            )
-        if db_bin_path.exists():
-            cur_secs = entities.parse(db_bin_path.read_bytes())
-            stk_secs = entities.parse(stock_bin)
-            stk_rec = next(r for r in stk_secs[TRACKS_SECTION_IDX].records if r.id == slot_id)
-            for idx, r in enumerate(cur_secs[TRACKS_SECTION_IDX].records):
-                if r.id == slot_id:
-                    cur_secs[TRACKS_SECTION_IDX].records[idx] = stk_rec
-                    break
-            db_bin_path.write_bytes(entities.build(cur_secs))
 
     save_tracks_state(pack, state)
 
