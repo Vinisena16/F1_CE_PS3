@@ -457,41 +457,58 @@ function H.patchNavigation(env)
   print("F1CE: Quit Game added to the navigation bar (Main Menu only)")
 end
 
--- "Unlock all classic cars and Jerez" (launcher: F1CE_UNLOCK_ALL). The menus ask game.reward_classiccar(n) (the
--- unlockable classic cars, n = 1..4: team select, pre-race, garage, Records) and game.reward_circuit(1) (Jerez:
--- circuit select, pre-race) whether a reward was earned; the answer is bits of the game state (+0x244 / +0x248,
--- 0x1FBEE8 / 0x1FBD60) set by the reward screens. Only the question is answered here, nothing is written: the
--- profile keeps its real progress and the reward screens still come when a reward is won. reward_circuit(2) is
--- asked too (pre-race) and has no track behind it.
+-- "Unlock all classic cars and Jerez" (launcher: F1CE_UNLOCK_ALL) + extra reward circuit slot 20 when entities.bin
+-- has 20+ tracks (F1CE_EXTRA_CIRCUIT). The menus ask game.reward_classiccar(n) (the unlockable classic cars, n = 1..4:
+-- team select, pre-race, garage, Records) and game.reward_circuit(n) (n = 1: Jerez, n = 2: 20th track in PreRace)
+-- whether a reward was earned; the answer is bits of the game state (+0x244 / +0x248, 0x1FBEE8 / 0x1FBD60) set by the
+-- reward screens. Only the question is answered here, nothing is written: the profile keeps its real progress and the
+-- reward screens still come when a reward is won. With stock 19 tracks, reward_circuit(2) keeps its stock behavior.
 -- game is a userdata whose functions are the fields of its metatable: they are replaced there (storing a field in
 -- game itself faults in the engine, outside Lua's error handling).
-if os.getenv("F1CE_UNLOCK_ALL") and type(getmetatable(game)) == "table" then
-  if F1CEUnlockAll == nil then
-    xmove("F1CEUnlockAll", {})
-  end
-  local U = F1CEUnlockAll
-  local mt = getmetatable(game)
-  local reward = rawget(mt, "reward_classiccar")
-  if reward ~= nil and reward ~= U.classic then
-    U.classic = function(n, set)
-      if set == nil then
-        return true
-      end
-      return reward(n, set)
+do
+  local unlockAll = os.getenv("F1CE_UNLOCK_ALL")
+  local extraCircuit = os.getenv("F1CE_EXTRA_CIRCUIT")
+  if (unlockAll or extraCircuit) and type(getmetatable(game)) == "table" then
+    if F1CEUnlockAll == nil then
+      xmove("F1CEUnlockAll", {})
     end
-    rawset(mt, "reward_classiccar", U.classic)
-    print("F1CE: classic cars unlocked")
-  end
-  local rewardCircuit = rawget(mt, "reward_circuit")
-  if rewardCircuit ~= nil and rewardCircuit ~= U.circuit then
-    U.circuit = function(n, set)
-      if set == nil and n == 1 then
-        return true
+    local U = F1CEUnlockAll
+    local mt = getmetatable(game)
+    if unlockAll then
+      local reward = rawget(mt, "reward_classiccar")
+      if reward ~= nil and reward ~= U.classic then
+        U.classic = function(n, set)
+          if set == nil then
+            return true
+          end
+          return reward(n, set)
+        end
+        rawset(mt, "reward_classiccar", U.classic)
+        print("F1CE: classic cars unlocked")
       end
-      return rewardCircuit(n, set)
     end
-    rawset(mt, "reward_circuit", U.circuit)
-    print("F1CE: Jerez unlocked")
+    local rewardCircuit = rawget(mt, "reward_circuit")
+    if rewardCircuit ~= nil and rewardCircuit ~= U.circuit then
+      U.circuit = function(n, set)
+        if set == nil then
+          if unlockAll and n == 1 then
+            return true
+          end
+          if n == 2 and os.getenv("F1CE_EXTRA_CIRCUIT") then
+            return true
+          end
+        end
+        return rewardCircuit(n, set)
+      end
+      rawset(mt, "reward_circuit", U.circuit)
+      if unlockAll and extraCircuit then
+        print("F1CE: Jerez and extra reward circuit (slot 20) unlocked")
+      elseif unlockAll then
+        print("F1CE: Jerez unlocked")
+      else
+        print("F1CE: extra reward circuit (slot 20) unlocked")
+      end
+    end
   end
 end
 
@@ -1988,6 +2005,14 @@ bool lua_os_getenv_hook(PPUContext& c) {
     if (name == "F1CE_SETTINGS_PATCH") run_lua(c, L, settings_source(), "the settings rows"), value = true;
     else if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
     else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
+    else if (name == "F1CE_EXTRA_CIRCUIT") {
+        // 0x1011085C (TOC - 19068, GetTrackInfo 0x1E1BD4): std::vector<TrackInfo*> {_, begin, end} loaded from entities.bin
+        if (!g_online_image && mem::readable(0x1011085Cu, 12)) {
+            const u32 begin = ld32(0x1011085Cu + 4);
+            const u32 end = ld32(0x1011085Cu + 8);
+            value = begin && end >= begin && ((end - begin) >> 2) >= 20u;
+        }
+    }
     else if (name == "F1CE_CLASSIC_RACES") value = classic_races;
     else if (!ingame_setting(name, value, text) && !quick_start_getenv(name, value, text)) return false;
     if (!text.empty()) {
