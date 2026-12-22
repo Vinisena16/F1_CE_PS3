@@ -10,6 +10,8 @@
 <a href="https://github.com/mauricristiano95-hub/F1_CE_PS3/releases"><img src="https://img.shields.io/github/downloads/mauricristiano95-hub/F1_CE_PS3/total?style=for-the-badge&color=2b2b2b" alt="Downloads"></a>
 <a href="https://discord.gg/e5p5KWhMS"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 
+<a href="https://recomplauncher.com/game/f1-ce-ps3"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 </div>
 
 > [!NOTE]
@@ -54,8 +56,14 @@ and play in game mode. It runs at a steady 30 fps there. If the AppImage reports
 in the same zip (`F1CE-x86_64-folder.tar.gz`, start `F1CE/AppRun`). Settings and saves live in
 `~/.local/share/f1ce-recomp/`.
 
+**RecompLauncher:** install F1 CE from [RecompLauncher](https://recomplauncher.com/game/f1-ce-ps3), pick your
+`PS3_GAME` folder in Easy Setup and press Play. The main video and game settings are on the game's page there. The
+settings, saves, log and `MODS` are kept in the `recompdata` folder inside the game's folder, which RecompLauncher
+keeps through updates (the launcher and the Content Manager use it too when you open them from that folder).
+
 **Updating:** extract the new release into a new folder and copy `f1ce_launcher.ini`, `ps3_data/` (saves) and
-`shader_cache/` from the old one, or extract it over your old folder. On Linux, replace the AppImage.
+`shader_cache/` from the old one, or extract it over your old folder. On Linux, replace the AppImage. RecompLauncher
+updates the game by itself.
 
 ### Antivirus warnings
 
