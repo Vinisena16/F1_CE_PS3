@@ -2,6 +2,7 @@
 # Launcher of the Linux build (the AppImage's entry point; also works from an unpacked folder next to usr/bin/f1ce).
 #
 #   F1CE-x86_64.AppImage                 the launcher (settings, wheel, keys; START GAME runs the game)
+#   F1CE-x86_64.AppImage --quick         start the game at once with the launcher's settings (Quick Launch)
 #   F1CE-x86_64.AppImage --direct        start the game at once, with settings.conf (below) instead of the launcher
 #   F1CE-x86_64.AppImage --settings      --direct with the old settings dialog (zenity) first
 #   F1CE-x86_64.AppImage --game-dir DIR  use DIR as the PS3_GAME folder from now on
@@ -16,13 +17,23 @@
 # one NAME=value per line: the game folder (F1CE_GAME_DIR) and any F1CE_* variable from the README. Variables already
 # set in the environment win over the file (Steam launch options such as "F1CE_SCALE=2 %command%" work; with the
 # launcher only for options it does not have). Shaders are cached in ~/.cache/f1ce-recomp.
+# Installed by RecompLauncher (RECOMPLAUNCHER_DATA, else a recompdata folder here: its data folder for the game, kept
+# through updates), all of it goes in that folder instead, the shader cache in its cache/.
 
 HERE=$(dirname "$(readlink -f "$0")")
 BIN="$HERE/usr/bin/f1ce"
 LAUNCHER="$HERE/usr/bin/f1ce_launcher"
+QUICK="$HERE/usr/bin/f1ce_quick_launch"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/f1ce-recomp"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/f1ce-recomp"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/f1ce-recomp"
+RECOMP_DATA="${RECOMPLAUNCHER_DATA:-}"
+[ -z "$RECOMP_DATA" ] && [ -d "$HERE/recompdata" ] && RECOMP_DATA="$HERE/recompdata"   # (started outside it)
+if [ -n "$RECOMP_DATA" ]; then
+    CONF_DIR="$RECOMP_DATA"
+    DATA_DIR="$RECOMP_DATA"
+    CACHE_DIR="$RECOMP_DATA/cache"
+fi
 CONF="$CONF_DIR/settings.conf"
 INI="$DATA_DIR/f1ce_launcher.ini"
 TITLE="F1 Championship Edition"
@@ -179,8 +190,10 @@ EOF
 GAME_ARGS=""
 want_settings=0
 direct=0
+quick=0
 while [ $# -gt 0 ]; do
     case "$1" in
+        --quick) quick=1 ;;
         --direct) direct=1 ;;
         --settings) want_settings=1; direct=1 ;;
         --game-dir) shift; valid_game "$1" || fail "Not a PS3_GAME folder (no USRDIR/EBOOT.BIN): $1"
@@ -192,7 +205,7 @@ while [ $# -gt 0 ]; do
         --where) echo "launcher:     $INI"; echo "settings:     $CONF (--direct)"; echo "save data:    $DATA_DIR/ps3_data"
                  echo "log:          $DATA_DIR/f1ce_recomp.log"; echo "mods, wheels: $DATA_DIR/MODS, $DATA_DIR/wheels"
                  echo "shader cache: $CACHE_DIR/shader_cache"; exit 0 ;;
-        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) GAME_ARGS="$GAME_ARGS $1" ;;
     esac
     shift
@@ -201,6 +214,11 @@ done
 [ -x "$BIN" ] || fail "f1ce executable missing at $BIN"
 [ "$(conf_get F1CE_DIRECT)" = 1 ] || [ "${F1CE_DIRECT:-0}" = 1 ] && direct=1
 [ -x "$LAUNCHER" ] && gui || direct=1
+# --quick: the launcher's start-up below with Quick Launch in its place (the launcher's settings, no window); a build
+# without it starts directly
+if [ "$quick" = 1 ]; then
+    if [ -x "$QUICK" ]; then direct=0; LAUNCHER="$QUICK"; else direct=1; fi
+fi
 
 # ------------------------------------------------------------------ shared start-up
 mkdir -p "$DATA_DIR" "$CACHE_DIR/shader_cache" || fail "Cannot create $DATA_DIR or $CACHE_DIR"

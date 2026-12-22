@@ -918,9 +918,8 @@ void frame() {
                                              "Opens the Content Manager: season packs (teams, drivers, liveries, pictures) and player helmet packs.");
             if (clicked || (right != r0 && !modal && ImGui::IsKeyPressed(ImGuiKey_F3, false))) {   // (F3: when shown)
                 save_all();   // (the game folder it reads from f1ce_launcher.ini)
-                const char* b = SDL_GetBasePath();
-                std::string dir = b ? b : ".";
-                while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+                // the folder of MODS, PLAYER_HELMETS and f1ce_launcher.ini: the launcher's, or the data folder it uses
+                const std::string& dir = opts::data_dir();
                 const char* args[] = {cm.c_str(), dir.c_str(), nullptr};
                 const SDL_PropertiesID p = SDL_CreateProperties();
                 SDL_SetPointerProperty(p, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void*)args);

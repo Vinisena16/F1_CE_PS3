@@ -46,7 +46,8 @@ void set_dark_theme(bool dark);
 void init(const std::string& exe_dir);
 const std::string& exe_dir();
 // where the ini, saves, log, MODS and wheel profiles live and the game runs: F1CE_DATA_DIR (set by the Linux
-// AppImage, which is read-only), else the launcher's folder
+// AppImage, which is read-only), else RECOMPLAUNCHER_DATA (started by RecompLauncher) or recompdata next to the
+// launcher (installed by RecompLauncher), else the launcher's folder
 const std::string& data_dir();
 std::string ini_path();
 void load(const Ini& ini);

@@ -1262,7 +1262,9 @@ int run(int argc, char** argv) {
     A.models = g_user.get_int("settings", "models", 0) != 0;
     std::string ld = argc > 1 ? argv[1] : "";
     if (ld.empty()) {
-        if (is_dir(join(A.exe_dir, "MODS")) || exists(join(A.exe_dir, "f1ce_launcher.ini"))) ld = A.exe_dir;
+        // (recompdata: installed by RecompLauncher, the launcher's folder of MODS and f1ce_launcher.ini is that one)
+        if (is_dir(join(A.exe_dir, "recompdata"))) ld = join(A.exe_dir, "recompdata");
+        else if (is_dir(join(A.exe_dir, "MODS")) || exists(join(A.exe_dir, "f1ce_launcher.ini"))) ld = A.exe_dir;
         else if (const std::string last = g_user.get("paths", "launcher", ""); is_dir(last)) ld = last;
         else ld = A.exe_dir;
     }

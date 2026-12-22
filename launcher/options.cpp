@@ -988,9 +988,24 @@ void init(const std::string& exe_dir) {
     g_exe_dir = exe_dir;
     while (!g_exe_dir.empty() && (g_exe_dir.back() == '/' || g_exe_dir.back() == '\\')) g_exe_dir.pop_back();
     const char* data_env = getenv("F1CE_DATA_DIR");
+    // installed by RecompLauncher (recomplauncher.json): its data folder for the game, which it keeps through updates,
+    // backs up and moves with the game ({data}), unless F1CE_DATA_DIR names one: RECOMPLAUNCHER_DATA when it starts
+    // the game, recompdata next to the launcher when the player opens the launcher themselves
+    const char* recomp_env = getenv("RECOMPLAUNCHER_DATA");
+    std::string recomp_data = recomp_env ? recomp_env : "";
+    std::error_code rec;
+    if (recomp_data.empty() && fs::is_directory(P(g_exe_dir) / "recompdata", rec)) recomp_data = S(P(g_exe_dir) / "recompdata");
+    const bool recomp = (!data_env || !*data_env) && !recomp_data.empty();
+    if (recomp) data_env = recomp_data.c_str();
     g_data_dir = data_env && *data_env ? data_env : g_exe_dir;
     while (!g_data_dir.empty() && (g_data_dir.back() == '/' || g_data_dir.back() == '\\')) g_data_dir.pop_back();
     g_options = make_options();
+    if (recomp) {   // the release's wheel profiles, environment presets and TV logos, read from the data folder:
+        std::error_code ec;   // copied when missing, the player's own edits are kept (as the Linux AppRun does)
+        for (const char* d : {"wheels", "ENVIRONMENTS", "TV_LOGOS"})
+            if (fs::is_directory(P(g_exe_dir) / d, ec))
+                fs::copy(P(g_exe_dir) / d, P(g_data_dir) / d, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+    }
     if (!data_env || !*data_env) {   // older versions ran the game in the parent folder: copy the saves from there once (the old folder is left alone)
         std::error_code ec;
         const fs::path data = P(g_exe_dir) / "ps3_data", old = P(g_exe_dir).parent_path() / "ps3_data";
