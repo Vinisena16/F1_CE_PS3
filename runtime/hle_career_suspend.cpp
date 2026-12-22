@@ -102,7 +102,9 @@ bool career_suspend_autoexit_enabled() {
 
 void hle_career_suspend_on_save_ok() {
     if (!career_suspend_autoexit_enabled()) return;
-    if (!g_saved_ingame_this_run.exchange(false)) return;
+    // only read: career_resume_loop_hook still has to see the save when the resumed race loop returns, or it commits
+    // that race as finished while the game shuts down
+    if (!g_saved_ingame_this_run.load()) return;
     LOG_I("career_suspend: mid-race auto save finished ok — requesting clean quit");
     host::request_quit();
 }
