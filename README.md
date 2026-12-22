@@ -76,7 +76,11 @@ repository, so you can read it or build it yourself.
 Any gamepad SDL recognises works as the PS3 controller. On the keyboard the default keys are: arrows = d-pad,
 **Z** = ✕, **X** = ◯, **A** = □, **S** = △, **Q/W** = L1/R1, **1/2** = L2/R2, **Enter** = Start,
 **Backspace** = Select, **I/J/K/L** = right stick. Both can be remapped in the launcher.
-**F11** or **Alt+Enter** toggles full screen, **F3** the FPS counter and **F4** the fastest-lap overlay.
+**F11** or **Alt+Enter** toggles full screen, **F3** the FPS counter, **F4** the fastest-lap overlay and **F8** the
+timing tower.
+
+`f1ce_quick_launch` starts the game with the launcher's settings without opening the launcher window. If shaders ever
+look wrong after a driver update, the launcher's General page has a Clean shader cache button.
 
 ## What the port adds
 
@@ -90,6 +94,9 @@ the PS3 behaviour.
 - MSAA off/2x/4x/8x, FXAA, anisotropic filtering, reflection quality and distance, texture and shadow resolution,
   car detail distance (up to full detail for every car), and switches for motion blur, bloom, depth of field, light
   rays, heat haze and the crowd.
+- The video settings are in the game too: Options > Display Settings has the resolution, graphics preset,
+  anti-aliasing and renderer, plus an Advanced Settings page with the rest. Most of them also work from the race pause
+  menu.
 - **60 fps mode** (experimental) with the game speed unchanged, plus a frame rate cap.
 - Race and Time Trial environments: races at sunset, Time Trial in the afternoon, or your own lighting presets in
   the `ENVIRONMENTS` folder.
@@ -103,10 +110,17 @@ the PS3 behaviour.
 - Onboard TV camera, chase camera look-around with the right stick, and a switch for the TV pod camera shake.
 
 **Racing** (single player, all off by default)
-- AI pace balancing between circuits, AI wet pace, varied AI pit strategies.
-- Realistic tyre wear with grip loss, Soft tyre grip, and a 2007 two-compound rule.
+- AI pace (90% to 110%) and balancing between circuits, AI wet pace, varied AI pit strategies (including light-fuel
+  "Q3 surprise" strategies for midfield cars that qualify well).
+- Realistic tyre wear with grip loss, mild or strong Soft tyre grip, and a 2007 two-compound rule.
 - A drive-through penalty system in place of the rev-limiter slowdown, mechanical failures, dynamic weather.
 - An on-track MFD to pick your next tyres, brake bias, traction control and ABS while driving.
+- A fix for the automatic gearbox shifting back and forth when a gear breaks.
+
+**Career**
+- **Career start:** choose the offers a new career begins with, from every team's first seat (Living legend) to the
+  original three trials, in the launcher or in Single Player > Career.
+- Mid-race Save & Quit and Resume in Career mode (experimental).
 
 **Replays and extras**
 - **Advanced Replay Mode:** pause, 1/4x to 8x speed, pick any car, switch cameras, and seek on a time bar.
@@ -114,7 +128,7 @@ the PS3 behaviour.
 - Skip the intro videos, a language choice, and unlocking the classic cars and Jerez in Time Trial.
 - **Races with classic cars:** Quick Races in a classic car (Honda RA272, Lotus 72E and the others), a full grid of
   that car driven by the season's drivers, with your own driving aids.
-- FPS and fastest-lap overlays, Discord Rich Presence.
+- FPS and fastest-lap overlays, a 22-car TV-style timing tower with live gaps, Discord Rich Presence.
 
 **Multiplayer** (experimental)
 - The game's **Play LAN** mode works over the internet through a virtual LAN room hosted by one of the players
@@ -122,8 +136,8 @@ the PS3 behaviour.
 
 **Mods**
 - Season packs that replace teams, drivers, liveries, helmets, team performance and points, player helmet packs and
-  steering wheel packs, loaded from the `MODS` folder without touching your game files. `tools/content_manager.py`
-  is an editor for them.
+  steering wheel packs, loaded from the `MODS` folder without touching your game files. The Content Manager
+  (`f1ce_content_manager`, with a PDF guide) edits them and imports track mods into a pack (Tracks tab).
 
 ## Known issues
 
@@ -179,7 +193,8 @@ This project is not affiliated with, endorsed by or connected to Sony Interactiv
 Licensing BV or any team or driver. It contains none of the game's assets and does nothing without your own copy.
 
 [RPCS3](https://rpcs3.net/) was the reference for how the game behaves and looks on a PS3. Thanks to its developers.
-Thanks to Vinisena16 for the race options, and to everyone who sent pull requests, logs and bug reports.
+Thanks to Vinisena16 for the race options, the timing tower, the Track Manager and the Career mid-race save, and to
+everyone who sent pull requests, logs and bug reports.
 
 The port is built on [SDL3](https://www.libsdl.org/), [Dear ImGui](https://github.com/ocornut/imgui),
 [glslang](https://github.com/KhronosGroup/glslang) and the [Exo 2](https://fonts.google.com/specimen/Exo+2) font
