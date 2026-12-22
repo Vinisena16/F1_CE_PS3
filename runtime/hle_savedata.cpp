@@ -9,6 +9,7 @@
 //
 // Storage: ps3_data/dev_hdd0/home/00000001/savedata/<DIRNAME>/ with the game's files plus
 // "_params.bin" holding the system file parameters block the game provides.
+#include "hle_career_suspend.h"
 #include "kernel.h"
 #include "overlay.h"
 
@@ -415,7 +416,9 @@ HLE_FUNC(cellSaveDataListLoad) {
 }
 // cellSaveDataAuto{Save,Load}(version, dirName, errDialog, setBuf, funcStat, funcFile, container, userdata)
 HLE_FUNC(cellSaveDataAutoSave) {
-    RET(logged("auto save", run_auto(c, true, gstr((u32)ARG(1), 32), (u32)ARG(3), (u32)ARG(4), (u32)ARG(5), (u32)ARG(7))));
+    const s32 r = logged("auto save", run_auto(c, true, gstr((u32)ARG(1), 32), (u32)ARG(3), (u32)ARG(4), (u32)ARG(5), (u32)ARG(7)));
+    if (r == CELL_OK) hle_career_suspend_on_save_ok();
+    RET(r);
 }
 HLE_FUNC(cellSaveDataAutoLoad) {
     RET(logged("auto load", run_auto(c, false, gstr((u32)ARG(1), 32), (u32)ARG(3), (u32)ARG(4), (u32)ARG(5), (u32)ARG(7))));

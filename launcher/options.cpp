@@ -323,9 +323,12 @@ std::vector<Option> make_options() {
                        "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));
     v.push_back(choice(AI, "Career mid-race save", "F1CE_CAREER_SUSPEND",
                        {{"Off (original)", nullptr},
-                        {"Enabled (experimental)", "1"}}, 0,
+                        {"Enabled (experimental)", "1"},
+                        {"Enabled + auto-close after save", "autoexit"}}, 0,
                        "Unlocks mid-race Save & Quit and Resume in Career mode, with host sidecar persistence for "
-                       "optional race states (penalties, 2006 reliability, 2007 tyre rule, dynamic weather, MFD)."));
+                       "optional race states (penalties, 2006 reliability, 2007 tyre rule, dynamic weather, MFD). "
+                       "'Auto-close after save' closes the game cleanly once a mid-race save finishes so the next "
+                       "launch resumes from a clean memory state."));
     v.push_back(choice(AI, "Engine telemetry (MFD)", "F1CE_ENGINE_HUD",
                        {{"Off", nullptr},
                         {"Status (OK / Warning)", "status"},

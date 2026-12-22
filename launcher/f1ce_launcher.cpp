@@ -233,8 +233,10 @@ Combo g_combos[] = {
      L"Keyboard: F5 tyres, F6 TC, F7 ABS."},
     {L"Career mid-race save", L"F1CE_CAREER_SUSPEND",
      {{L"Off (original)", nullptr},
-      {L"Enabled (experimental)", L"1"}}, 0, GAME,
-     L"Unlocks mid-race Save & Quit and Resume in Career mode, with host sidecar persistence for optional race states."},
+      {L"Enabled (experimental)", L"1"},
+      {L"Enabled + auto-close after save", L"autoexit"}}, 0, GAME,
+     L"Unlocks mid-race Save & Quit and Resume in Career mode, with host sidecar persistence for optional race states. "
+     L"'Auto-close after save' closes the game cleanly once a mid-race save finishes so the next launch resumes cleanly."},
     {L"Engine telemetry (MFD)", L"F1CE_ENGINE_HUD",
      {{L"Off", nullptr},
       {L"Status (OK / Warning)", L"status"},
