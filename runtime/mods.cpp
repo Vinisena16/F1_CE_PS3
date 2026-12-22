@@ -102,6 +102,7 @@ void add_pack(PackIndex& ix, const char* env_name, const char* env_dir, const ch
     }
     size_t n_wad = 0, n_loose = 0;
     std::unordered_set<std::string> archives;
+    std::map<std::pair<std::string, u32>, bool> owner;    // this pack's archive entries -> file is under DATABASE/
     for (auto it = stdfs::recursive_directory_iterator(root, ec); !ec && it != stdfs::recursive_directory_iterator();
          it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
@@ -129,6 +130,22 @@ void add_pack(PackIndex& ix, const char* env_name, const char* env_dir, const ch
                 bool by_hash = i + 3 == parts.size() && lower(parts[i + 1]) == "_unknown" && stem.size() == 8 &&
                                stem.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
                 h = by_hash ? (u32)strtoul(stem.c_str(), nullptr, 16) : mods::name_hash(rest);
+                // two files of this pack for one archive entry (a track mod's MAPS/offline.wad/entities.bin next to
+                // the Content Manager's DATABASE/offline.wad/entities.bin): DATABASE/ is season_pack.py build's
+                // output and wins, else the later file in traversal order; never silent
+                const bool from_db = lower(parts[0]) == "database";
+                auto [o, fresh] = owner.try_emplace({m, h}, from_db);
+                if (!fresh) {
+                    const bool keep_old = o->second && !from_db;
+                    const stdfs::path& old = ix.wads[m][h];
+                    LOG_W("mods: pack \"%s\": %s and %s are both %s/%s, using %s", pack,
+                          PATH_STR(old.lexically_relative(root)).c_str(),
+                          PATH_STR(it->path().lexically_relative(root)).c_str(), m.c_str(), rest.c_str(),
+                          PATH_STR((keep_old ? old : it->path()).lexically_relative(root)).c_str());
+                    if (keep_old) break;
+                    o->second = from_db;
+                    n_wad--;
+                }
                 ix.wads[m][h] = it->path();
                 archives.insert(m);
                 n_wad++;
