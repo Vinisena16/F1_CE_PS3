@@ -1833,6 +1833,97 @@ function G.wrapScreen(menu)
   return env
 end
 
+-- CAREER START under DIFFICULTY in Single Player > Career (Profiles/CareerSettings.lua: a ClassConfigMenu titled MEN_CAR
+-- with Continue, Start Career, Difficulty and Race Options, made once by the script): the launcher's Mods > Career
+-- start, used by the next new career (career_start.cpp). The script's customActivate marks the rows selectable
+-- (mMenuSelectableItems) before onActivate, where the row is put in; its updateButtons hides SELECT on the Difficulty
+-- row only (a left / right row), the new row gets the same. Back reverts it with the screen's other values.
+G.career = {key = "F1CE_CAREER_START",
+  title = {en = "CAREER START", de = "KARRIERESTART", fr = "DEBUT DE CARRIERE", it = "INIZIO CARRIERA",
+           es = "INICIO DE CARRERA", fi = "URAN ALKU", pt = "INICIO DE CARREIRA"},
+  help = {en = "The offers of a new career. Living legend: every team offers its first driver's seat. Famous driver: " ..
+               "its second seat. Rising star: a trial for its second seat. Pay driver: the backmarkers offer their " ..
+               "second seat. Who are you?: the original trials.",
+          de = "Die Angebote einer neuen Karriere. Lebende Legende: jedes Team bietet das Cockpit des ersten Fahrers. " ..
+               "Beruehmter Fahrer: das zweite Cockpit. Aufsteigender Star: einen Test fuer das zweite Cockpit. " ..
+               "Bezahlfahrer: die Teams am Ende des Feldes bieten das zweite Cockpit. Wer bist du?: die originalen Tests.",
+          fr = "Les offres d'une nouvelle carriere. Legende vivante : chaque ecurie offre sa place de premier pilote. " ..
+               "Pilote celebre : sa place de second pilote. Etoile montante : un essai pour cette place. Pilote " ..
+               "payant : les ecuries du fond de grille offrent leur place de second pilote. Qui es-tu ? : les essais " ..
+               "d'origine.",
+          it = "Le offerte di una nuova carriera. Leggenda vivente: ogni squadra offre il posto di primo pilota. " ..
+               "Pilota famoso: il posto di secondo pilota. Stella nascente: un test per il posto di secondo pilota. " ..
+               "Pilota pagante: le squadre di fondo offrono il posto di secondo pilota. Chi sei?: i test originali.",
+          es = "Las ofertas de una nueva carrera. Leyenda viva: cada equipo ofrece su puesto de primer piloto. Piloto " ..
+               "famoso: su puesto de segundo piloto. Estrella emergente: una prueba para ese puesto. Piloto de pago: " ..
+               "los equipos de cola ofrecen su puesto de segundo piloto. Quien eres?: las pruebas originales.",
+          fi = "Uuden uran tarjoukset. Elava legenda: jokainen talli tarjoaa ykkoskuljettajan paikkaa. Kuuluisa " ..
+               "kuljettaja: kakkoskuljettajan paikkaa. Nouseva tahti: koeajoa kakkoskuljettajan paikasta. Maksava " ..
+               "kuljettaja: hannan tallit tarjoavat kakkoskuljettajan paikkaa. Kuka olet?: alkuperaiset koeajot.",
+          pt = "As ofertas de uma nova carreira. Lenda viva: cada equipa oferece o lugar de primeiro piloto. Piloto " ..
+               "famoso: o lugar de segundo piloto. Estrela em ascensao: um teste para esse lugar. Piloto pagante: as " ..
+               "equipas do fundo da grelha oferecem o lugar de segundo piloto. Quem e voce?: os testes originais."},
+  choices = {
+    {{en = "LIVING LEGEND", de = "LEBENDE LEGENDE", fr = "LEGENDE VIVANTE", it = "LEGGENDA VIVENTE", es = "LEYENDA VIVA",
+      fi = "ELAVA LEGENDA", pt = "LENDA VIVA"}, "legend"},
+    {{en = "FAMOUS DRIVER", de = "BERUEHMTER FAHRER", fr = "PILOTE CELEBRE", it = "PILOTA FAMOSO", es = "PILOTO FAMOSO",
+      fi = "KUULUISA KULJETTAJA", pt = "PILOTO FAMOSO"}, "famous"},
+    {{en = "RISING STAR", de = "AUFSTEIGENDER STAR", fr = "ETOILE MONTANTE", it = "STELLA NASCENTE",
+      es = "ESTRELLA EMERGENTE", fi = "NOUSEVA TAHTI", pt = "ESTRELA EM ASCENSAO"}, "rising"},
+    {{en = "PAY DRIVER", de = "BEZAHLFAHRER", fr = "PILOTE PAYANT", it = "PILOTA PAGANTE", es = "PILOTO DE PAGO",
+      fi = "MAKSAVA KULJETTAJA", pt = "PILOTO PAGANTE"}, "pay"},
+    {{en = "WHO ARE YOU?", de = "WER BIST DU?", fr = "QUI ES-TU ?", it = "CHI SEI?", es = "QUIEN ERES?",
+      fi = "KUKA OLET?", pt = "QUEM E VOCE?"}, "DEFAULT"}}}
+
+function G.careerRow(menu)
+  if menu.mMenuTitle ~= "MEN_CAR" or type(rawget(menu, "mDifficulty")) ~= "table" then
+    return
+  end
+  if type(menu.mMenuObjects) ~= "table" or type(menu.mHelpText) ~= "table" then
+    return
+  end
+  if type(menu.mMenuSelectableItems) ~= "table" or gClassConfigMenuToggleItem == nil then
+    return
+  end
+  if not os.getenv("F1CE_GET:" .. G.career.key) then
+    return
+  end
+  S.careerRows = S.careerRows or setmetatable({}, {__mode = "k"})
+  S.careerButtons = S.careerButtons or setmetatable({}, {__mode = "k"})
+  local row = S.careerRows[menu]
+  if row == nil then
+    row = G.newRow(G.career)
+    S.careerRows[menu] = row
+  end
+  row.mTitle = G.text(G.career.title)
+  row.mValueMappings = G.mappings(G.career)
+  if menu.updateButtons ~= S.careerButtons[menu] then
+    local buttons = menu.updateButtons
+    local wrapped = function(self)
+      buttons(self)
+      if self.mMenuObjects[self.mCurrentMenuItem] == row then
+        gNavigationButtons.setBack()
+      end
+    end
+    S.careerButtons[menu] = wrapped
+    menu.updateButtons = wrapped
+  end
+  local at = nil
+  for i = 1, table.getn(menu.mMenuObjects) do
+    if menu.mMenuObjects[i] == row then
+      return
+    end
+    if menu.mMenuObjects[i] == menu.mDifficulty then
+      at = i + 1
+    end
+  end
+  if at ~= nil then
+    table.insert(menu.mMenuObjects, at, row)
+    table.insert(menu.mHelpText, at, G.text(G.career.help))
+    table.insert(menu.mMenuSelectableItems, at, true)
+  end
+end
+
 if gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu) then
   Q.settingsPatched = tostring(gClassConfigMenu)
   local onActivate = gClassConfigMenu.onActivate
@@ -1840,6 +1931,10 @@ if gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu) t
     local ok, err = pcall(G.addRows, self, false)
     if not ok then
       print("F1CE: Display Settings rows failed: " .. tostring(err))
+    end
+    ok, err = pcall(G.careerRow, self)
+    if not ok then
+      print("F1CE: Career start row failed: " .. tostring(err))
     end
     return onActivate(self)
   end

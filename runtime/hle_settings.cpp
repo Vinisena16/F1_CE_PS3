@@ -17,7 +17,8 @@
 //  - reflection updates, mode and distance (hle_cubemap.cpp), motion blur, depth of field, bloom, light rays, crowd and
 //    car detail distance (hle_gfxopts.cpp), FXAA, stretch, sun exposure, the 60 fps mode cap, full screen and the
 //    window size: at once; heat haze for the effects spawned from then on (the next session);
-//  - renderer, GPU, anisotropic filtering, 60 fps mode: saved only, for the next start (the row's help says so).
+//  - renderer, GPU, anisotropic filtering, 60 fps mode: saved only, for the next start (the row's help says so);
+//  - career start (the row kPatch adds to Single Player > Career): the next new career (career_start.cpp).
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -52,6 +53,7 @@ void light_rays_set(const char* v);
 void crowd_set(const char* v);
 void exposure_set(const char* v);      // hle_exposure.cpp
 void fps_cap_set(const char* v);       // hle_gcm.cpp
+void career_start_set(const char* v);  // career_start.cpp
 
 namespace {
 using Value = std::optional<std::string>;   // nullopt: the default choice (no ini key)
@@ -150,6 +152,7 @@ const Option OPTIONS[] = {
     {"F1CE_DOF", DEF, dof_set},
     {"F1CE_REFLECTIONS", DEF, reflections_set},
     {"F1CE_CUBE_DIST", DEF, cube_dist_set},
+    {"F1CE_CAREER_START", DEF, career_start_set},   // (the career screen's row, not Display Settings)
 };
 const Option* find_option(const std::string& key) {
     for (const Option& o : OPTIONS)

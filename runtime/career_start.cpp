@@ -1,4 +1,5 @@
-// Career start experience (launcher: Mods > Career start, F1CE_CAREER_START). A new career begins from career.bin
+// Career start experience (launcher: Mods > Career start, F1CE_CAREER_START; in the game: the row CAREER START under
+// DIFFICULTY in Single Player > Career, hle_frontend.cpp kSettingsPatch). A new career begins from career.bin
 // (offline.wad), the saved state of a brand-new career: 0x24E3D4 loads it through 0x25B6DC only when no save is pending
 // (*0x10041F3C == 8; "continue" goes through 0x1EBF2C and the profile's copy). Its recruitment block holds three trial
 // notices (type 0xB: Toro Rosso, Super Aguri, Midland) that expire 21 days after the start (2006-02-12 -> 03-05). A
@@ -35,15 +36,17 @@ constexpr u32 kLoadCareer = 0x25B6DC, kNew = 0x1AC10, kContractStart = 0x28FA94,
 enum Mode { ORIGINAL, LEGEND, FAMOUS, RISING, PAY };
 const char* const MODE_NAMES[] = {"original", "legend", "famous", "rising", "pay"};
 
+Mode parse(const char* v) {
+    const std::string s = v ? v : "";
+    for (int n = LEGEND; n <= PAY; n++)
+        if (s == MODE_NAMES[n]) return (Mode)n;
+    return ORIGINAL;
+}
+int g_mode = -1;   // -1: F1CE_CAREER_START at the first use; then the career screen's row may change it
+
 Mode mode() {
-    static const Mode m = [] {
-        const char* e = getenv("F1CE_CAREER_START");
-        const std::string s = e ? e : "";
-        for (int n = LEGEND; n <= PAY; n++)
-            if (s == MODE_NAMES[n]) return (Mode)n;
-        return ORIGINAL;
-    }();
-    return m;
+    if (g_mode < 0) g_mode = parse(getenv("F1CE_CAREER_START"));
+    return (Mode)g_mode;
 }
 
 // Calls guest code at addr (not an OPD) and leaves the caller's registers as they were.
@@ -116,6 +119,10 @@ void rewrite_start(PPUContext& c, Mode m) {
               ld32(contract + 8), ld32(contract + 12));
 }
 }  // namespace
+
+// the row "CAREER START" of the career screen (Single Player > Career, kSettingsPatch): F1CE_SET:F1CE_CAREER_START
+// (hle_settings.cpp), nullptr = the original; used by the next new career
+void career_start_set(const char* v) { g_mode = parse(v); }
 
 // hook at 0x25B6DC(career, path): a new career's state from career.bin (after it, the start is rewritten)
 bool career_start_hook(PPUContext& c) {
