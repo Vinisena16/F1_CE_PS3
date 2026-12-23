@@ -354,6 +354,8 @@ bool nj_handler(SPUThread& s, u32 handler) {
 std::atomic<u64> g_llar{0}, g_long{0}, g_long_us{0};   // F1CE_GEOM_HLE_STATS: GETLLARs, jobs over 50 us and their time
 std::atomic<u64> g_jobs{0}, g_usec{0}, g_insns{0}, g_interp{0}, g_slow{0}, g_build{0}, g_grab_us{0};
 
+std::atomic<u64> g_grabs{0}, g_grab_entries{0};   // batches taken, entries they passed
+
 struct Set { u32 a0 = 0, a1 = 0, a2 = 0; };
 struct Elem { bool used = false; u32 ea = 0, size = 0, mode = 0, tag = 0; };
 
@@ -591,6 +593,62 @@ struct Pool {
             out[0] = e0; out[1] = e1; out[2] = h;
             return 1;
         }
+    }
+    // The same for up to `want` jobs in one atomic update, with the skip and passed wait entries before and between them:
+    // each worker used to update the queue line once per entry (130,000 jobs a second and 5-6 GETLLARs for each, all on
+    // one line). The entries are read as they would be one by one; a head moved by another worker meanwhile fails the
+    // PUTLLC and the walk starts again. The halfword is the first job's index, the lowest one held, as the PM keeps it.
+    struct Job { u32 v[3]; };   // entry words 0 and 1, index
+    u32 walk(u32 q, u32 h0, u32 want, Job* out, u32& end, bool* waited = nullptr) const {
+        u32 h = h0, n = 0;
+        while (n < want && h - h0 < 0x4000 && h < 0xFFFF) {
+            const u32 at = q + 32 + h * 8, e0 = ld32(at), e1 = ld32(at + 4), kind = e0 & 0xFFFF;
+            if (kind == 0) break;
+            if (kind == 1) out[n++] = {{e0, e1, h}};
+            else if (kind != 3) {   // wait until the halfword at e1 is 0
+                if (ld16(e1) != 0) break;
+                if (waited) *waited = true;
+            }
+            h++;
+        }
+        end = h;
+        return n;
+    }
+    u32 grab_batch(u32 q, Job* out, u32 want, bool holding) {
+        const u32 pos = 0x14 + 2 * k;
+        for (;;) {
+            t.mfc_lsa = LS_LINE; t.mfc_eal = q; t.mfc_size = 128;
+            t.dma(0xD0);
+            t.atomic_stat = 0;
+            u8* l = t.ls + LS_LINE;
+            const u32 h0 = be16(l + 0x12), top = be16(l + 0x10);
+            u32 h;
+            const u32 n = walk(q, h0, want, out, h);
+            if (h == h0) return 0;
+            be16(l + 0x10, std::max(top, h));
+            be16(l + 0x12, h);
+            if (n && (holding || be16(l + pos) > out[0].v[2])) be16(l + pos, out[0].v[2]);
+            t.mfc_lsa = LS_LINE; t.mfc_eal = q;
+            t.dma(0xB4);
+            const u32 st = t.atomic_stat;
+            t.atomic_stat = 0;
+            if (st & 1) continue;
+            g_grabs.fetch_add(1, std::memory_order_relaxed);
+            g_grab_entries.fetch_add(h - h0, std::memory_order_relaxed);
+            if (n) return n;
+        }
+    }
+    // The second look, after the ready count was cleared: is there a job, or a wait entry that has opened? It takes
+    // nothing. Skip entries alone do not count: they can be the next frame's reserve, which main is still building and
+    // the w0 jobs have not filled yet (the race freeze, 2026-11-07); main signals the list when it is ready.
+    bool anything_left(u32 q) const {
+        Job j;
+        u32 end;
+        bool waited = false;
+        return walk(q, ld16(q + 0x12), 1, &j, end, &waited) || waited;
+    }
+    void hold(u32 q, u32 idx) {   // the halfword to the next job held
+        update_line(LS_LINE, q, [&](u8* l) { be16(l + 0x14 + 2 * k, idx); return true; });
     }
     // [0x3260] for a thread with no job left: its halfword of the queue line back to 0xFFFF
     void leave(u32 q) {
@@ -1192,44 +1250,61 @@ u32 geom_hle_run(u32 num, u32 wid, u32 queue, bool (*yield)(u32 wid)) {
     }
     _mm_setcsr(_mm_getcsr() | 0x8040);   // flush denormals to zero, as the SPU does (SPUThread::run)
     const Queue q{queue, wid};
+    // F1CE_GEOM_BATCH=<1-8> jobs per grab (default 4: at most 5 x 4 jobs are open, the in-order window is 95); 1: an
+    // atomic update per entry, as before. Jobs that wait for their turn cannot lock each other out: a worker runs its
+    // batch in order, so the lowest open job of a queue is always running.
+    static const u32 want = getenv("F1CE_GEOM_BATCH") ? (u32)std::clamp(atoi(getenv("F1CE_GEOM_BATCH")), 1, 8) : 4;
+    static const bool stats = getenv("F1CE_GEOM_HLE_STATS") != nullptr;
+    Pool::Job b[8];
     u32 jobs = 0;
-    bool holding = false;   // the last job's halfword is released by the next grab (or by leave when there is none)
+    bool holding = false;   // the halfword still names a job of ours; the next grab (or leave) replaces it
+    u64 g0 = time_usec();
     for (;;) {
-        u32 j[3];
-        const u64 g0 = time_usec();
-        if (!p->grab(queue, j, holding)) {
+        u32 n = want > 1 ? p->grab_batch(queue, b, want, holding) : p->grab(queue, b[0].v, holding);
+        if (!n) {
             if (holding) { p->leave(queue); holding = false; }
             const u32 old = p->ready(wid, 0);
-            const bool got = p->grab(queue, j);
-            if (got) p->ready(wid, old, 0);
-            g_grab_us.fetch_add(time_usec() - g0, std::memory_order_relaxed);
-            if (!got) break;
+            if (want > 1) {
+                if (p->anything_left(queue)) { p->ready(wid, old, 0); continue; }
+            } else if ((n = p->grab(queue, b[0].v))) {
+                p->ready(wid, old, 0);
+            }
+            if (!n) { g_grab_us.fetch_add(time_usec() - g0, std::memory_order_relaxed); break; }
         }
+        holding = true;
+        for (u32 i = 1; i < n; i++)   // the descriptors of the jobs to come (their size: run_job)
+            for (u32 o = 0; o < ((b[i].v[0] >> 16) & 511); o += 64) _mm_prefetch((const char*)gmem(b[i].v[1] + o), _MM_HINT_T0);
         const u64 t0 = time_usec();
         g_grab_us.fetch_add(t0 - g0, std::memory_order_relaxed);
         Current& cur = g_cur[num & 7];
         cur.spu.store(&p->t, std::memory_order_relaxed);
         cur.queue.store(queue, std::memory_order_relaxed);
-        cur.idx.store(j[2], std::memory_order_relaxed);
-        cur.since.store(t0, std::memory_order_release);
-        p->run_job(q, j);
-        cur.since.store(0, std::memory_order_release);
-        static const bool merge = !(getenv("F1CE_GEOM_MERGE_LEAVE") && atoi(getenv("F1CE_GEOM_MERGE_LEAVE")) == 0);
-        if (p->nwords || !merge) {   // counters to decrement: after the release, as the PM does
-            p->leave(queue);
-            for (u32 i = 0; i < p->nwords && i < 4; i++) p->notify(p->words[i]);
-        } else {
-            holding = true;
+        u64 job_t0 = t0;
+        for (u32 i = 0; i < n; i++) {
+            cur.idx.store(b[i].v[2], std::memory_order_relaxed);
+            cur.since.store(job_t0, std::memory_order_release);   // (the batch's start without F1CE_GEOM_HLE_STATS)
+            p->run_job(q, b[i].v);
+            if (p->nwords) {   // counters to decrement: after this job's release, as the PM does
+                if (i + 1 < n) p->hold(queue, b[i + 1].v[2]);
+                else { p->leave(queue); holding = false; }
+                for (u32 w = 0; w < p->nwords && w < 4; w++) p->notify(p->words[w]);
+            }
+            if (stats) {
+                const u64 now = time_usec();
+                if (now - job_t0 > 50) { g_long.fetch_add(1, std::memory_order_relaxed); g_long_us.fetch_add(now - job_t0, std::memory_order_relaxed); }
+                job_t0 = now;
+            }
         }
-        const u64 dt = time_usec() - t0;
+        cur.since.store(0, std::memory_order_release);
+        g0 = time_usec();
+        const u64 dt = g0 - t0;
         if (dt > 100000) {
             static std::atomic<int> logged{0};
-            if (logged++ < 30) LOG_W("geom hle: job %u of queue %08x on spu%u took %.0f ms", j[2], queue, num, dt / 1e3);
+            if (logged++ < 30) LOG_W("geom hle: jobs %u-%u of queue %08x on spu%u took %.0f ms", b[0].v[2], b[n - 1].v[2], queue, num, dt / 1e3);
         }
         g_usec.fetch_add(dt, std::memory_order_relaxed);
-        if (dt > 50) { g_long.fetch_add(1, std::memory_order_relaxed); g_long_us.fetch_add(dt, std::memory_order_relaxed); }
-        g_jobs.fetch_add(1, std::memory_order_relaxed);
-        jobs++;
+        g_jobs.fetch_add(n, std::memory_order_relaxed);
+        jobs += n;
         if (yield(wid)) {
             if (holding) p->leave(queue);
             break;
@@ -1280,6 +1355,12 @@ void geom_hle_report() {
           "dispatches, %.2f blocks built", (v[0] - last[0]) / 5.0, (v[1] - last[1]) / 5e6, (v[6] - last[6]) / 5e6,
           (v[2] - last[2]) / jobs, (v[3] - last[3]) / jobs, (v[4] - last[4]) / jobs, (v[5] - last[5]) / jobs);
     for (int i = 0; i < 7; i++) last[i] = v[i];
+    static u64 last_g[2] = {};
+    const u64 g[2] = {g_grabs.load(), g_grab_entries.load()};
+    if (g[0] != last_g[0])
+        LOG_I("geom grabs: %.0f/s, %.2f jobs and %.2f entries each", (g[0] - last_g[0]) / 5.0, jobs / (g[0] - last_g[0]),
+              (double)(g[1] - last_g[1]) / (g[0] - last_g[0]));
+    for (int i = 0; i < 2; i++) last_g[i] = g[i];
     if (g_nj_used.load())
         LOG_I("geom nj: %llu jobs native (op35 %llu), %llu declined; run twice: %llu same, %llu differ",
               (unsigned long long)g_nj_used.load(), (unsigned long long)g_nj_op35.load(), (unsigned long long)g_nj_declined.load(),

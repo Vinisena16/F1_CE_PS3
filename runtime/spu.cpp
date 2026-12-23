@@ -495,6 +495,7 @@ void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
 u32 w0tl_ns(u64 ticks);
 extern u32 g_w0_queue;             // hle_geom.cpp
 extern u32 g_spurs_line;           // hle_spurs.cpp: the SPURS instance's first line (ready counts)
+void spurs_line_stored(const u8* was, const u8* now);   // hle_spurs.cpp: wakes workers for the counts that rose
 static void tl_queue_line(u32 spu, u32 ea) {
     if ((ea != g_w0_queue && ea != g_spurs_line) || !g_w0tl.load(std::memory_order_relaxed)) return;
     if (ea == g_w0_queue) w0tl('H', spu, ld32(ea + 0x10), ld32(ea + 0x14), ld32(ea + 0x18), ld32(ea + 0x1C));
@@ -748,7 +749,7 @@ void SPUThread::dma(u32 cmd) {
                 atomic_stat = 1;
                 break;
             }
-            std::lock_guard lk(atomic_lock(ea));
+            std::unique_lock lk(atomic_lock(ea));
             bool ok = has_reservation && res_addr == ea && (no_gen || res_gen == line_generation(ea)) && same_bytes(gmem(ea), res_data, 128);
             if (ok) joblist_spu_write(name.c_str(), pc, ea, ls + (lsa & 0x3FF80), 128, ls);
             if (ok) ok = putllc_store(gmem(ea), res_data, ls + (lsa & 0x3FF80));
@@ -757,16 +758,22 @@ void SPUThread::dma(u32 cmd) {
             if (!ok) g_dma_counters[id & 15].c[4].fetch_add(1, std::memory_order_relaxed);
             has_reservation = false;
             atomic_stat = ok ? 0 : 1;   // MFC_PUTLLC_SUCCESS / FAILURE
+            lk.unlock();
+            if (ok && ea == g_spurs_line) spurs_line_stored(res_data, ls + (lsa & 0x3FF80));
             break;
         }
         case 0xB0: case 0xB8: {   // PUTLLUC / PUTQLLUC
-            std::lock_guard lk(atomic_lock(ea));
+            std::unique_lock lk(atomic_lock(ea));
             ea &= ~127u;
+            u8 was[16];
+            memcpy(was, gmem(ea), 16);
             memcpy(gmem(ea), ls + (lsa & 0x3FF80), 128);
             line_written(ea);
             tl_queue_line(id, ea);
             if (has_reservation && res_addr == ea) has_reservation = false;
             atomic_stat = 2;   // MFC_PUTLLUC_SUCCESS
+            lk.unlock();
+            if (ea == g_spurs_line) spurs_line_stored(was, ls + (lsa & 0x3FF80));
             break;
         }
         case 0xC0: case 0xC8: case 0xCC: break;   // barrier / eieio / sync

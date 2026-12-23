@@ -2,7 +2,8 @@
 
 For the next Claude Code session, which writes and tests the code on branch `optimization_phase3` (made from main
 2e72c0b). **State 2026-12-23: P0, P1, P2 and step 1 of P3 are written and measured on the PC (see "Done" in each item),
-not committed; Deck test 1 is done (section 7): GPU cycles -40%, heavy rain +8% fps, now CPU-bound. P4 is next.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
+committed; Deck test 1 is done (section 7): GPU cycles -40%, heavy rain +8% fps, now CPU-bound. P4 is written, measured and
+checked on the PC. P5 is next, then Deck test 2.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
 2026-12-20/21): read it only where part 1 points to it.
 
 The plan itself was made without changing game code. The steps P1-P6 were written as scratch builds outside the source tree and
@@ -520,6 +521,49 @@ cores, 4 jobs and 8-9 entries per update, PUTLLCs 710,000 -> 238,000 per second.
 Interlagos every 3 s (recipe in [[f1ce-joblist-race-freeze]]), pit stop, menus <-> race ten times. No `long run` /
 watchdog lines, no frame over 300 ms after the start. Switches: `F1CE_SPURS_WAKE=0`, `F1CE_GEOM_BATCH=1`.
 
+**Done (2026-12-23).** As planned, with these points:
+- `pick_workload()` in `hle_spurs.cpp` is the scheduler's choice (rules 1-3 unchanged) and also the lock-free look
+  (`work_visible()`): one function, so a worker cannot see work that the choice then refuses.
+- The comment above `g_work_seq` says why no wake-up can get lost. Sleepers other than the watcher look every 20 ms, not
+  100, as a safety net. Work found only that way is counted: `SPURS scheduler: ... 0 late` in the report (rule 2 cases are not
+  counted: they come with time alone, and a sleeper may find one just before the watcher). If it ever is not 0, something writes the ready counts without a wake-up (PPU `stwcx.` on that line has no hook; the
+  game does not seem to do it).
+- `pass_on()` comes after `g_worker_wid` is set: main's wait for a frame list counts the workers inside it by that value.
+- `grab_batch()` walks the queue in guest memory. The second look (`anything_left()`) takes nothing and does not count skip
+  entries alone. New report line `geom grabs:`. `F1CE_GEOM_MERGE_LEAVE` is gone.
+- Left out: the prefetch of the next job's vertex data (P5 replaces that path).
+
+Step 1's build against + P4 (5600G, RX 6600), means of 2 alternating runs:
+
+| | fps | p50 / p90 / p99 ms | CPU ms per frame | SPU workers |
+|---|---|---|---|---|
+| 8 CPUs, dry: before | 59.9 | 16.7 / 16.9 / 17.5 | 65.3 | 38.3 |
+| scheduler only (`F1CE_GEOM_BATCH=1`) | 59.9 | 16.7 / 16.9 / 17.4 | 62.0 | 35.7 |
+| all | 59.9 | 16.7 / 16.9 / 17.4 | **58.5** | **32.4** |
+| 4 CPUs, dry: before | 50.4 | 20.0 / 24.3 / 29.2 | 66.7 | 39.0 |
+| all | **54.5** | 18.3 / 22.1 / **27.2** | 62.0 | 35.3 |
+| 4 CPUs, heavy rain: before | 38.6 | 26.1 / 31.1 / 37.0 | 88.9 | 51.6 |
+| all | **43.0** | 23.2 / 28.5 / **34.9** | 80.5 | 44.5 |
+
+Wake-ups ~1,440 per second in the dry; 4.0 jobs and ~9 entries per update; grabs 0.21 -> 0.01 cores; PUTLLCs 711,000 ->
+240,000 per second, failed ones 227,000 -> 4,900.
+
+Freeze checks (PC, Vulkan). No freeze, no `long run` / `still busy` line in any of them:
+- Interlagos with the pause toggle every 3 s, 155-180 s each: 30 fps mode with 4 and 8 CPUs, 60 fps mode with 4.
+- 150 s races: heavy rain at 30 fps with 4 CPUs, dry at 60 fps with 4, heavy rain at 60 fps with 8. No frame over 300 ms.
+- Time Trial load at Monaco, Spain and Brazil; ten times race -> menus -> race; a full 10% race at Silverstone with pit
+  stops to the finish (13 minutes, 60 fps mode).
+- Audio underruns in the pause test at 4 CPUs, 60 fps mode: 338 / 304 before, 78 / 18 with P4.
+
+The 13-minute race had frames of 320-630 ms at 94, 128 and 172 s. **They come from the PC, not from P4:** the race was
+repeated four times (205 s, new and old way in turn) next to a small program that only sleeps 10 ms and logs when it wakes
+late. Both P4 races were clean. An old-way race had frames of 354 and 614 ms, and the other program stood still for 387 and
+584 ms at the same moments. Photoshop was open and busy (~1.5 cores) at both. Repeat such a run with
+`out/phase3_exe/stallprobe.py` before blaming the code; `geom hle: jobs ... took N ms` lines appear in a stall of the PC too.
+
+Not tested: a Linux run (the Linux build compiles, its `FUTEX_WAKE` path has not run yet: Deck test 2), the build without
+AVX2 (not built), online play (`f1ce_online` compiles).
+
 ### P5. Covered geometry pieces straight from guest memory
 
 **Why.** 98.4% of the geometry jobs have one fixed shape (`GEOMETRY_JOB.md`, "Native job"). Today their data goes from
@@ -719,7 +763,7 @@ In order of what a player notices:
 
 1. P0, P2, P3 step 1, P1 (written 2026-12-23) -> **Deck test 1** (`out/deck_bench_p3t1/`, `sh run_all.sh`; old and new
    way by switches in one AppImage; `tools/deck_cycles.py` reads the results): GPU ms, Mcycles, W; heavy rain.
-2. P4, P5 -> **Deck test 2**: fps, p99, SPU ms.
+2. P4 (written 2026-12-23), P5 -> **Deck test 2**: fps, p99, SPU ms.
 3. P6, P7 -> **Deck test 3**: all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
    and ask the user whether to go on.
 4. P3 step 2, P8, P9, P10, P11 in the order the Deck profile suggests (heavy rain needs them most), then P12-P14.

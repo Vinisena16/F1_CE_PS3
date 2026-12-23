@@ -206,6 +206,14 @@ void futex_wake_all(std::atomic<u32>* a) {
     syscall(SYS_futex, (u32*)a, FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
 #endif
 }
+void futex_wake(std::atomic<u32>* a, u32 n) {
+    if (!n) return;
+#ifdef _WIN32
+    for (; n; n--) WakeByAddressSingle((void*)a);
+#else
+    syscall(SYS_futex, (u32*)a, FUTEX_WAKE_PRIVATE, n, nullptr, nullptr, 0);
+#endif
+}
 namespace {
 struct alignas(64) LineSlot {
     std::atomic<u32> line0{~0u}, line1{~0u};

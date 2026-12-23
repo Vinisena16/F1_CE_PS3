@@ -15,6 +15,8 @@
 #include <map>
 #include <vector>
 void set_thread_name(const char* name);   // core.cpp
+void futex_wait(std::atomic<u32>* a, u32 expected, u32 timeout_ms);   // core.cpp
+void futex_wake(std::atomic<u32>* a, u32 n);
 
 double watch_after();   // core.cpp (debug)
 u64 dma_count(int k);   // spu.cpp (profiling)
@@ -121,6 +123,159 @@ bool others_waiting(u32 self) {
 }
 
 u32 spurs_send_event(SPUThread& s, u32 intr, u32 data1);   // below (task support)
+
+// ---- which workload a free worker takes, and how idle workers wait
+const bool g_join_idle = getenv("F1CE_SPURS_JOIN_IDLE") != nullptr;   // rule 2 as before 2026-11-07 (A/B)
+const bool g_ready_only = getenv("F1CE_SPURS_POLL") == nullptr;       // rule 3
+const bool g_spurs_wake = !(getenv("F1CE_SPURS_WAKE") && atoi(getenv("F1CE_SPURS_WAKE")) == 0) && g_ready_only && !g_join_idle &&
+                          !getenv("F1CE_SPIN_WAIT");
+template <class T> T peek(T& v) { return std::atomic_ref<T>(v).load(std::memory_order_relaxed); }
+std::atomic<u32> g_new_mask{0};   // workloads whose first run has not ended (rule 3)
+// The scheduler's choice, -1: nothing to run. Called under g_sp.m to choose, and without it as a hint (work_visible):
+// one function, so that the two cannot disagree for longer than a race.
+int pick_workload(u64 now, int& rule) {
+    const u32 rr = peek(g_sp.rr);
+    // 1) signalled work first: among workloads with ready count > 0 that may take another SPU
+    //    (running < min(ready, max contention)), the one with the fewest SPUs gets it, so that
+    //    concurrently signalled workloads share the SPUs instead of one taking them all
+    int wid = -1;
+    u32 best_running = ~0u;
+    for (u32 k = 0; k < 16; k++) {
+        const u32 i = (rr + k) % 16;
+        Workload& c = g_sp.wkl[i];
+        const u32 ready = ld8(g_sp.ea + i);
+        if (!ready || !peek(c.used)) continue;
+        const u32 running = peek(c.running);
+        if (running < std::min(ready, c.max_contention) && running < best_running) { best_running = running; wid = (int)i; rule = 1; }
+    }
+    if (wid >= 0) return wid;
+    // 2) join a workload that has been busy for a while (likely a parallel job) up to its contention, while it
+    //    still signals work: a PM clears its ready count when its queue runs dry, and one let into a finished
+    //    frame list (ready 0, its last PM still inside) took the next frame's reserved skip entries while main
+    //    was building it, before the SPU writers filled them: the frame's jobs were lost and its in-order jobs
+    //    waited for ever (the race freeze, 2026-11-07). F1CE_SPURS_JOIN_IDLE=1: the old rule (A/B)
+    for (u32 i = 0; i < 16; i++) {
+        Workload& c = g_sp.wkl[i];
+        if (!peek(c.used) || !(g_join_idle || ld8(g_sp.ea + i) > 0)) continue;
+        const u32 running = peek(c.running);
+        if (running > 0 && running < c.max_contention && (s64)(now - peek(c.busy_since)) > 1000) { rule = 2; return (int)i; }
+    }
+    // 3) otherwise round-robin over the workloads that can take another SPU
+    //    Like the SPURS kernel, only signalled workloads run (plus one initial run each);
+    //    F1CE_SPURS_POLL=1 restores continuous polling of every workload (debugging)
+    if (g_ready_only && !g_new_mask.load(std::memory_order_relaxed)) return -1;
+    for (u32 k = 0; k < 16; k++) {
+        const u32 i = (rr + k) % 16;
+        Workload& c = g_sp.wkl[i];
+        if (peek(c.used) && peek(c.running) < c.max_contention && (!g_ready_only || peek(c.runs) == 0) && !(c.hle && !ld8(g_sp.ea + i))) {
+            rule = 3;   // (an HLE queue only when signalled: hle_geom.cpp grabs without a PM's checks)
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+// Idle workers wait on an event count of their own. They used to wait for writes to the ready counts' line: the game
+// stores ready counts ~15,000 times a second, most of them unchanged, with ~2,400 runs to start, and every store woke
+// every idle worker to take the scheduler's lock and find nothing. Now a count that rises wakes as many workers as it has
+// room for. An idle worker first spins for 30 us (one at a time: the gaps between jobs), then sleeps.
+//
+// No wake-up may get lost, or a workload would wait for a time-out:
+//  - a worker counts itself in g_sleepers, reads g_work_seq and only then looks for work; a store writes the count, then
+//    moves g_work_seq on, then reads g_sleepers. One of the two sees the other.
+//  - a spinner stands for one wake-up, and two stores may both count on the same one; a worker that wakes may find another
+//    has taken the work. So whoever picks a workload looks again and wakes the next one (pass_on), and so does a worker
+//    before its pause after short runs.
+//  - rule 2 becomes true by time alone: while a workload could be joined, one sleeper (the watcher) has a 1 ms time-out.
+// The others look every 20 ms all the same; work found only then is counted in the log ("late"), it should stay at 0.
+// F1CE_SPURS_WAKE=0: the wait on the line as before.
+std::atomic<u32> g_work_seq{0};
+std::atomic<int> g_sleepers{0}, g_spinners{0};
+std::atomic<bool> g_watcher{false};
+std::atomic<u64> g_st_wakes{0}, g_st_sleeps{0}, g_st_late{0}, g_st_picks{0};   // SPURS report
+
+bool work_visible() {
+    if (!g_sp.ea) return false;
+    if (!ld64(g_sp.ea) && !ld64(g_sp.ea + 8) && !g_new_mask.load(std::memory_order_relaxed)) return false;
+    int rule = 0;
+    return pick_workload(time_usec(), rule) >= 0;
+}
+// rule 2 may come to apply to this workload
+bool joinable(u32 i) {
+    Workload& c = g_sp.wkl[i];
+    const u32 running = peek(c.running);
+    return peek(c.used) && ld8(g_sp.ea + i) > 0 && running > 0 && running < c.max_contention;
+}
+bool any_joinable() {
+    for (u32 i = 0; i < 16; i++) if (joinable(i)) return true;
+    return false;
+}
+void wake_workers(u32 n) {   // after the change that makes work visible
+    if (!n) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    g_work_seq.fetch_add(1, std::memory_order_seq_cst);
+    n -= std::min<u32>(n, (u32)std::max(0, g_spinners.load(std::memory_order_seq_cst)));
+    n = std::min<u32>(n, (u32)std::max(0, g_sleepers.load(std::memory_order_seq_cst)));
+    if (!n) return;
+    g_st_wakes.fetch_add(n, std::memory_order_relaxed);
+    futex_wake(&g_work_seq, n);
+}
+// workers a workload whose ready count rose has room for; one for the watch when only rule 2 can let another in
+u32 workers_wanted(u32 i) {
+    Workload& c = g_sp.wkl[i];
+    if (!peek(c.used)) return 0;
+    const u32 running = peek(c.running), limit = std::min<u32>(ld8(g_sp.ea + i), c.max_contention);
+    if (limit > running) return limit - running;
+    return joinable(i) && !g_watcher.load(std::memory_order_seq_cst) ? 1 : 0;
+}
+void pass_on() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (work_visible() || (!g_watcher.load(std::memory_order_seq_cst) && any_joinable())) wake_workers(1);
+}
+// A time-out found work that nobody had been woken for. Harmless when the thread that makes it visible has only lost the
+// CPU halfway (a worker between leaving a workload and looking again, a store before its wake-up): the log line shows how
+// long ago the workload's last run began or ended. Rule 2 (joining a running workload) comes with time alone and is what
+// the watcher looks for, so a sleeper that finds it first is not late.
+void note_late() {
+    const u64 now = time_usec();
+    int rule = 0;
+    const int i = pick_workload(now, rule);
+    if (i < 0 || rule == 2) return;
+    g_st_late.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> logged{0};
+    if (logged.load(std::memory_order_relaxed) >= 20 || logged++ >= 20) return;
+    Workload& c = g_sp.wkl[i];
+    LOG_I("SPURS scheduler: late, wkl %d by rule %d (ready %u, running %u of %u), its last run began or ended %.2f ms ago", i, rule,
+          ld8(g_sp.ea + i), peek(c.running), c.max_contention, (now - peek(c.last_run)) / 1e3);
+}
+void idle_worker() {
+    static const u32 spin_us = getenv("F1CE_SPURS_SPIN_US") ? (u32)atoi(getenv("F1CE_SPURS_SPIN_US")) : 30;
+    bool found = false;
+    if (g_spinners.fetch_add(1, std::memory_order_seq_cst) < 1 && spin_us) {
+        const u64 t0 = time_usec();
+        do {
+            for (int i = 0; i < 32; i++) _mm_pause();
+            found = work_visible();
+        } while (!found && time_usec() - t0 < spin_us);
+    }
+    g_spinners.fetch_sub(1, std::memory_order_seq_cst);
+    while (!found) {
+        g_sleepers.fetch_add(1, std::memory_order_seq_cst);
+        const u32 seq = g_work_seq.load(std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        found = work_visible();
+        if (!found) {
+            const bool watch = any_joinable() && !g_watcher.exchange(true, std::memory_order_seq_cst);
+            futex_wait(&g_work_seq, seq, watch ? 1 : 20);
+            if (watch) g_watcher.store(false, std::memory_order_seq_cst);
+            g_st_sleeps.fetch_add(1, std::memory_order_relaxed);
+            const bool timed_out = g_work_seq.load(std::memory_order_seq_cst) == seq;
+            found = work_visible();
+            if (found && timed_out && !watch) note_late();
+        }
+        g_sleepers.fetch_sub(1, std::memory_order_seq_cst);
+    }
+}
 
 u64 run_workload(SPUThread& spu, u32 wid, const Workload& w) {
     memset(spu.ls, 0, PM_BASE);   // kernel area (no code)
@@ -385,43 +540,7 @@ void spu_worker(u32 num) {
         {
             std::lock_guard lk(g_sp.m);
             u64 now = time_usec();
-            // 1) signalled work first: among workloads with ready count > 0 that may take another SPU
-            //    (running < min(ready, max contention)), the one with the fewest SPUs gets it, so that
-            //    concurrently signalled workloads share the SPUs instead of one taking them all
-            u32 best_running = ~0u;
-            for (u32 k = 0; k < 16; k++) {
-                u32 i = (g_sp.rr + k) % 16;
-                Workload& c = g_sp.wkl[i];
-                u32 ready = ld8(g_sp.ea + i);
-                if (!c.used || !ready || c.running >= std::min(ready, c.max_contention)) continue;
-                if (c.running < best_running) { best_running = c.running; wid = (int)i; rule = 1; }
-            }
-            // 2) join a workload that has been busy for a while (likely a parallel job) up to its contention, while it
-            //    still signals work: a PM clears its ready count when its queue runs dry, and one let into a finished
-            //    frame list (ready 0, its last PM still inside) took the next frame's reserved skip entries while main
-            //    was building it, before the SPU writers filled them: the frame's jobs were lost and its in-order jobs
-            //    waited for ever (the race freeze, 2026-11-07). F1CE_SPURS_JOIN_IDLE=1: the old rule (A/B)
-            static const bool join_idle = getenv("F1CE_SPURS_JOIN_IDLE") != nullptr;
-            for (u32 i = 0; i < 16 && wid < 0; i++) {
-                Workload& c = g_sp.wkl[i];
-                if (c.used && c.running > 0 && c.running < c.max_contention && now - c.busy_since > 1000 &&
-                    (join_idle || ld8(g_sp.ea + i) > 0)) {
-                    wid = (int)i;
-                    rule = 2;
-                }
-            }
-            // 3) otherwise round-robin over the workloads that can take another SPU
-            //    Like the SPURS kernel, only signalled workloads run (plus one initial run each);
-            //    F1CE_SPURS_POLL=1 restores continuous polling of every workload (debugging)
-            static const bool ready_only = getenv("F1CE_SPURS_POLL") == nullptr;
-            for (u32 k = 0; k < 16 && wid < 0; k++) {
-                u32 i = (g_sp.rr + k) % 16;
-                Workload& c = g_sp.wkl[i];
-                if (c.used && c.running < c.max_contention && (!ready_only || c.runs == 0) && !(c.hle && !ld8(g_sp.ea + i))) {
-                    wid = (int)i;   // (an HLE queue only when signalled: hle_geom.cpp grabs without a PM's checks)
-                    rule = 3;
-                }
-            }
+            wid = pick_workload(now, rule);
             if (wid >= 0 && getenv("F1CE_WATCH_LINE") && now / 1e6 >= watch_after()) {
                 static std::atomic<int> n{0};
                 if (n++ < 60)
@@ -440,6 +559,7 @@ void spu_worker(u32 num) {
         if (wid < 0) {
             // nothing ready: block until the ready counts' line is written (SPU atomics, PPU atomics and HLE updates
             // notify; 1 ms at most, which also covers rule 2), after a short spin for the gaps between jobs
+            if (g_spurs_wake) { idle_worker(); continue; }
             if (old_idle) { idle_wait(idle_since, 100); continue; }
             const u64 now = time_usec();
             if (!idle_since) idle_since = now;
@@ -449,8 +569,10 @@ void spu_worker(u32 num) {
             continue;
         }
         idle_since = 0;
+        g_st_picks.fetch_add(1, std::memory_order_relaxed);
         u64 run_t0 = time_usec();
         g_worker_wid[num & 7].store(wid, std::memory_order_relaxed);
+        if (g_spurs_wake) pass_on();   // (after g_worker_wid: main's waits for a frame list count the workers inside it)
         g_worker_since[num & 7].store(run_t0, std::memory_order_relaxed);
         joblist_kick((u32)w.arg, num << 12 | rule << 8 | ready_at_pick);
         if (g_w0tl.load(std::memory_order_relaxed)) w0tl('R', num, (u32)wid, (u32)rule, ready_at_pick, 0);
@@ -468,7 +590,7 @@ void spu_worker(u32 num) {
         {
             std::lock_guard lk(g_sp.m);
             g_sp.wkl[wid].running--;
-            g_sp.wkl[wid].runs++;
+            if (!g_sp.wkl[wid].runs++) g_new_mask.fetch_and(~(1u << wid), std::memory_order_relaxed);
             g_sp.wkl[wid].insns += n;
             g_sp.wkl[wid].last_run = time_usec();
             static u64 last_report = 0;
@@ -504,6 +626,15 @@ void spu_worker(u32 num) {
                 for (u32 i = 0; i < 16; i++)
                     if (u32 n = g_ready_calls[i].load()) { char b[24]; snprintf(b, sizeof(b), " w%u:%u", i, n); rc += b; }
                 LOG_I("SPURS ready-count stores:%s", rc.c_str());
+                if (g_spurs_wake) {
+                    static u64 l[4] = {}, l_t = now - 5000000;
+                    const u64 c[4] = {g_st_picks.load(), g_st_wakes.load(), g_st_sleeps.load(), g_st_late.load()};
+                    const double sec = std::max<u64>(1, now - l_t) / 1e6;
+                    LOG_I("SPURS scheduler: %.0f runs/s, %.0f wake-ups/s, %.0f sleeps/s, %llu late", (c[0] - l[0]) / sec, (c[1] - l[1]) / sec,
+                          (c[2] - l[2]) / sec, (unsigned long long)(c[3] - l[3]));
+                    for (int i = 0; i < 4; i++) l[i] = c[i];
+                    l_t = now;
+                }
                 geom_hle_report(); w0_report(); if (getenv("F1CE_WKL_PC_HIST")) wkl_hist_dump();
                 auto dump = [](const char* what, u32 ea, u32 n) {
                     std::string h;
@@ -612,8 +743,14 @@ void spu_worker(u32 num) {
         }
         // a run that found no work is short; back off once every workload had an idle turn
         if (n >= 2000) LOG_T("SPURS wkl %d: busy run, %llu instructions", wid, (unsigned long long)n);
-        if (n < 2000) {
-            if (++idle_streak >= 16) { idle_streak = 0; sleep_usec(200); }
+        if (g_spurs_wake && w.hle) {
+            // (a geometry queue's n is its jobs, not instructions: every run of them counted as short)
+        } else if (n < 2000) {
+            if (++idle_streak >= 16) {
+                idle_streak = 0;
+                if (g_spurs_wake) pass_on();
+                sleep_usec(200);
+            }
         } else {
             idle_streak = 0;
         }
@@ -686,6 +823,14 @@ void spurs_watchdog_report() {
     }
 }
 
+// spu.cpp: an SPU stored the instance's first line (its first 16 bytes before and after)
+void spurs_line_stored(const u8* was, const u8* now) {
+    if (!g_spurs_wake || !memcmp(was, now, 16)) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    u32 n = 0;
+    for (u32 i = 0; i < 16; i++) if (now[i] > was[i]) n += workers_wanted(i);
+    wake_workers(n);
+}
 u32 g_spurs_line = 1;   // the instance's first line, its ready counts (spu.cpp: F1CE_W0_TIMELINE; 1 = none)
 HLE_FUNC(cellSpursInitialize) {
     LOG_I("cellSpursInitialize(spurs=%08llx, nSpus=%lld, prio=%lld)", (unsigned long long)ARG(0), (long long)ARG(1),
@@ -723,11 +868,18 @@ HLE_FUNC(cellSpursReadyCountStore) {
     {
         // per-workload ready counters live in the first line of the SPURS instance (the PM
         // updates them with atomic DMA), so publish the value there under the reservation lock
-        std::lock_guard lk(atomic_lock(g_sp.ea));
-        st8(g_sp.ea + wid, (u8)std::min<u32>((u32)ARG(2), 255));
+        const u32 value = std::min<u32>((u32)ARG(2), 255);
+        std::unique_lock lk(atomic_lock(g_sp.ea));
+        const bool rose = value > ld8(g_sp.ea + wid);
+        st8(g_sp.ea + wid, (u8)value);
         line_written(g_sp.ea);   // even an unchanged value: a PM deciding "no work" on the old line must retry
         if (g_w0tl.load(std::memory_order_relaxed))
             w0tl('Y', 255, ld32(g_sp.ea), ld32(g_sp.ea + 4), ld32(g_sp.ea + 8), ld32(g_sp.ea + 12));
+        lk.unlock();
+        if (g_spurs_wake && rose) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            wake_workers(workers_wanted(wid));
+        }
     }
     joblist_kick((u32)g_sp.wkl[wid].arg, (u32)ARG(2));
     if (g_ready_calls[wid]++ < 20) {
@@ -772,7 +924,9 @@ HLE_FUNC(cellSpursAddWorkload) {
         w.hle = true;
         geom_hle_add(g_sp.ea, wid, (u32)w.arg);
     }
-    w.used = true;
+    g_new_mask.fetch_or(1u << wid, std::memory_order_relaxed);
+    std::atomic_ref<bool>(w.used).store(true, std::memory_order_release);
+    if (g_spurs_wake) wake_workers(w.max_contention);
     RET(CELL_OK);
 }
 HLE_FUNC(cellSpursRemoveWorkload) { RET(CELL_OK); }
