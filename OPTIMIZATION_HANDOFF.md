@@ -3,7 +3,7 @@
 For the next Claude Code session, which writes and tests the code on branch `optimization_phase3` (made from main
 2e72c0b). **State 2026-12-23: P0, P1, P2 and step 1 of P3 are written and measured on the PC (see "Done" in each item),
 committed; Deck test 1 is done (section 7): GPU cycles -40%, heavy rain +8% fps, now CPU-bound. P4 is written, measured and
-checked on the PC, and so is P5. Deck test 2 is next.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
+checked on the PC, and so are P5 and P6. Deck test 2 (P4 + P5) is with the user; P7 is next.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
 2026-12-20/21): read it only where part 1 points to it.
 
 The plan itself was made without changing game code. The steps P1-P6 were written as scratch builds outside the source tree and
@@ -703,6 +703,48 @@ watched, the page is read-only; even = open.
 **Verify.** Check mode over a dry and a rain race, a track change, replay, livery change, the save dialog: 0 wrong.
 Loading times unchanged.
 
+**Done (2026-12-23).** `runtime/write_watch.cpp` / `.h`, one `ww::Watch` beside the hash of each vertex region, index region
+and texture, in both renderers. `F1CE_WRITE_WATCH`: 1 default, 0 off, 2 check mode; `F1CE_WRITE_WATCH_BUDGET` = regions per
+frame (64). Report line `write watch:`. Different from the prototype:
+- `HostWrite` around the file read in `fs.cpp` keeps its pages open **until the read ends**. The prototype only opened them
+  before it, so the renderer could close one again in the middle. It is the only place where the system writes guest
+  memory: sockets and save data go through host buffers. A new one needs the same guard (without it all 353 reads of the
+  stress test came back short).
+- A page is refused after 4 faults, but forgiven after 20 quiet seconds. The prototype refused it for ever, and loading a few
+  tracks would have worn the feature out.
+- When the watch says "written", the region is hashed in full in that frame, not by the sparse words. The hash after arming is
+  always a fresh one (vertex attributes remember hashes within a draw).
+- Committing or handing out guest memory opens its pages first.
+- Linux: the handler looks at the write bit; the borders between open and read-only pages are counted against a third of
+  `vm.max_map_count`; when a protection change fails, the whole read-only run is opened, which needs no new mapping.
+
+P5 against + P6 (5600G, RX 6600), means of 2 alternating runs:
+
+| | fps | p50 / p90 / p99 ms | CPU ms per frame | render thread |
+|---|---|---|---|---|
+| 8 CPUs, dry: P5 | 59.9 | 16.7 / 17.0 / 17.5 | 47.8 | 9.9 |
+| + P6 | 59.9 | 16.7 / 17.0 / 17.5 | **44.5** | **8.3** |
+| 4 CPUs, dry: P5 | 59.4 | 16.7 / 18.2 / 22.2 | 50.4 | 10.8 |
+| + P6 | **59.9** | 16.7 / 17.4 / **20.6** | 49.6 | 9.6 |
+| 4 CPUs, heavy rain: P5 | 49.7 | 20.2 / 23.0 / 27.3 | 65.3 | 11.6 |
+| + P6 | **52.9** | 19.0 / 21.7 / **26.2** | 62.6 | 10.8 |
+
+Hashed data 10.8 -> 2.5 MB per frame, ~27,000 pages watched in ~570 runs, 80-280 faults per 5 s while racing.
+
+Checks: check mode in seven Vulkan runs (Silverstone, Monaco, Interlagos, Barcelona; dry, heavy rain, 30 and 60 fps; Time Trial;
+replay; four times race -> menu -> other driver, team and track): 21 million answers, 0 wrong. A stress test of the module
+(`out/phase3_exe/watch_test/`: four writers, file reads, regions that share pages) on Windows and on Linux (WSL): 0 wrong, no
+lost store, no short read.
+OpenGL check mode: 1.8 million answers, 0 wrong. Loading to the first 3D scene unchanged (13.3-13.5 s).
+
+Freeze checks: pause toggle at 60 fps with 4 CPUs, heavy rain at 30 fps with 4 CPUs, a 60 fps race with every car at detail level 0,
+a full 10% race with a pit stop (13 minutes): no frame over 300 ms in the race, no stall line, no failed protection call.
+
+Not tested: a run of the game on Linux / the Deck (the module alone did, in WSL). There `mprotect` may cost more and split
+huge pages: compare `F1CE_WRITE_WATCH=0` in Deck test 3 and lower the budget if arming shows. The build without AVX2 and
+online play compile, not run. The save dialog was not opened (its data goes through host buffers).
+An OpenGL run with an empty program cache compiles 1,262 programs first and needs more than 100 s: warm it up before a check.
+
 ### P7. A physical core for the render thread on Linux
 
 **Why.** `place_thread()` (`core.cpp:1076`) does nothing on Linux and needs 12 logical processors on Windows. On the
@@ -801,7 +843,7 @@ In order of what a player notices:
 1. P0, P2, P3 step 1, P1 (written 2026-12-23) -> **Deck test 1** (`out/deck_bench_p3t1/`, `sh run_all.sh`; old and new
    way by switches in one AppImage; `tools/deck_cycles.py` reads the results): GPU ms, Mcycles, W; heavy rain.
 2. P4, P5 (written 2026-12-23) -> **Deck test 2** (`out/deck_bench_p3t2/`, `sh run_all.sh`): fps, p99, SPU ms.
-3. P6, P7 -> **Deck test 3**: all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
+3. P6 (written 2026-12-23), P7 -> **Deck test 3**: all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
    and ask the user whether to go on.
 4. P3 step 2, P8, P9, P10, P11 in the order the Deck profile suggests (heavy rain needs them most), then P12-P14.
 

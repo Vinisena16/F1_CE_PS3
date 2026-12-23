@@ -1,5 +1,6 @@
 // Guest memory, dispatch tables, threads, logging and other host services.
 #include "kernel.h"
+#include "write_watch.h"
 
 #include <algorithm>
 #include <array>
@@ -698,6 +699,7 @@ static u32 range_alloc(std::map<u32, u32>& blocks, u32 base, u32 limit, u32 size
     u32 cand = (cur + align - 1) & ~(align - 1);
     if ((u64)cand + size > (u64)base + limit) return 0;
     blocks[cand] = size;
+    ww::open(cand, size);
     memset(gmem(cand), 0, size);
     return cand;
 }
@@ -712,6 +714,7 @@ void user_free(u32 addr) {
 }
 void commit_gfx_extra(u32 size) {
     if (size > GFX_EXTRA_SIZE) fatal("graphics memory extension of %x bytes is too big", size);
+    ww::open(GFX_EXTRA, size);   // (committing makes pages writable)
     commit(GFX_EXTRA, size);
 }
 u32 user_available() {
@@ -738,6 +741,8 @@ static LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
     auto* rec = ep->ExceptionRecord;
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     u8* addr = (u8*)rec->ExceptionInformation[1];
+    if (rec->ExceptionInformation[0] == 1 && addr >= g_base && addr < g_base + 0x100000000ull && ww::on_fault((u32)(addr - g_base)))
+        return EXCEPTION_CONTINUE_EXECUTION;   // a page the renderer watches (write_watch.cpp)
     // host code offset relative to the image base, to look up in f1ce.map
     unsigned long long rip_off = ep->ContextRecord->Rip - (unsigned long long)GetModuleHandleW(nullptr);
     if (addr >= g_base && addr < g_base + 0x100010000ull) {
@@ -749,8 +754,12 @@ static LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
 }
 static void install_fault_handler() { AddVectoredExceptionHandler(1, fault_handler); }
 #else
-static void fault_handler(int, siginfo_t* si, void*) {
+static void fault_handler(int sig, siginfo_t* si, void* uc) {
     u8* addr = (u8*)si->si_addr;
+    // (bit 1 of the page fault's error code: a write)
+    if (sig == SIGSEGV && (((ucontext_t*)uc)->uc_mcontext.gregs[REG_ERR] & 2) && addr >= g_base && addr < g_base + 0x100000000ull &&
+        ww::on_fault((u32)(addr - g_base)))
+        return;   // a page the renderer watches (write_watch.cpp): the store runs again
     if (addr >= g_base && addr < g_base + 0x100010000ull) {
         spurs_fault_report();
         fatal("guest memory fault at guest address %08llx", (unsigned long long)(addr - g_base));

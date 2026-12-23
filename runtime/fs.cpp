@@ -1,6 +1,7 @@
 // PS3 path mapping and file I/O on the host file system.
 #include "lv2_fs.h"
 #include "mods.h"
+#include "write_watch.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -154,6 +155,7 @@ s32 read(u32 fd, u32 buf, u64 size, u32 nread_out) {
         mods::commentary_read(fs_host_path(fl.path), (u64)pos);
     }
     size_t n;
+    ww::HostWrite writing(buf, size);   // (big reads go from the system straight to guest memory)
     if (fl.vf) {
         n = fl.vf->read(fl.vpos, gmem(buf), (size_t)size);
         fl.vpos += n;

@@ -15,6 +15,7 @@
 #include "overlay.h"
 #include "rsx.h"
 #include "rsx_common.h"
+#include "write_watch.h"
 
 #include <SDL3/SDL_opengl.h>
 #include <SDL3/SDL_opengl_glext.h>
@@ -1181,7 +1182,7 @@ void evict_buffers() {
     if (!dead.empty()) glDeleteBuffers((GLsizei)dead.size(), dead.data());
 }
 
-struct TexEntry { GLuint tex = 0; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; };
+struct TexEntry { GLuint tex = 0; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; ww::Watch watch; };
 std::unordered_map<u64, TexEntry> g_textures;
 // textures no draw has used for 3 minutes (evict_cutoff_frame; see rsx_vk.cpp): every track loaded used to keep its
 // textures until exit
@@ -1357,8 +1358,9 @@ GLuint upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     if (auto it = g_textures.find(key); !tex_noskip && it != g_textures.end() && it->second.tex) {
         TexEntry& e = it->second;
         if (e.checked_frame == g_frame) return e.tex;
+        if (e.watch.clean(ea, size)) { e.checked_frame = g_frame; return e.tex; }   // no store to its pages since its hash
         static const bool tex_nostatic = getenv("F1CE_TEX_NOSTATIC") != nullptr;   // debug
-        if (!tex_nostatic && (!linear || dxt) && size > 16384 && g_frame - e.last_change > 60) {
+        if (!tex_nostatic && !e.watch.written(ea, size) && (!linear || dxt) && size > 16384 && g_frame - e.last_change > 60) {
             const bool big = size > 65536;
             const u64 phase = (g_frame + key) % (big ? 32 : 8);
             if (phase != 0) {
@@ -1369,12 +1371,14 @@ GLuint upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     }
     // content hash (sparse for large textures)
     u32 step = size > 65536 ? 64 : 8;
+    TexEntry& te = g_textures[key];
+    const u64 watch = te.tex ? te.watch.begin(ea, size, g_frame - te.last_change, g_frame) : 0;
     u64 hsh = hash_range(gmem(ea), size, step);
     g_prof.tex_hashed += size / step * 8;
-    TexEntry& te = g_textures[key];
     te.checked_frame = g_frame;
     te.sentinel = (!linear || dxt) && size > 16384 ? hash_range(gmem(ea), size, size > 65536 ? 1024 : 256) | 1 : 0;
-    if (te.tex && te.hash == hsh) return te.tex;
+    if (te.tex && te.hash == hsh) { te.watch.keep(watch, ea, size); return te.tex; }
+    te.watch.at = 0;
     te.last_change = g_frame;
     if (!te.tex) {
         u32 nz = 0;
@@ -3270,6 +3274,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         g_frame_targets.clear();
     }
     g_frame++;
+    ww::frame();
     if (g_frame % 300 == 0) LOG_I("rsx flip: display buffer offset %08x", ea - mem::RSX_LOCAL);
     if (!gl_ok) { host::present(ea, pitch, width, height); return; }
     u32 offset = ea - mem::RSX_LOCAL;

@@ -27,7 +27,8 @@ std::unordered_map<u64, IdxEntry> g_idx_cache;   // converted index lists (see d
 struct IdxRegion {
     u32 off = ~0u, bytes = 0;   // block in the index arena
     u32 ea = 0, flags = 0, first = 0, count = 0;
-    u64 hash = 0, checked_frame = ~0ull, last_frame = 0;
+    u64 hash = 0, checked_frame = ~0ull, last_frame = 0, last_change = 0;
+    ww::Watch watch;
     u32 changes = 0;   // content changes seen: rewritten (ring) buffers go back to per-draw lists
     std::vector<u32> cpu;                                   // converted indices (for min/max of sub-ranges)
     std::unordered_map<u64, std::pair<u32, u32>> minmax;    // (first << 32 | count) -> vertex range
@@ -105,6 +106,7 @@ struct RawRegion {
     u32 base_ea = 0, stride = 0, elem = 0, first = 0, count = 0;
     u64 hash = 0, checked_frame = ~0ull, last_frame = 0, seen_frame = 0, last_change = 0;
     u64 sentinel = 0;   // sparse hash (one word per 256 bytes) taken with the last full hash of a large region; 0: none
+    ww::Watch watch;
     bool partial = false;   // a change was seen that the sparse words did not show: always checked in full
 };
 std::unordered_map<u64, RawRegion> g_raw_regions;
@@ -140,9 +142,9 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
     struct Memo { u64 key, h; };
     Memo memo[16];
     u32 nmemo = 0;
-    auto hash_of = [&](u32 ea, u32 n) {
+    auto hash_of = [&](u32 ea, u32 n, bool fresh = false) {   // fresh: read now, not remembered from an earlier attribute
         u64 memo_key = ((u64)ea << 32) ^ n;
-        for (u32 m = 0; m < nmemo; m++) if (memo[m].key == memo_key) return memo[m].h;
+        for (u32 m = 0; m < nmemo && !fresh; m++) if (memo[m].key == memo_key) return memo[m].h;
         u64 th = dt_usec();
         u64 h = hash_range(gmem(ea), n, n > 65536 ? 64 : 8);
         g_prof.t_hash += dt_usec() - th;
@@ -227,6 +229,7 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                 re.off = heap_alloc(g_heap, n);
                 re.bytes = n;
                 re.first = first; re.count = count;
+                re.watch.at = 0;
                 if (re.off == ~0u) return;
                 u64 tc = dt_usec();
                 heap_copy_begin();
@@ -246,8 +249,12 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
             if (covers) {
                 // small regions that changed recently (ring buffers rewritten between draws) are checked every draw
                 bool small = re.count * stride <= 16384 && g_frame - re.last_change < 60;
-                if (small || re.checked_frame != g_frame) {
-                    const u32 n = region_bytes(re.count), ea = base_ea + re.first * stride;
+                const u32 n = region_bytes(re.count), ea = base_ea + re.first * stride;
+                if (re.checked_frame != g_frame && re.watch.clean(ea, n)) {   // no store to its pages since its hash
+                    re.checked_frame = g_frame;
+                } else if (small || re.checked_frame != g_frame) {
+                    const bool written = re.watch.written(ea, n);
+                    const u64 watch = re.watch.begin(ea, n, g_frame - re.last_change, g_frame);
                     // Meshes over 64 KB that have not changed for 60 frames: on 7 frames of 8 (staggered) only a word per 256 bytes
                     // is compared (the full checks read ~6 MB per frame, memory-bound); a mesh streamed into the buffer
                     // rewrites nearly every line, so the sparse words see it in the same frame, anything else within 8.
@@ -257,7 +264,7 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                     // frames are 1 s). Such a change, once seen, keeps a region on full checks (partial).
                     static const u32 sparse_min = getenv("F1CE_VTX_SPARSE_MIN") ? (u32)atoi(getenv("F1CE_VTX_SPARSE_MIN")) : 65536;   // debug
                     bool sparse_ok = false;
-                    if (n > sparse_min && re.sentinel && !re.partial && g_frame - re.last_change > 60 && (g_frame + (key >> 7)) % 8 != 0) {
+                    if (!watch && !written && n > sparse_min && re.sentinel && !re.partial && g_frame - re.last_change > 60 && (g_frame + (key >> 7)) % 8 != 0) {
                         u64 th = dt_usec();
                         sparse_ok = (hash_range(gmem(ea), n, 256) | 1) == re.sentinel;
                         g_prof.t_hash += dt_usec() - th;
@@ -267,17 +274,16 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
                                   ea, n, (unsigned long long)g_frame, (unsigned long long)re.last_change);
                     }
                     if (!sparse_ok) {
-                        u64 h = hash_of(ea, n);
+                        u64 h = hash_of(ea, n, watch != 0);
                         const u64 sentinel = n > 16384 ? hash_range(gmem(ea), n, 256) | 1 : 0;
                         if (h != re.hash) {
                             upload(re.first, re.count); re.hash = h; g_prof.conv_changed += re.count; re.last_change = g_frame;
                             if (sentinel && sentinel == re.sentinel) re.partial = true;
-                        }
+                        } else re.watch.keep(watch, ea, n);
                         re.sentinel = sentinel;
                     }
                     re.checked_frame = g_frame;
                 } else if (stale_check()) {   // hashed by an earlier draw of this frame
-                    const u32 n = region_bytes(re.count), ea = base_ea + re.first * stride;
                     if (hash_of(ea, n) != re.hash && stale_log())
                         LOG_W("stale check: vertex region %08x (%u bytes) changed since its check earlier in frame %llu", ea, n, (unsigned long long)g_frame);
                 }
@@ -362,21 +368,26 @@ bool gather_indices(bool indexed, DrawGeom& out) {
                 convert_indices(q, n, u16idx, restart, rv, ir.cpu.data(), lo, hi);
                 idx_store(ir.cpu.data(), n, ir.off, ir.bytes);   // (full arena: off stays ~0u, the draws stream)
                 ir.hash = hash_range(q, n * isz, 8);
-                ir.checked_frame = g_frame;
+                ir.checked_frame = ir.last_change = g_frame;
+                ir.watch.at = 0;
                 ir.minmax.clear();
                 g_prof.idx_built += n;
             };
             bool covers = !ir.cpu.empty() && first >= ir.first && first + count <= ir.first + ir.count;
             if (covers) {
                 bool small = ir.count * isz <= 16384 && ir.changes > 0;   // rewritten before: check every draw
-                if (small || ir.checked_frame != g_frame) {
-                    u64 hh = hash_range(gmem(ea + ir.first * isz), ir.count * isz, 8);
+                const u32 rea = ea + ir.first * isz, rn = ir.count * isz;
+                if ((small || ir.checked_frame != g_frame) && ir.watch.clean(rea, rn)) {   // no store to its pages since its hash
+                    ir.checked_frame = g_frame;
+                } else if (small || ir.checked_frame != g_frame) {
+                    const u64 watch = ir.watch.begin(rea, rn, g_frame - ir.last_change, g_frame);
+                    u64 hh = hash_range(gmem(rea), rn, 8);
                     g_prof.hashed += ir.count * isz;
                     if (hh != ir.hash) {
                         if (++ir.changes >= 3) { rewritten = true; page = (u32)g_frame | 1; goto idx_per_draw; }
                         build(ir.first, ir.count);
                         g_prof.ir_changed += ir.count;
-                    }
+                    } else ir.watch.keep(watch, rea, rn);
                     ir.checked_frame = g_frame;
                 } else if (stale_check() && hash_range(gmem(ea + ir.first * isz), ir.count * isz, 8) != ir.hash && stale_log()) {
                     LOG_W("stale check: index region %08x (%u indices) changed since its check earlier in frame %llu", ea + ir.first * isz,

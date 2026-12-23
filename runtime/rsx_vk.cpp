@@ -24,6 +24,7 @@
 #include "overlay.h"
 #include "rsx.h"
 #include "rsx_common.h"
+#include "write_watch.h"
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -1518,7 +1519,7 @@ void heap_check_draw(const DrawGeom& g, const VkDrawParams& dp) {
 }
 
 // ------------------------------------------------------------------ textures
-struct TexEntry { Img* tex = nullptr; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; };
+struct TexEntry { Img* tex = nullptr; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; ww::Watch watch; };
 std::unordered_map<u64, TexEntry> g_textures;
 VkPipeline g_tex_cs = 0;
 bool g_tex_gpu = false;
@@ -1625,12 +1626,13 @@ Img* upload_texture(u32 unit, bool* is_surface, int* depth_func) {
             return e.tex;
         };
         if (e.checked_frame == g_frame) return kept("checked earlier in the frame");
+        if (e.watch.clean(ea, size)) { e.checked_frame = g_frame; return kept("no store to its pages"); }
         // Textures that have not changed for 60 frames are not read in full every frame (~60 MB of track textures at the
         // grid): over 64 KB a full check every 32 frames (staggered), a word per KB every 4 frames in between and nothing
         // on the others; 16-64 KB a word per 256 bytes on 7 frames of 8. A texture streamed into the same memory rewrites
         // nearly every line, so the sparse words see it. (Compressed textures with the linear bit too: a 2.6 MB DXT5 of
         // the race, 4096x640, was read in full every frame and never changed.)
-        if ((!linear || dxt) && size > 16384 && g_frame - e.last_change > 60) {
+        if (!e.watch.written(ea, size) && (!linear || dxt) && size > 16384 && g_frame - e.last_change > 60) {
             const bool big = size > 65536;
             const u64 phase = (g_frame + key) % (big ? 32 : 8);
             if (phase != 0) {
@@ -1645,15 +1647,17 @@ Img* upload_texture(u32 unit, bool* is_surface, int* depth_func) {
         }
     }
     u32 step = size > 65536 ? 64 : 8;
+    TexEntry& te = g_textures[key];
+    const u64 watch = te.tex ? te.watch.begin(ea, size, g_frame - te.last_change, g_frame) : 0;
     u64 tth = prof_usec();
     u64 hsh = hash_range(gmem(ea), size, step);
     g_prof.t_texhash += prof_usec() - tth;
     g_prof.tex_hashed += size / step * 8;
     (linear ? g_prof.tex_lin : size > 65536 ? g_prof.tex_big : g_prof.tex_small) += size;
-    TexEntry& te = g_textures[key];
     te.checked_frame = g_frame;
     te.sentinel = (!linear || dxt) && size > 16384 ? hash_range(gmem(ea), size, size > 65536 ? 1024 : 256) | 1 : 0;
-    if (te.tex && te.hash == hsh) return te.tex;
+    if (te.tex && te.hash == hsh) { te.watch.keep(watch, ea, size); return te.tex; }
+    te.watch.at = 0;
     // debug (F1CE_TEX_UPLOAD_LOG=1): the textures whose contents change most often, every 300 frames
     static const bool up_log = getenv("F1CE_TEX_UPLOAD_LOG") != nullptr;
     if (up_log) {
@@ -3601,6 +3605,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     static u64 start_us = 0;
     if (!start_us) start_us = time_usec();
     g_frame++;
+    ww::frame();
     if (g_frame % 300 == 0) LOG_I("rsx flip: display buffer offset %08x", ea - mem::RSX_LOCAL);
     u32 offset = ea - mem::RSX_LOCAL;
     static const char* dump_list = getenv("F1CE_DUMP_SURFACES");
