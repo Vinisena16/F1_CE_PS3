@@ -23,6 +23,9 @@
 #include "host.h"
 #include "kernel.h"
 
+void replay_wheel_filter(u32& buttons);   // hle_replay.cpp (F1CE_REPLAY_DIRECTOR)
+bool mfd_wheel_dpad_active();             // hle_mfd.cpp (F1CE_ONTRACK_MFD)
+
 namespace {
 constexpr s32 DEV_ID = 1;
 constexpr s32 PIPE_CONTROL = 1, PIPE_IN = 2, PIPE_OUT = 3;
@@ -70,7 +73,10 @@ void make_report(u8* r) {
     const host::WheelInput w = host::wheel_input();
     memset(r, 0, 16);
     static const s8 hat_of[16] = {8, 0, 4, 8, 6, 7, 5, 6, 2, 1, 3, 2, 8, 0, 4, 8};   // index: up|down<<1|left<<2|right<<3
-    const u32 b = w.buttons;
+    u32 b = w.buttons;
+    if (!g_online_image) ::replay_wheel_filter(b);
+    if (!g_online_image && ::mfd_wheel_dpad_active())
+        b &= ~(host::WBTN_UP | host::WBTN_DOWN | host::WBTN_LEFT | host::WBTN_RIGHT);
     const int dir = (b & host::WBTN_UP ? 1 : 0) | (b & host::WBTN_DOWN ? 2 : 0) | (b & host::WBTN_LEFT ? 4 : 0) |
                     (b & host::WBTN_RIGHT ? 8 : 0);
     r[0] = (u8)hat_of[dir] | (u8)((b & 0xf) << 4);   // cross, square, circle, triangle
