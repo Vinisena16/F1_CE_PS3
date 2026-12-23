@@ -77,7 +77,7 @@ namespace {
     X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdWriteTimestamp2) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdPipelineBarrier2)         \
     X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdDraw)         \
     X(vkCmdDispatch) X(vkCmdPushConstants) X(vkCmdClearAttachments) X(vkCmdClearColorImage)                          \
-    X(vkCmdClearDepthStencilImage) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer)            \
+    X(vkCmdClearDepthStencilImage) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) \
     X(vkCmdBlitImage) X(vkCmdSetViewportWithCount) X(vkCmdSetScissorWithCount) X(vkCmdSetCullMode)                   \
     X(vkCmdSetFrontFace) X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdSetDepthTestEnable)   \
     X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) X(vkCmdSetBlendConstants) X(vkCmdSetColorBlendEnableEXT)   \
@@ -1928,6 +1928,25 @@ void apply_state(const Surface* target, VkPrimitiveTopology topo) {
     g_dyn.valid = true;
 }
 
+// A draw that samples the surface it renders into (the trophy room's full-screen pass over its scene; the PS3 reads the
+// finished pixels). In Vulkan that is a feedback loop with undefined results: on AMD it corrupted the compressed 8x8 blocks
+// where the quad's two triangles meet (green squares on the screen's diagonal). The draw reads a copy instead.
+Img* g_feedback_img = nullptr;
+Img* feedback_copy(const Img* src) {
+    if (!g_feedback_img || g_feedback_img->w != src->w || g_feedback_img->h != src->h) {
+        destroy_image(g_feedback_img);
+        g_feedback_img = make_image(src->w, src->h, 1, src->fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    }
+    end_pass("target sampled");   // (its end is also the barrier after the draws so far)
+    VkImageCopy c{};
+    c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.extent = {src->w, src->h, 1};
+    memory_barrier(g_cb);         // (the previous copy may still be read)
+    vkCmdCopyImage(g_cb, src->img, VK_IMAGE_LAYOUT_GENERAL, g_feedback_img->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    memory_barrier(g_cb);
+    return g_feedback_img;
+}
+
 void bind_sets() {
     vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl, 1, 1, &g_set1, 0, nullptr);
     vkCmdBindIndexBuffer(g_cb, g_ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
@@ -2102,6 +2121,15 @@ void draw(bool indexed) {
         memcpy(tr.scale, dp.tex_scale, sizeof(dp.tex_scale));
         memcpy(tr.depth, dp.tex_depth, sizeof(dp.tex_depth));
         memcpy(tr.remap, dp.remap, sizeof(dp.remap));
+    }
+    if (!target->ms_active) {   // (an antialiased target is drawn in an image of its own)
+        Img* copy = nullptr;
+        for (u32 m = tr.surf_units & p->tex_used; m; m &= m - 1) {
+            const u32 u = (u32)__builtin_ctz(m);
+            if (tr.surf[u] != target->tex) continue;
+            if (!copy) copy = feedback_copy(target->tex);
+            dp.slot[u] = (int)tex_slot(copy, unit_sampler(u, true, false));
+        }
     }
     g_prof.t_upload += dt_usec() - tu0;
     for (u32 u = 0; u < 4; u++) {

@@ -11,7 +11,7 @@
 //  - F9 / Shift+F9: brighter / darker towards the sun (one STEPS entry down / up; past 16 unlimited), Ctrl+F9:
 //    unlimited.
 //    Each change is saved as the custom range (F1CE_EXPOSURE=custom) in f1ce_launcher.ini.
-//  - F1CE_EXPOSURE_LOG=1: target, capped target and adapted L once per second.
+//  - F1CE_EXPOSURE_LOG=1: target, capped target and adapted L once per second; 2: every frame.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -89,14 +89,14 @@ void exposure_probe(PPUContext& c) {
     const u32 env = (u32)c.r[31];
     const float geom = ldf32(env + 16), target = (float)c.f[13].d, r = g_range.load(std::memory_order_relaxed);
     if (r > 0.0f && geom > 0.0f && target > geom * r) c.f[13].d = (double)(geom * r);
-    static const bool log = getenv("F1CE_EXPOSURE_LOG") && atoi(getenv("F1CE_EXPOSURE_LOG"));
+    static const int log = getenv("F1CE_EXPOSURE_LOG") ? atoi(getenv("F1CE_EXPOSURE_LOG")) : 0;
     if (log) {
         static u64 last = 0;
         const u64 now = time_usec();
-        if (now - last >= 1000000) {
+        if (log > 1 || now - last >= 1000000) {
             last = now;
-            LOG_I("exposure: geometry %.3f target %.3f (x%.2f) -> %.3f, adapted %.3f, range %.1f, sample mode %u (x%.0f)", geom,
-                  target, geom > 0.0f ? target / geom : 0.0f, (float)c.f[13].d, ldf32(env + 4), r, (u32)c.r[9],
+            LOG_I("exposure: geometry %.3f target %.3f (x%.2f) -> %.3f, adapted %.3f, rate %.4f, range %.1f, sample mode %u (x%.0f)", geom,
+                  target, geom > 0.0f ? target / geom : 0.0f, (float)c.f[13].d, ldf32(env + 4), ldf32(env + 36), r, (u32)c.r[9],
                   ldf32((u32)c.r[2] + 12776));
         }
     }

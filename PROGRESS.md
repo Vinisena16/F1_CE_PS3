@@ -1405,3 +1405,10 @@ in seconds) and a Watch a race session: paused frames differ only by a sub-pixel
 
 - Internal resolution and window size gained 3840x1080 and 5120x1440 (32:9) in both launchers and the in-game Display Settings (`launcher/options.cpp`, `launcher/f1ce_launcher.cpp`, `runtime/hle_frontend.cpp`). No renderer change: the wide camera (`hle_aspect.cpp`) already takes any aspect ratio; widths above 5120 are capped by the 4x scale limit, so 7680x2160 is not offered.
 - Checked hidden: Silverstone Quick Race on OpenGL at 3840x1080, one `aspect: entering` transition, 3D scene across the full width, HUD 16:9 in the middle.
+
+## Trophy room: green squares (2026-12-23)
+
+- Vulkan only: the trophy room's depth of field (fp_e63cdad1877b4599) draws a full-screen quad into 02550000 while it samples 02550000. That feedback loop is undefined in Vulkan; on the RX 6600 it left green 8x8 blocks on the screen's diagonal, where the quad's two triangles meet (RA272: 1008,560 at 1920x1080 in every frame). `feedback_copy` (`runtime/rsx_vk.cpp`): such a draw samples a copy of its target (one copy a frame there; not for antialiased targets, which are drawn in an image of their own).
+- Checked hidden: 0 green frames with the fix, 30 and 60 fps before it both had them; OpenGL never did; San Marino races with MSAA 4x and off still 30 fps.
+- Open: the reported white flash after re-opening the room was not reproduced (old build, about 15 openings, one of them with every frame captured). The scene luminance is stable there (target 3..7, rate 0.25).
+- `F1CE_EXPOSURE_LOG=2` logs every frame, with the adaptation rate.
