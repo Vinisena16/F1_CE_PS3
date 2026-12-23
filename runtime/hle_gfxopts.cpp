@@ -34,12 +34,21 @@
 // bloom, light rays and the crowd at once, heat haze for the effects spawned from then on (the next session), car
 // detail distances at once (LOD 0 only: cars already set to one level keep it until the next session). A post effect
 // turned on again gets back the switch value the game had when it was cleared.
+//  - Rain drops on the glass: 0x64F3F0 (ONLINE.BIN 0x6C5464; r3 the droplet object, r4 its settings), called once per
+//    rendered frame, waits for the last run of the SPURS task SpuRainDroplet, flips the buffer index, adds new drops and
+//    starts the task. The task moves the drops by a fixed 1/30 s (constant 0x3D088888) and the drops are added per call,
+//    so in 60 fps mode they moved twice as fast and came twice as often as in the original game, for a scalar program of
+//    6 million SPU instructions per run. In that mode the function runs only when two 59.94 Hz game ticks have gone by:
+//    the original 30 steps per second at any frame rate. A frame without a step shows the last droplet texture again.
+//    F1CE_RAIN_30HZ=0: a step per frame, as before.
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
 
 #include "kernel.h"
+
+extern u32 g_ticks_per_frame_ea;   // loader.cpp: 0 in the original 30 fps mode
 
 namespace {
 bool env_off(const char* name) {
@@ -121,6 +130,27 @@ bool post_effects_hook(PPUContext& c) {
         }
     }
     return false;
+}
+// 0x64F3F0: one step of the rain drops on the glass (true: not in this frame)
+bool rain_droplet_hook(PPUContext& c) {
+    static const bool on = !env_off("F1CE_RAIN_30HZ");
+    if (!on || !g_ticks_per_frame_ea) return false;   // the original 30 fps mode: a step per frame, as the game does
+    // paused (the settings' first byte): the function returns at once; its first call (+72 = 0) has no run to wait for yet
+    if (ld8((u32)c.r[4]) || !ld8((u32)c.r[3] + 72)) return false;
+    static u32 owed = 0;   // game ticks since the last step
+    owed += ld32(g_ticks_per_frame_ea);   // the ticks this frame covers: 1 or 2 (pace_ticks)
+    const bool step = owed >= 2;
+    if (step) owed = std::min(owed - 2, 1u);
+    static u32 calls = 0, steps = 0;
+    static u64 window = time_usec();
+    calls++;
+    steps += step;
+    if (const u64 now = time_usec(); now - window >= 10000000) {
+        LOG_I("rain drops: %.1f steps/s in %.1f frames/s", steps * 1e6 / (now - window), calls * 1e6 / (now - window));
+        window = now;
+        calls = steps = 0;
+    }
+    return !step;
 }
 // 0x2F2CEC: take an instance of effect r4 from the manager r3's pool (0: none free)
 bool effect_take_hook(PPUContext& c) {

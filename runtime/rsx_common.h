@@ -113,6 +113,11 @@ constexpr u32 PROG_MAGIC = 0x46314442;   // "F1DB"
 struct ProgEntry { ProgRecord r; std::vector<u32> vp; std::vector<u8> fp; };
 std::vector<ProgEntry> load_program_db();   // (recording starts here)
 void db_record(u32 vp_start, u32 vp_len, u32 fp_ea, u32 fp_size, u32 shader_control, u32 cube_mask, u64 vh, u64 fh);
+// The draw states the programs were used with (Vulkan: one specialised pipeline each, see rsx_vk.cpp), in variants.bin
+struct VariantRecord { u32 magic, cls; u64 vh, fh; u32 words[17], pad; };
+constexpr u32 VARIANT_MAGIC = 0x31563146;   // "F1V1": the meaning of the words (rsx_vk.cpp, SpecWords)
+std::vector<VariantRecord> load_variant_db();   // (recording starts here)
+void variant_record(u32 cls, u64 vh, u64 fh, const u32* words);
 
 // ------------------------------------------------------------------ hashes and small helpers
 u64 hash_range(const u8* p, u32 bytes, u32 step);
@@ -150,6 +155,8 @@ float tex_anisotropy(u32 ctl0, u32 filt);
 // Surfaces seen face-on keep the bias, hence their sharpness. u_remap bits 21-22: log2 of the anisotropy, 0 = untouched.
 bool aniso_forced();
 u32 aniso_remap_bits(u32 ctl0, u32 filt);
+u32 aniso_remap_cause(u32 ctl0, u32 filt);   // the same bits as with F1CE_ANISO=2, whatever the setting ...
+u32 aniso_remap_apply(u32 cause);            // ... and what the setting makes of them
 // Called every 60 frames: the frame at which textures (and Vulkan render targets) still unused count as unused for
 // longer than F1CE_TEX_EVICT_S seconds (default 180, longer than a lap; 0 = never), or 0 when none do yet
 u64 evict_cutoff_frame();

@@ -39,6 +39,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x447704: "motion_blur_get_hook", 0x452E08: "post_effects_hook", 0x2F2CEC: "effect_take_hook",   # hle_gfxopts.cpp
          0x3065F0: "car_lod_hook", 0x312900: "car_lod_hook",
          0x433F00: "crowd_hook", 0x431688: "crowd_hook", 0x4306C4: "crowd_hook",
+         0x64F3F0: "rain_droplet_hook",
          0x2F22D4: "environment_env_hook", 0x2F5950: "environment_sky_hook",   # hle_environment.cpp
          0x48F88: "boot_language_hook", 0x1FE0EC: "boot_init_hook",   # hle_boot.cpp
          0x1F9EBC: "boot_attract_hook",
@@ -1030,7 +1031,8 @@ if __name__ == "__main__":
         # ONLINE.BIN, the multiplayer executable the game exitspawns into (built as f1ce_online): another build
         # of the engine, so none of EBOOT's hook, probe or spin-loop addresses apply to it; its own are below
         OUT = ROOT / "generated_online"
-        HOOKS = {0x139900: "car_tick_hook", 0xD6218: "wheel_update_hook"}   # hle_physics.cpp: 60 fps shake filter
+        HOOKS = {0x139900: "car_tick_hook", 0xD6218: "wheel_update_hook",   # hle_physics.cpp: 60 fps shake filter
+                 0x6C5464: "rain_droplet_hook"}   # hle_gfxopts.cpp (EBOOT 0x64F3F0, the same code)
         # game loop 0x341e10 -> tick loop 0x1a192c (the main loop 0x1a2674 is not used): ticks per frame (hle_gcm.cpp),
         # shake filter before each tick and after the frame's last one
         PROBES = {0x342214: "online_ticks_probe", 0x1A1974: "shake_tick_probe", 0x1A19AC: "shake_frame_probe",

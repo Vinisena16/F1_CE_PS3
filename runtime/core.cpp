@@ -374,10 +374,26 @@ void set_thread_name(const char* name) {
 
 // F1CE_THREAD_CPU=1: with the "cpu:" line, the cores used by each thread over the last window (threads above 2%); on Linux
 // on unless F1CE_THREAD_CPU=0
+static void log_thread_cpu_now();
 void log_thread_cpu() {
 #ifdef _WIN32
     static const bool on = getenv("F1CE_THREAD_CPU") != nullptr;
+#else
+    static const bool on = !getenv("F1CE_THREAD_CPU") || getenv("F1CE_THREAD_CPU")[0] != '0';
+#endif
     if (!on) return;
+    // On a thread of its own: Windows lists every thread of the system, 30-60 ms, which on the render thread was one slow
+    // frame per report. (One report at a time: its statics have no lock.)
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    std::thread([] {
+        set_thread_name("thread report");
+        log_thread_cpu_now();
+        busy = false;
+    }).detach();
+}
+static void log_thread_cpu_now() {
+#ifdef _WIN32
     using Fn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
     static const Fn get_desc = (Fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetThreadDescription");
     static std::map<DWORD, u64> last;
@@ -427,9 +443,7 @@ void log_thread_cpu() {
     }
     last_wall = wall;
 #else
-    // on by default here (F1CE_THREAD_CPU=0: off): cheap, and the Deck runs are where it is needed
-    static const bool on = !getenv("F1CE_THREAD_CPU") || getenv("F1CE_THREAD_CPU")[0] != '0';
-    if (!on) return;
+    // (on by default here: cheap, and the Deck runs are where it is needed)
     static std::map<long, u64> last;
     static bool told = false;
     if (!told) { told = true; LOG_I("thread cpu: on (from /proc/self/task)"); }

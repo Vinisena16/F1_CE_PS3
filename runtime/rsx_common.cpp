@@ -690,6 +690,24 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
     // debug: F1CE_SHADER_SALT=<text> makes every program new to the disk cache (cold compile tests)
     if (const char* salt = getenv("F1CE_SHADER_SALT")) src << "// " << salt << "\n";
     if (g_shader_vk) {
+        // The draw state a fragment program would test for every pixel and texture fetch, as specialization constants: with
+        // S_ON = 0 (the generic pipeline) it is read from the uniforms, else each pipeline has its own (SpecWords in
+        // rsx_vk.cpp has the bits) and the driver drops everything it does not use (RADV, 171 programs of a race: median
+        // 1613 -> 236 instructions, 128 -> 0 branches). The alpha reference, fog parameters and scales stay uniforms.
+        src << "layout(constant_id = 0) const int S_ON = 0;\nlayout(constant_id = 1) const int S_STATE = 0;\n";
+        for (int i = 0; i < 16; i++) src << "layout(constant_id = " << 2 + i << ") const int S_U" << i << " = 0;\n";
+        src << "int s_unit(int u) { return ";
+        for (int i = 0; i < 15; i++) src << "u == " << i << " ? S_U" << i << " : ";
+        src << "S_U15; }\n"
+               "int un_remap(int u) { return S_ON != 0 ? s_unit(u) & 0x7FFFFF : int(u_remap[u]); }\n"
+               "bool un_flip(int u) { return S_ON != 0 ? (s_unit(u) & 0x800000) != 0 : u_tex_flip[u] > 0.5; }\n"
+               "int un_depth(int u) { return S_ON != 0 ? (s_unit(u) >> 24) & 31 : int(u_tex_depth[u]); }\n"
+               "vec2 un_scale(vec2 c, int u) { return S_ON != 0 && (s_unit(u) & 0x20000000) == 0 ? c : c * u_tex_scale[u]; }\n"
+               "bool st_alpha() { return S_ON != 0 ? (S_STATE & 1) != 0 : u_alpha_test.x > 0.5; }\n"
+               "int st_func() { return S_ON != 0 ? (S_STATE >> 1) & 7 : int(u_alpha_test.y); }\n"
+               "bool st_srgb() { return S_ON != 0 ? (S_STATE & 16) != 0 : u_alpha_test.w > 0.5; }\n"
+               "int st_fog() { return S_ON != 0 ? (S_STATE >> 5) & 7 : int(u_fog.x); }\n"
+               "bool st_clamp() { return S_ON != 0 ? (S_STATE & 256) != 0 : u_ui_clamp > 0.5; }\n";
         src << "layout(location = 0) in vec4 v_col0; layout(location = 1) in vec4 v_col1; layout(location = 2) in vec4 v_fog;\n"
                "layout(location = 3) in vec4 v_tex[10];\n";
         for (int i = 0; i < 16; i++) src << "#define tex" << i << ((cube_mask >> i) & 1 ? " g_cube[u_slot[" : " g_tex[u_slot[") << i << "]]\n";
@@ -700,7 +718,8 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
     // u_tex_scale: 1/size for textures with unnormalized (texel) coordinates (format bit 0x40), else 1
     if (scaled_glsl() && !g_shader_vk) src << "uniform float u_ui_clamp;\n";
     if (!g_shader_vk) src << "uniform float u_tex_flip[16];\nuniform vec2 u_tex_scale[16];\n";
-    src << "vec2 tex_coord(vec2 c, int u) { c *= u_tex_scale[u]; return u_tex_flip[u] > 0.5 ? vec2(c.x, 1.0 - c.y) : c; }\n";
+    src << (g_shader_vk ? "vec2 tex_coord(vec2 c, int u) { c = un_scale(c, u); return un_flip(u) ? vec2(c.x, 1.0 - c.y) : c; }\n"
+                        : "vec2 tex_coord(vec2 c, int u) { c *= u_tex_scale[u]; return u_tex_flip[u] > 0.5 ? vec2(c.x, 1.0 - c.y) : c; }\n");
     if (!g_shader_vk) src << "uniform float u_tex_depth[16];\n";
     src
            // TEXTURE_CONTROL1 remap: bits 2i..2i+1 = source (0 A, 1 R, 2 G, 3 B) of output i (0 A, 1 R, 2 G, 3 B),
@@ -709,9 +728,9 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
            // applied to the fetched texel before the remap
            << (g_shader_vk ? "" : "uniform float u_remap[16];\n") <<
            "vec4 remap(vec4 v, int u) {\n"
-           " int r = int(u_remap[u]), c = " << (aniso_forced() ? "(r >> 16) & 31" : "r >> 16") << "; r &= 0xFFFF;\n"
+           " int r = " << (g_shader_vk ? "un_remap(u)" : "int(u_remap[u])") << ", c = " << (aniso_forced() ? "(r >> 16) & 31" : "r >> 16") << "; r &= 0xFFFF;\n"
            " if (c != 0) {\n"
-           "  vec4 m = vec4(ivec4(c, c >> 1, c >> 2, c >> 3) & 1);\n"
+           << (g_shader_vk ? "" : "  vec4 m = vec4(ivec4(c, c >> 1, c >> 2, c >> 3) & 1);\n") <<
            // the sRGB curve with its linear toe: the output encode is exact, and a cubic fit without the toe lost dark
            // values on every pass that reads an sRGB target and writes one (Time Trial's post chain crushed asphalt
            // 25 -> 1 and the car shadows to black). Above the toe a degree-6 fit of ((v + 0.055) / 1.055)^2.4 in
@@ -720,7 +739,14 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
            // slower on the Steam Deck (the 10-tap blur pass 1.2 -> 4.4 ms)
            "  vec4 t = (v - 0.04045) * 1.042155177;\n"
            "  vec4 hi = 0.003138215506 + t * (0.07469878924 + t * (0.5482224538 + t * (0.5700690654 + t * (-0.3217380153 + t * (0.165532912 + t * -0.03992739061)))));\n"
-           "  v = mix(v, mix(v / 12.92, hi, step(vec4(0.04045), v)), m);\n"
+           << (g_shader_vk ? "  if (S_ON != 0) {\n"
+                             "   vec4 d = mix(hi, v / 12.92, lessThan(v, vec4(0.04045)));\n"
+                             "   v = vec4((c & 1) != 0 ? d.r : v.r, (c & 2) != 0 ? d.g : v.g, (c & 4) != 0 ? d.b : v.b, (c & 8) != 0 ? d.a : v.a);\n"
+                             "  } else {\n"
+                             "   vec4 m = vec4(ivec4(c, c >> 1, c >> 2, c >> 3) & 1);\n"
+                             "   v = mix(v, mix(v / 12.92, hi, step(vec4(0.04045), v)), m);\n"
+                             "  }\n"
+                           : "  v = mix(v, mix(v / 12.92, hi, step(vec4(0.04045), v)), m);\n") <<
            "  if ((c & 16) != 0) v = v * 2.0 - 1.0;\n"
            " }\n"
            " if (r == 0xaae4) return v;\n"
@@ -732,7 +758,7 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
         << (!aniso_forced() ? "" :
            "float aniso_bias(vec2 tc, vec2 size, int u) {\n"
            " vec2 dx = dFdx(tc) * size, dy = dFdy(tc) * size;\n"
-           " int k = (int(u_remap[u]) >> 21) & 3;\n"
+           " int k = (" + std::string(g_shader_vk ? "un_remap(u)" : "int(u_remap[u])") + " >> 21) & 3;\n"
            " if (k == 0) return 0.0;\n"
            " float s = dot(dx, dx) + dot(dy, dy), area = abs(dx.x * dy.y - dx.y * dy.x);\n"
            " float major2 = 0.5 * (s + sqrt(max(s * s - 4.0 * area * area, 0.0)));\n"
@@ -748,7 +774,7 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
     // coloured line down the Quick Race menu at the portrait's edge). Coordinates outside [0, 1] repeat as before.
     if (scaled_glsl())
         src << " vec2 tc = tex_coord(p.xy, u);\n"
-               " if (u_ui_clamp > 0.5 && all(greaterThanEqual(tc, vec2(0.0))) && all(lessThanEqual(tc, vec2(1.0)))) {\n"
+            << (g_shader_vk ? " if (st_clamp() && all(" : " if (u_ui_clamp > 0.5 && all(") << "greaterThanEqual(tc, vec2(0.0))) && all(lessThanEqual(tc, vec2(1.0)))) {\n"
                "  vec2 hh = 0.5 / vec2(textureSize(t, 0)); tc = clamp(tc, hh, 1.0 - hh);\n"
                " }\n"
             << (aniso_forced() ? " vec4 v = texture(t, tc, aniso_bias(tc, vec2(textureSize(t, 0)), u));\n" : " vec4 v = texture(t, tc);\n");
@@ -756,7 +782,7 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
         src << " vec2 tc = tex_coord(p.xy, u);\n vec4 v = texture(t, tc, aniso_bias(tc, vec2(textureSize(t, 0)), u));\n";
     else
         src << " vec4 v = texture(t, tex_coord(p.xy, u));\n";
-    src << " int f = int(u_tex_depth[u]);\n"
+    src << (g_shader_vk ? " int f = un_depth(u);\n" : " int f = int(u_tex_depth[u]);\n") <<
            " if (f == 0) return remap(v, u);\n"
            " if (f == 9) {   // D24S8 zeta read with a colour format: A = d[23:16], R = d[15:8], G = d[7:0], B = stencil\n"
            "  uint z = uint(v.r * 16777215.0 + 0.5);\n"
@@ -812,7 +838,7 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
            "}\n";
     if (!g_shader_vk) src << "uniform vec4 u_fog;\n";
     src << "vec4 fog_value() {\n"
-           " float x = v_fog.x, p0 = u_fog.y, p1 = u_fog.z, y; int m = int(u_fog.x);\n"
+           " float x = v_fog.x, p0 = u_fog.y, p1 = u_fog.z, y; int m = " << (g_shader_vk ? "st_fog()" : "int(u_fog.x)") << ";\n"
            " if (m >= 3) x = abs(x);   // *_ABS modes\n"
            " if (m == 0 || m == 3) y = p1 * x + (p0 - 1.0);\n"
            " else if (m == 1 || m == 4) y = exp(11.084 * (p1 * x + p0 - 1.5));\n"
@@ -869,15 +895,14 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
     // debug: F1CE_PROG_ID=1 paints every program in a colour encoding its id (R = id & 255, G = id >> 8)
     if (getenv("F1CE_PROG_ID")) src << " frag_color = vec4(u_prog_id.xy, 0.5, 1.0);\n";
     // alpha test: x = enabled, y = func (GL enum - 0x200), z = ref
-    src << " if (u_alpha_test.x > 0.5) {\n"
-           "  int f = int(u_alpha_test.y); float a = frag_color.a, r = u_alpha_test.z; bool pass = true;\n"
+    src << (g_shader_vk ? " if (st_alpha()) {\n  int f = st_func(); float a" : " if (u_alpha_test.x > 0.5) {\n  int f = int(u_alpha_test.y); float a") << " = frag_color.a, r = u_alpha_test.z; bool pass = true;\n"
            "  if (f == 0) pass = false; else if (f == 1) pass = a < r; else if (f == 2) pass = a == r;\n"
            "  else if (f == 3) pass = a <= r; else if (f == 4) pass = a > r; else if (f == 5) pass = a != r;\n"
            "  else if (f == 6) pass = a >= r;\n"
            "  if (!pass) discard;\n }\n"
            // SHADER_PACKER (0x1FEC) bit 0: sRGB output (the game lights in linear space: textures are decoded on fetch
            // by their TEXTURE_ADDRESS gamma bits and the result is encoded when written)
-           " if (u_alpha_test.w > 0.5) {\n"
+           << (g_shader_vk ? " if (st_srgb()) {\n" : " if (u_alpha_test.w > 0.5) {\n") <<
            "  vec3 c = clamp(frag_color.rgb, 0.0, 1.0);\n"
            "  frag_color.rgb = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));\n"
            " }\n}\n";
@@ -999,6 +1024,44 @@ std::vector<ProgEntry> load_program_db() {
     }
     fclose(f);
     return entries;
+}
+
+// Variant database (shader_cache/variants.bin): the draw states each program pair has been drawn with. The renderer builds
+// their pipelines after the programs' own on the loading screen, so that a race starts with the fast ones. The records
+// hold causes, not settings (see SpecWords): one file serves every resolution and filter setting.
+std::set<u64> g_vdb_keys;
+bool g_vdb_loaded = false;
+static u64 variant_key(const VariantRecord& r) { return hash_words(&r.cls, (sizeof(r) - offsetof(VariantRecord, cls)) / 4); }
+std::vector<VariantRecord> load_variant_db() {
+    g_vdb_loaded = true;
+    std::vector<VariantRecord> v;
+    const std::string path = shader_cache_dir() + "/variants.bin";
+    FILE* f = fopen_u8(path.c_str(), "rb");
+    if (!f) { LOG_I("rsx: no variant database yet (shader_cache/variants.bin)"); return v; }
+    VariantRecord r;
+    u64 good = 0;
+    while (fread(&r, sizeof(r), 1, f) == 1 && r.magic == VARIANT_MAGIC) {
+        good += sizeof(r);
+        if (r.cls < 3 && g_vdb_keys.insert(variant_key(r)).second) v.push_back(r);
+    }
+    fclose(f);
+    // a record cut short (a crash while it was written) or another version's: what follows would never be read
+    std::error_code ec;
+    const auto p = std::filesystem::u8path(path);
+    if (std::filesystem::file_size(p, ec) != good && !ec) {
+        LOG_W("rsx: variants.bin: damaged after %llu records, cut there", (unsigned long long)(good / sizeof(r)));
+        std::filesystem::resize_file(p, good, ec);
+    }
+    return v;
+}
+void variant_record(u32 cls, u64 vh, u64 fh, const u32* words) {
+    VariantRecord r{VARIANT_MAGIC, cls, vh, fh, {}, 0};
+    memcpy(r.words, words, sizeof(r.words));
+    if (!g_vdb_loaded || !g_vdb_keys.insert(variant_key(r)).second) return;
+    FILE* f = fopen_u8((shader_cache_dir() + "/variants.bin").c_str(), "ab");
+    if (!f) return;
+    fwrite(&r, sizeof(r), 1, f);
+    fclose(f);
 }
 
 // ------------------------------------------------------------------ hashes and small helpers
@@ -1338,12 +1401,18 @@ float tex_anisotropy(u32 ctl0, u32 filt) {
     if (aniso_want() == 1.0f) return 1.0f;
     return trilinear_filter(ctl0, filt) ? std::max(game, aniso_want()) : game;
 }
-u32 aniso_remap_bits(u32 ctl0, u32 filt) {
-    static const bool keep_bias = getenv("F1CE_ANISO_KEEP_BIAS") != nullptr;   // debug: the game's bias everywhere
-    if (!aniso_forced() || keep_bias || (filt & 0x1FFF) != 0x1E80 || !trilinear_filter(ctl0, filt)) return 0;
-    const float a = tex_anisotropy(ctl0, filt);
-    return (a >= 8 ? 3u : a >= 4 ? 2u : 1u) << 21;
+static u32 aniso_level_bits(float a) { return (a >= 8 ? 3u : a >= 4 ? 2u : 1u) << 21; }
+u32 aniso_remap_cause(u32 ctl0, u32 filt) {
+    if ((filt & 0x1FFF) != 0x1E80 || !trilinear_filter(ctl0, filt)) return 0;
+    static const float levels[8] = {1, 2, 4, 6, 8, 10, 12, 16};
+    return aniso_level_bits(levels[(ctl0 >> 4) & 7]);   // the game's own level
 }
+u32 aniso_remap_apply(u32 cause) {
+    static const bool keep_bias = getenv("F1CE_ANISO_KEEP_BIAS") != nullptr;   // debug: the game's bias everywhere
+    if (!cause || !aniso_forced() || keep_bias) return 0;
+    return std::max(cause, aniso_level_bits(aniso_want()));   // (the larger of the two, as in tex_anisotropy)
+}
+u32 aniso_remap_bits(u32 ctl0, u32 filt) { return aniso_remap_apply(aniso_remap_cause(ctl0, filt)); }
 // Counts are per native-resolution pixel (the counted targets are scaled local ones). F1CE_ZPASS_LOG=1 logs a burst
 // of 200 reports every 10 s (report offset, count). (Car models do not choose their detail level from these counts:
 // multiplying them by 0.001 or 1000 changed no draw or vertex count on the grid; see hle_gfxopts.cpp.)

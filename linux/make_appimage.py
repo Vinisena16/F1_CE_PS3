@@ -9,7 +9,8 @@ processors without AVX2, from build-linux-compat), the ImGui launcher
 usr/bin/f1ce_launcher with the built-in wheel profiles in usr/share/f1ce-recomp/wheels (when build-linux has it),
 Quick Launch usr/bin/f1ce_quick_launch (AppRun --quick) and, when it exists, the program
 database usr/share/f1ce-recomp/programs.bin (build-win/shader_cache/programs.bin: the shader microcode the game has
-used, so the first start compiles every shader up front). The image is a SquashFS 4.0 filesystem (zlib, no
+used, so the first start compiles every shader up front) with variants.bin from the same folder (the draw states of
+those programs, for the specialised Vulkan pipelines). The image is a SquashFS 4.0 filesystem (zlib, no
 fragments) written by this script, after the AppImage type 2 runtime (downloaded once into
 third_party/appimage-runtime). A .tar.gz holding the AppImage with its executable bit is written next to it, for
 copying from Windows (the bit does not survive most transfers), and a -folder.tar.gz with the same files as a folder
@@ -301,6 +302,12 @@ def main():
     if not args.no_programs and os.path.isfile(args.programs):
         add(root, "usr/share/f1ce-recomp/programs.bin", open(args.programs, "rb").read(), 0o644)
         print(f"program database: {args.programs}")
+        variants = os.path.join(os.path.dirname(args.programs), "variants.bin")   # their draw states (Vulkan)
+        if os.path.isfile(variants):
+            add(root, "usr/share/f1ce-recomp/variants.bin", open(variants, "rb").read(), 0o644)
+            print(f"variant database: {variants}")
+        else:
+            print(f"no variant database at {variants}: the first races build their specialised pipelines while they run")
     if args.tvcam:
         add(root, "usr/share/f1ce-recomp/tvcam_tune.ini", open(args.tvcam, "rb").read(), 0o644)
         print(f"tv camera settings: {args.tvcam}")

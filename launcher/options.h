@@ -68,8 +68,9 @@ std::string gpu_summary();         // "Vulkan · AMD Radeon RX 6600"
 // the game's shader cache (runtime/rsx_common.cpp shader_cache_dir(): F1CE_CACHE_DIR, else shader_cache/ next to the
 // executables). Cleaning deletes the compiled shaders (GL program binaries, Vulkan SPIR-V and pipeline cache), which
 // belong to one GPU driver; the program database programs.bin (the game's own microcode, shipped with the release)
-// stays, so the next start compiles every shader up front again. Returns an error message, or empty. Runs on another
-// thread (thousands of files): total is set once they are listed, done counts the ones deleted.
+// and variants.bin (the draw states it is used with) stay, so the next start compiles every shader up front again.
+// Returns an error message, or empty. Runs on another thread (thousands of files): total is set once they are listed,
+// done counts the ones deleted.
 std::string shader_cache_dir();
 std::string clean_shader_cache(std::atomic<size_t>& done, std::atomic<size_t>& total);
 void update_shader_cache_label();   // the Clean shader cache row's value: the size of what it would delete

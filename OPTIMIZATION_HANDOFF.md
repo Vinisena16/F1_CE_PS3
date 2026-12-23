@@ -1,10 +1,11 @@
 # Performance handoff, phase 3 (2026-12-23): steady 60 fps and low power on the Steam Deck
 
 For the next Claude Code session, which writes and tests the code on branch `optimization_phase3` (made from main
-2e72c0b, no commits yet). Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
+2e72c0b). **State 2026-12-23: P0, P1, P2 and step 1 of P3 are written and measured on the PC (see "Done" in each item),
+not committed; Deck test 1 is done (section 7): GPU cycles -40%, heavy rain +8% fps, now CPU-bound. P4 is next.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
 2026-12-20/21): read it only where part 1 points to it.
 
-No game code was changed for this plan. The steps P1-P6 were written as scratch builds outside the source tree and
+The plan itself was made without changing game code. The steps P1-P6 were written as scratch builds outside the source tree and
 measured; where this file says "measured", it means those builds. "Estimate" means exactly that.
 
 **Goal (user):** a stable 60 fps and low power use on the Steam Deck, and a real gain on other weak CPUs. The 99th
@@ -194,6 +195,22 @@ void log_thread_cpu() {
 Copy `pc_runs.py` and `deck_cycles.py` from the prototype folder to `tools/` (the first finds `dbg/` relative to its own
 place: adjust), and the `radv/` tool without its modules.
 
+**Done (2026-12-23).** `log_thread_cpu()` checks its switch, then lists the threads on a detached thread named "thread
+report". `tools/pc_runs.py`, `tools/deck_cycles.py` and `tools/radv/` are in the repo; the scripts' geometry columns were
+empty on main's logs (a second `geom hle:` line overwrote them) and work now. `tools/frame_ab_diff.py` (was `spec_diff.py`)
+is the picture check for switches that alternate every frame; it needs a Python with numpy (`~/anaconda3/python`).
+Main against main + P0, two runs each, 4 logical CPUs (5600G, RX 6600):
+
+| | fps | p50 / p90 / p99 ms | 99th-percentile fps |
+|---|---|---|---|
+| dry, main | 50.6 | 19.6 / 24.7 / 32.5 | 32 |
+| dry, + P0 | 50.1 | 20.0 / 24.7 / **30.6** | 33 |
+| heavy rain, main | 38.2 | 25.9 / 32.2 / 46.2 | 22 |
+| heavy rain, + P0 | 39.0 | 25.2 / 32.3 / **40.9** | 25 |
+
+CPU and GPU ms per frame are the same within the noise. Not run on Linux yet. All runs called "base" below are main + P0,
+so that their p99 can be compared.
+
 ### P1. Vulkan: fragment shaders specialised by draw state
 
 **Why.** `translate_fp()` (`rsx_common.cpp:512`) writes one shader per fragment program that reads the RSX state from
@@ -271,6 +288,53 @@ this prototype had stalls inside `flip()` (755 + 1344 ms; 231 + 378 ms; `logs/st
 the prototype folder). The cause was not found and ~25 later runs were clean. The pipeline cache save was checked and is
 not it.
 
+**Done (2026-12-23).** As planned; the comment above `SpecWords` in `rsx_vk.cpp` has the layout of the words.
+- `draw_pipeline()` picks the pipeline: last draw's variant, else one of the program's last two, else the map (whole key
+  compared). In a race ~900 of 2,600 draws have another state than the draw before, only 4 per frame reach the map, and
+  there are no more pipeline changes than before.
+- Two maps: `g_variants` by the state as drawn, `g_spec_pipes` by the constants that follow from it, so states may share a
+  pipeline. A resolution change in the game works the constants out again. (Anisotropy needs a restart anyway.)
+- Variants have their own queue: two at a time during play, all workers on the loading screen.
+- `variants.bin`: 96-byte records of causes, not settings; a damaged tail is cut off when loading. The launcher's shader
+  cleaning, AppRun, `make_appimage.py` and the release script (outside git) treat it like `programs.bin`.
+- Switches: `F1CE_VK_SPEC=0` off, `=2` every other frame; `F1CE_VK_SPEC_LIST=<file>` writes the input of `tools/radv`.
+  Log line `perf variants:`. OpenGL's shader text is unchanged.
+
+5600G, RX 6600, 1280x800, 4x MSAA. "Off" is the same exe with `F1CE_VK_SPEC=0`; base is main + P0. Means of 2 runs (4 CPUs
+off / on in the dry: 3 alternating runs):
+
+| | GPU ms | main pass ms | CPU ms per frame | fps, p99 ms |
+|---|---|---|---|---|
+| 8 CPUs, dry: base / off / on | 8.20 / 8.05 / **6.21** | 5.15 / - / **3.65** | 65.3 / 65.9 / 66.7 | 60 |
+| 8 CPUs, heavy rain: base / off / on | 9.45 / 9.23 / **7.29** | 5.05 / - / **3.69** | 80.6 / 78.9 / 77.5 | 60 |
+| 4 CPUs, dry: off / on | 8.00 / **6.20** | 5.21 / **3.65** | 67.1 / 67.3 | 50.7, 29.7 / 51.0, 30.0 |
+| 4 CPUs, heavy rain: base / on | 10.08 / **7.46** | - | - | 39.0, 40.0 / 39.0, 37.7 |
+
+GPU -23%, main pass -30%, no measurable CPU cost. (Base and heavy rain "on" differ by P2 and P3 too.) RADV for the Deck, on
+the shaders as they are now, 342 variants: median 1613 -> 240 instructions, 128 -> 0 branches, 6 -> 0 shaders over 32 KB.
+
+Loading screen, Windows AMD: with an empty driver cache 1,257 generic pipelines take 49 s (as on main when the shader text
+changes). Without `variants.bin` the first race builds its variants two at a time and has them all ~25-30 s after the scene
+appears. With it, that
+first cold start takes 71 s instead (824 more pipelines, once per driver or shader text); every later start 0.5 s in all.
+
+`variants.bin` now holds 843 draw states of 678 programs, all of them in the shipped `programs.bin`: 18 tracks dry and in
+heavy rain with the cameras changed, Time Trial, a replay, the menus, the trophy room, a classic race. The last tracks
+added ~15-30 each, so other scenes will still add a few; the game records them itself. It is in `build-win/shader_cache/`,
+where the packaging scripts take it from.
+
+Checked in the original 30 fps mode with the heap and stale-data checks on: no errors, no slow flips, 0 generic draws in a
+dry race with 2x MSAA, a heavy rain race, the menus, the trophy room, a replay, and the anti-aliasing switched 4x -> 2x ->
+8x from the pause menu (P2: 2.0 resolves throughout). Picture check (`=2`) at the noise level of runs without switching: dry
+race, heavy rain, FW18 grid (tyres and dark tones), trophy room. The prototype's stalls inside `flip()` did not appear.
+Not tested: the validation layers (no Vulkan SDK here), the no-AVX2 build, online play (it compiles), FW18 in Time Trial
+itself (the classic race grid stood in; the Time Trial of a season car ran without errors), Linux beyond building, the
+Deck. OpenGL ran one race: its shader text is unchanged (1972 of 1980 programs came from the existing binary cache).
+
+**Found on the way, not changed (main has it too):** OpenGL's programs have their own entries in `programs.bin`, and there
+are gaps. A heavy rain race at Silverstone with the shipped file compiled 190 programs inside one 24 s frame. OpenGL is
+still the default on Windows, so a few scripted OpenGL runs to fill the file would be worth it before a release.
+
 ### P2. Vulkan: resolve only what was drawn since the last resolve
 
 **Why.** `resolve_ms()` (`rsx_vk.cpp:596`) resolves colour and depth of the 4x target whenever either is read. A race
@@ -312,6 +376,26 @@ bool resolve_ms(Surface& s, u32 want = 3) {      // 1: the colour is about to be
 ms.
 **Verify.** Frames with and without it alternating (as P1), MSAA 2x and 4x, the MSAA switch in the game, heavy rain.
 Switch: `F1CE_VK_SPLIT_RESOLVE=0`.
+
+**Done (2026-12-23).** As planned, in `resolve_ms()` (its comment has the reasons). `F1CE_VK_SPLIT_RESOLVE=0` resolves both
+halves every time as main did, `=2` every other frame. New log line `perf msaa:` (resolves per frame by kind). When one half
+is needed the other goes along if it is due. Base against base + P2 (5600G, RX 6600, 1280x800, 4x MSAA), means of 2 runs
+at 8 logical CPUs:
+
+| | resolves per frame | GPU ms | "between passes" ms |
+|---|---|---|---|
+| dry, base | 4 | 8.17 | 0.8-0.9 |
+| dry, + P2 | **2.0** | 8.08 | **0.5-0.6** |
+| heavy rain, base | 7 | 9.48 | 1.1-1.2 |
+| heavy rain, + P2 | **5.0** | 9.45 | **0.7-0.8** |
+
+"Between passes" gives the prototype's -0.3 to -0.4 ms. The whole frame shows less of it (the main pass measured 0.1 ms
+longer, and the two heavy rain runs with P2 lie 0.4 ms apart: 9.24, 9.66). fps, CPU and percentiles did not change (4 CPUs: dry 50.7 -> 49.7, one run each; heavy rain 39.0 -> 39.1). The Deck has to show what it
+is worth there.
+Picture check (`=2`, 240 consecutive frames, dry and heavy rain): at noise level, mean difference +0.04 / +0.02 of 255. One
+run had a single 97 ms wait inside `vkQueueSubmit` with a 104 ms gap on the GPU between two passes; it did not come back.
+
+Checked in 30 fps mode with heap checks: MSAA 2x and 4x, heavy rain, and the switch 4x -> 2x -> 8x in the pause menu.
 
 ### P3. Rain droplets: 30 steps per second, then a native version
 
@@ -355,6 +439,27 @@ textures with the SPU program for a few thousand runs.
 per frame.
 **Verify.** Heavy rain in 30 fps mode (unchanged) and 60 fps mode. Ask the user for one look at the drops in 60 fps
 mode, since their speed changes on purpose.
+
+**Step 1 done (2026-12-23).** `rain_droplet_hook` in `hle_gfxopts.cpp`, `F1CE_RAIN_30HZ=0` turns it off. It counts game ticks
+as above; the first call of a droplet object and calls while the game is paused go through without counting. ONLINE.BIN has
+the same function at 0x6C5464 (118 of 124 instructions equal, the rest are table and field offsets), so it has the hook too
+(`python tools/recomp.py online`). New log line `rain drops: 30.0 steps/s in 59.9 frames/s` (at 39 fps: 29.3 steps/s).
+Heavy rain, on top of P2, means of 2 runs:
+
+| | fps | p99 ms | CPU ms per frame |
+|---|---|---|---|
+| 4 CPUs, base | 39.0 | 39.0 | 90.5 |
+| 4 CPUs, + P2 | 39.1 | 38.2 | 89.4 |
+| 4 CPUs, + P2 + P3 | **39.6** | **36.5** | **88.5** |
+| 8 CPUs, base | 59.9 | 18.5 | 81.3 |
+| 8 CPUs, + P2 | 59.9 | 18.7 | 81.2 |
+| 8 CPUs, + P2 + P3 | 59.7 | 20.2 (17.4 and 23.0) | **77.8** |
+
+Less than the prototype's +8% fps, and it has to be: at 39 fps the game needs a step in three frames of four to keep 30
+steps per second, while the prototype skipped every second one whatever the frame rate. The gain grows as the frame rate
+nears 60 (-3.5 ms of CPU at 60 fps). In 30 fps mode the hook does nothing (heavy rain
+race run, no errors). The user looked at the drops in 60 fps mode on
+2026-12-23: good.
 
 ### P4. SPU workers: scheduler wake-ups and job grabs
 
@@ -612,7 +717,8 @@ In order of what a player notices:
 
 ## 7. Order of work and Deck tests
 
-1. P0, P2, P3 step 1, P1 -> **Deck test 1**: GPU ms, Mcycles, W; heavy rain.
+1. P0, P2, P3 step 1, P1 (written 2026-12-23) -> **Deck test 1** (`out/deck_bench_p3t1/`, `sh run_all.sh`; old and new
+   way by switches in one AppImage; `tools/deck_cycles.py` reads the results): GPU ms, Mcycles, W; heavy rain.
 2. P4, P5 -> **Deck test 2**: fps, p99, SPU ms.
 3. P6, P7 -> **Deck test 3**: all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
    and ask the user whether to go on.
@@ -622,8 +728,34 @@ One AppImage per test (`linux/build_from_windows.sh`, `COMPAT=0` leaves the no-A
 A/B, as in `out/deck_bench_w12w11/DECK_BENCH_COMMANDS.txt`; warm-up run first, new shader text means a new shader cache.
 The user runs it on the charger without a TDP limit; give the commands as one block to paste.
 
-**Missing baselines.** The Deck was never measured in heavy rain or in 30 fps mode with these tools. The AppImage of the
-last test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only
+**Deck test 1, results (2026-12-23).** `out/deck_bench_p3t1/`, one AppImage, 60 fps mode, 4x MSAA, Silverstone, on the
+charger, means of 2 alternating runs. "Old" = `F1CE_VK_SPEC=0 F1CE_VK_SPLIT_RESOLVE=0 F1CE_RAIN_30HZ=0`:
+
+| | dry, old | dry, new | heavy rain, old | heavy rain, new |
+|---|---|---|---|---|
+| fps | 48.5 | **49.6** | 38.0 | **41.1** (+8%) |
+| p50 / p90 / p99 ms | 20.0 / 27.4 / 32.3 | 19.0 / 28.3 / 33.1 | 25.3 / 34.4 / 41.6 | 22.8 / 33.4 / 39.1 |
+| GPU ms per frame, at MHz | 17.9 at 900 | 15.6 at 599 | 23.2 at 870 | 19.7 at 656 |
+| GPU Mcycles per frame | 16.1 | **9.3** (-42%) | 20.1 | **12.9** (-36%) |
+| "between passes" ms (run 2) | 3.2 | 2.5 | 4.0 | 3.1 |
+| CPU ms per frame, all threads | 101.8 | 98.8 | 144.0 | **127.4** (-12%) |
+| render thread ms | 17.6 | 17.0 | 22.3 | 20.5 |
+| CPU MHz | 2898 | 3020 | 2830 | 2976 |
+| W, mJ per frame | 15.0, 309 | 14.9, 300 | 15.0, 394 | 15.0, 364 |
+
+- The GPU needs far fewer cycles and the Deck answers by clocking it a third lower, so the ms hardly show it. (Mcycles =
+  busy ms x a clock read once a second; the part that waits for memory does not scale with the clock. Take it as
+  "about 40%", not as an exact number.) The freed watts gave the CPU only ~4-5% more clock.
+- **The Deck is CPU-bound now**, as the PC's 4-CPU test is. The dry percentiles did not move. The render thread alone needs
+  17 ms in the dry, more than a 60 fps frame has: besides P4 and P5 it takes P6 and P7 to get there.
+- Heavy rain in the original 30 fps mode: 29.4 fps, p50 / p99 34.0 / 36.5 ms at 9.8 W, CPU at 2.4 GHz. It just misses 30.
+  No old run to compare with (this was not in the test plan). Measure it again in tests 2 and 3.
+- First start with an empty shader cache: 63 s for 1,980 programs and 824 variants; later starts 0.3 s. No errors, no slow
+  flips, no draws with the generic pipeline.
+- The user looked at the rain drops in 60 fps mode: good, no glitches.
+
+**Missing baselines.** (Heavy rain in 60 fps mode: done, the "old" columns above.) The Deck was never measured in 30 fps
+mode on main's code. The AppImage of the W12 test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only
 warms up the rain shaders):
 
     cd ~/deck_bench_w12w11

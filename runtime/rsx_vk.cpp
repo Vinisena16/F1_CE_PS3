@@ -315,6 +315,7 @@ struct Img {
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;   // for good (attachment-only images: the attachment layout)
     bool ms_target = false;   // receives a multisampled surface's resolve (its colour, or the depth attached to it)
     std::vector<std::pair<u64, u32>> slots;   // descriptor array entries using it
+    u64 wseq = 0;             // depth images: g_write_seq of the last draw or clear that wrote them
     u32 last_sampler = ~0u, last_slot = 0;    // the entry tex_slot gave last (no map lookup when drawn again the same way)
 };
 constexpr u32 MAX_SLOTS = 32768;
@@ -497,7 +498,11 @@ struct Surface {
     u64 write_seq = 0;
     Img* ms_color = nullptr;   // antialiased target: drawn here, resolved into tex / the zeta texture before reads
     Img* ms_depth = nullptr;
-    bool ms_active = false, ms_dirty = false;
+    bool ms_active = false, ms_dirty = false;   // drawn since the last resolve
+    bool ms_dc = false, ms_dd = false;          // ... its colour, its depth written since that half was resolved
+    u32 ms_depth_in = 0;                        // the depth image (id + 1) that holds the last depth resolve,
+    u64 ms_depth_seq = 0;                       // and g_write_seq then: another target may write that image afterwards
+    void ms_reset() { ms_active = ms_dirty = ms_dc = ms_dd = false; ms_depth_in = 0; ms_depth_seq = 0; }
     u32 main_ea = 0, pitch = 0;
     bool wb_dirty = false, wb_pending = false;
     Buffer wb_buf;
@@ -592,9 +597,22 @@ void ensure_ms(Surface* s) {
     LOG_I("rsx: surface %08x %ux%u is antialiased: %ux multisampled", s->offset, s->width, s->height, (u32)msaa_samples());
 }
 
-// a pass with no draws: its end resolves the multisampled attachments
-bool resolve_ms(Surface& s) {
+// A pass with no draws: its end resolves the multisampled attachments. want: 1 = the colour is about to be read, 2 = the
+// depth. Only what was written since its last resolve: the two motion blur passes read the depth of the scene that was
+// resolved for the pass before them, and resolved both halves again for it (4 resolves a frame instead of 2, each reads
+// ~37 MB at 1280x720 4x). When one half is needed the other goes along if it is due: one pass is cheaper than two.
+// F1CE_VK_SPLIT_RESOLVE=0: both halves every time, =2: every other frame so (picture check).
+const int g_split_resolve = getenv("F1CE_VK_SPLIT_RESOLVE") ? atoi(getenv("F1CE_VK_SPLIT_RESOLVE")) : 1;
+u32 g_resolves[3] = {};   // colour, depth, both (perf msaa: line)
+bool resolve_ms(Surface& s, u32 want = 3) {
     if (!s.ms_color || !s.ms_dirty) return false;
+    bool rc = true, rd = s.attached_depth != nullptr;
+    if (g_split_resolve && !(g_split_resolve == 2 && (g_frame & 1))) {
+        rc = s.ms_dc;
+        rd = rd && (s.ms_dd || s.ms_depth_in != s.attached_depth->id + 1 || s.attached_depth->wseq > s.ms_depth_seq);
+        if (!((want & 1) && rc) && !((want & 2) && rd)) return false;
+    }
+    g_resolves[(rc ? 1 : 0) + (rd ? 2 : 0) - 1]++;
     end_pass("msaa resolve");
     VkRenderingAttachmentInfo c{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     c.imageView = s.ms_color->att;
@@ -615,20 +633,23 @@ bool resolve_ms(Surface& s) {
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {scaled(s.width, s.scale_x), scaled(s.height, s.scale_y)}};
     ri.layerCount = 1;
-    ri.colorAttachmentCount = 1;
+    ri.colorAttachmentCount = rc ? 1 : 0;
     ri.pColorAttachments = &c;
-    if (s.attached_depth) ri.pDepthAttachment = &d;   // (no stencil resolve: no pipeline tests stencil, nothing samples it)
+    if (rd) ri.pDepthAttachment = &d;   // (no stencil resolve: no pipeline tests stencil, nothing samples it)
     vkCmdBeginRendering(g_cb, &ri);
     vkCmdEndRendering(g_cb);
     memory_barrier(g_cb);
-    s.ms_dirty = false;
+    if (rc) s.ms_dc = false;
+    if (rd) { s.ms_dd = false; s.ms_depth_in = s.attached_depth->id + 1; s.ms_depth_seq = g_write_seq; }
+    s.ms_dirty = s.ms_dc || s.ms_dd;
     return true;
 }
 void resolve_for(Img* tex) {
     if (!tex->ms_target) return;   // (the shadow maps, most surface reads: no map lookups per draw)
     for (u32 off : g_ms_surfaces) {
         auto it = g_surfaces.find(off);
-        if (it != g_surfaces.end() && (it->second.tex == tex || it->second.attached_depth == tex)) resolve_ms(it->second);
+        if (it != g_surfaces.end() && (it->second.tex == tex || it->second.attached_depth == tex))
+            resolve_ms(it->second, (it->second.tex == tex ? 1 : 0) | (it->second.attached_depth == tex ? 2 : 0));
     }
 }
 void resolve_all_ms() {
@@ -902,12 +923,15 @@ void set_scissor(const VkRect2D& r) {
 }
 
 // ------------------------------------------------------------------ programs and pipelines
+struct Variant;
 struct Program {
+    Variant* var[2] = {};                   // the variants drawn last
     VkPipeline pipe[3] = {};                // by topology class: triangles, lines, points
     std::atomic<int> state[3] = {};         // 0 not asked for, 1 being built, 2 ready, -1 failed
     u32 tex_used = 0;
-    u64 fh = 0;
+    u64 vh = 0, fh = 0;
     bool uses_vtex = false;
+    bool uses_2d = false, uses_fog = false; // the fragment program samples 2D textures / reads the fog input
     std::string* vs = nullptr;
     std::string* fs = nullptr;
     u32 vs_id = 0;
@@ -933,9 +957,13 @@ std::string vk_cache_dir() {
 // SPIR-V of a GLSL source, cached on disk by the text
 std::mutex g_mod_m;
 std::unordered_map<u64, VkShaderModule> g_modules;
-VkShaderModule shader_module(int stage, const std::string& src) {
+u64 module_key(int stage, const std::string& src) {
     u64 key = 1469598103934665603ull ^ (u64)stage;
     for (unsigned char ch : src) { key ^= ch; key *= 1099511628211ull; }
+    return key;
+}
+VkShaderModule shader_module(int stage, const std::string& src) {
+    const u64 key = module_key(stage, src);
     {
         std::lock_guard lk(g_mod_m);
         auto it = g_modules.find(key);
@@ -976,11 +1004,13 @@ const VkDynamicState DYNAMIC_STATES[] = {
     VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
     VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT, VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT};
 
-VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPrimitiveTopology topo, VkFormat color, VkFormat depth) {
+VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPrimitiveTopology topo, VkFormat color, VkFormat depth,
+                         const VkSpecializationInfo* spec = nullptr) {
     if (!vs || !fs) return 0;
     VkPipelineShaderStageCreateInfo st[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
+    st[1].pSpecializationInfo = spec;
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = topo;
@@ -1022,10 +1052,13 @@ VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPrimitiveTopolo
     return p;
 }
 
-// Pipeline workers: unlike the OpenGL driver, building pipelines in parallel works
+// Pipeline workers: unlike the OpenGL driver, building pipelines in parallel works. The variants (below) have a queue of
+// their own, after the programs a draw is waiting for: at most two at a time during play (hardware threads - 2 workers
+// would take the Steam Deck's CPU from the race), as many as there are workers on the loading screen.
 std::mutex g_job_m;
 std::condition_variable g_job_cv;
-std::deque<std::function<void()>> g_jobs;
+std::deque<std::function<void()>> g_jobs, g_var_jobs;
+int g_var_running = 0, g_var_max = 2;   // (under g_job_m)
 std::atomic<int> g_jobs_left{0};
 void start_workers() {
     static bool started = false;
@@ -1038,35 +1071,173 @@ void start_workers() {
         lower_thread_priority(10);
         for (;;) {
             std::function<void()> job;
+            bool variant;
             {
                 std::unique_lock lk(g_job_m);
-                g_job_cv.wait(lk, [] { return !g_jobs.empty(); });
-                job = std::move(g_jobs.front());
-                g_jobs.pop_front();
+                g_job_cv.wait(lk, [] { return !g_jobs.empty() || (!g_var_jobs.empty() && g_var_running < g_var_max); });
+                variant = g_jobs.empty();
+                auto& q = variant ? g_var_jobs : g_jobs;
+                job = std::move(q.front());
+                q.pop_front();
+                g_var_running += variant;
             }
             job();
             g_jobs_left--;
+            if (variant) {
+                { std::lock_guard lk(g_job_m); g_var_running--; }
+                g_job_cv.notify_one();
+            }
         }
     }).detach();
 }
-void queue_job(std::function<void()> f) {
+void queue_job(std::function<void()> f, bool variant = false) {
     g_jobs_left++;
-    { std::lock_guard lk(g_job_m); g_jobs.push_back(std::move(f)); }
+    { std::lock_guard lk(g_job_m); (variant ? g_var_jobs : g_jobs).push_back(std::move(f)); }
     g_job_cv.notify_one();
 }
 
+constexpr VkPrimitiveTopology CLASS_TOPO[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
 void build_pipeline(Program* p, int cls) {
     int expect = 0;
     if (!p->state[cls].compare_exchange_strong(expect, 1)) return;
-    static const VkPrimitiveTopology topo[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
     queue_job([p, cls] {
         u64 t0 = time_usec();
-        p->pipe[cls] = make_pipeline(shader_module(0, *p->vs), shader_module(1, *p->fs), topo[cls], COLOR_FMT, g_depth_fmt);
+        p->pipe[cls] = make_pipeline(shader_module(0, *p->vs), shader_module(1, *p->fs), CLASS_TOPO[cls], COLOR_FMT, g_depth_fmt);
         g_compile_us += time_usec() - t0;
         g_compiled++;
         g_pcache_dirty = true;
         p->state[cls] = p->pipe[cls] ? 2 : -1;
     });
+}
+
+// ---- Variants: a program's pipeline with the draw state its fragment shader would otherwise test per pixel (and per
+// texture fetch) compiled in (the constants S_* in translate_fp). Built in the background when a state is first drawn,
+// with the generic pipeline until then; the states are kept in variants.bin and built on the loading screen from then on.
+// GPU 8.2 -> 6.5 ms per race frame on an RX 6600. F1CE_VK_SPEC=0: generic pipelines only, =2: every other frame so (picture
+// check); F1CE_VK_SPEC_LIST=<file>: writes the variants built (input of tools/radv).
+//
+// SpecWords, as drawn and as stored. Word 0: bit 0 alpha test on, 1-3 its function (0-6; "always" counts as off), 4 sRGB
+// output, 5-7 fog mode, 9 depth test off, 10 / 11 the target's own scale is 1 / is not 1, unlike the resolution's (both
+// only with bit 9). Words 1-16, per texture unit read: bits 0-15 remap, 16-20 sRGB decode and signed (u_remap), 21-22
+// anisotropy class of the texture's filter (aniso_remap_cause), 23 v flip, 24-28 u_tex_depth, 29 the texel scale is not 1.
+// Two of them depend on settings when they become constants (spec_constants): the anisotropy level, and bit 8 of
+// S_STATE, the clamp of 2D interface textures (depth test off, on a scaled target).
+const int g_spec_mode = getenv("F1CE_VK_SPEC") ? atoi(getenv("F1CE_VK_SPEC")) : 1;
+struct SpecWords {
+    u32 v[17] = {};
+    bool operator==(const SpecWords& o) const { return !memcmp(v, o.v, sizeof(v)); }
+};
+struct SpecKey {
+    Program* p; u32 cls; SpecWords w;
+    bool operator==(const SpecKey& o) const { return p == o.p && cls == o.cls && w == o.w; }
+};
+struct SpecHash {
+    size_t operator()(const SpecKey& k) const {
+        u64 h = (u64)(uintptr_t)k.p * 0x9E3779B97F4A7C15ull + k.cls;
+        for (u32 x : k.w.v) h = mix64(h ^ x) + 0x632BE59BD9B4E019ull;
+        return (size_t)h;
+    }
+};
+struct SpecPipe { VkPipeline pipe = 0; std::atomic<int> state{0}; };   // (state as Program's)
+struct Variant { u32 cls = 0; SpecWords w; SpecPipe* sp = nullptr; };   // sp: null until looked up under the current settings
+std::unordered_map<SpecKey, Variant, SpecHash> g_variants;       // by the state as drawn
+std::unordered_map<SpecKey, SpecPipe, SpecHash> g_spec_pipes;    // by the constants: states may share a pipeline
+std::atomic<u32> g_spec_ready{0};
+u32 g_tex_gen = 0;           // moves on whenever a draw's texture parameters are worked out anew
+u32 g_aniso_cause[16] = {};  // of that draw's units
+u32 g_spec_draws = 0, g_spec_generic = 0, g_spec_other = 0, g_spec_lookups = 0, g_pipe_binds = 0;   // (perf variants: line)
+
+SpecWords spec_constants(const SpecWords& w) {
+    SpecWords c = w;
+    const bool scaled_target = res_scaled() ? !(w.v[0] & 0x400) : (w.v[0] & 0x800) != 0;
+    c.v[0] = (w.v[0] & 0xFF) | ((w.v[0] & 0x200) && scaled_target ? 0x100 : 0);
+    for (int u = 1; u < 17; u++) c.v[u] = (w.v[u] & ~0x600000u) | aniso_remap_apply(w.v[u] & 0x600000);
+    return c;
+}
+void find_spec_pipe(Program* p, Variant* v) {
+    const SpecWords c = spec_constants(v->w);
+    const int cls = (int)v->cls;
+    SpecPipe* sp = v->sp = &g_spec_pipes[{p, v->cls, c}];
+    if (sp->state != 0) return;
+    sp->state = 1;
+    queue_job([p, cls, sp, c] {
+        s32 data[18] = {1};
+        memcpy(data + 1, c.v, sizeof(c.v));
+        VkSpecializationMapEntry e[18];
+        for (u32 i = 0; i < 18; i++) e[i] = {i, i * 4, 4};
+        const VkSpecializationInfo si{18, e, sizeof(data), data};
+        const u64 t0 = time_usec();
+        sp->pipe = make_pipeline(shader_module(0, *p->vs), shader_module(1, *p->fs), CLASS_TOPO[cls], COLOR_FMT, g_depth_fmt, &si);
+        g_compile_us += time_usec() - t0;
+        g_compiled++;
+        g_pcache_dirty = true;
+        g_spec_ready++;
+        static const char* list = getenv("F1CE_VK_SPEC_LIST");
+        if (list) {
+            static std::mutex m;
+            std::lock_guard lk(m);
+            if (FILE* f = fopen_u8(list, "a")) {
+                fprintf(f, "%012llx %016llx %016llx %d", (unsigned long long)(p->fh & 0xFFFFFFFFFFFFull),
+                        (unsigned long long)module_key(0, *p->vs), (unsigned long long)module_key(1, *p->fs), cls);
+                for (s32 x : data) fprintf(f, " %d", x);
+                fputc('\n', f);
+                fclose(f);
+            }
+        }
+        sp->state = sp->pipe ? 2 : -1;
+    }, true);
+}
+// the resolution changed: the constants of a state may be others now (the pipelines built stay)
+void spec_settings_changed() { for (auto& [k, v] : g_variants) v.sp = nullptr; }
+
+// the pipeline of a draw whose generic one is ready
+VkPipeline draw_pipeline(Program* p, int cls, const VkDrawParams& dp) {
+    if (!g_spec_mode || (g_spec_mode == 2 && (g_frame & 1))) return p->pipe[cls];
+    const int func = (int)dp.alpha_test[1];
+    u32 w0 = 0;
+    if (dp.alpha_test[0] > 0.5f && func >= 0 && func <= 6) w0 |= 1 | (u32)func << 1;
+    if (dp.alpha_test[3] > 0.5f) w0 |= 0x10;
+    if (p->uses_fog) w0 |= ((u32)dp.fog[0] & 7) << 5;
+    if (p->uses_2d && !(reg(0x0A74) & 1)) {
+        const bool clamp = dp.ui_clamp > 0.5f;
+        w0 |= 0x200 | (clamp == res_scaled() ? 0 : clamp ? 0x800 : 0x400);
+    }
+    // nearly free for most draws: the last one's variant, or one of the program's two last
+    static Program* lp = nullptr;
+    static int lcls = 0;
+    static u32 lgen = ~0u, lw0 = 0;
+    static Variant* v = nullptr;
+    if (lp != p || lcls != cls || lgen != g_tex_gen || lw0 != w0) {
+        g_spec_other++;
+        SpecKey k{p, (u32)cls, {}};
+        k.w.v[0] = w0;
+        for (u32 m = p->tex_used; m; m &= m - 1) {
+            const u32 u = (u32)__builtin_ctz(m);
+            u32 w = ((u32)dp.remap[u] & 0x1FFFFF) | g_aniso_cause[u] | ((u32)dp.tex_depth[u] & 31) << 24;
+            if (dp.tex_flip[u] > 0.5f) w |= 0x800000;
+            if (dp.tex_scale[u * 2] != 1.0f || dp.tex_scale[u * 2 + 1] != 1.0f) w |= 0x20000000;
+            k.w.v[1 + u] = w;
+        }
+        v = nullptr;
+        for (Variant* c : p->var) if (c && c->cls == k.cls && c->w == k.w) { v = c; break; }
+        if (!v) {
+            g_spec_lookups++;
+            auto [it, fresh] = g_variants.try_emplace(k);
+            v = &it->second;
+            if (fresh) {
+                v->cls = k.cls;
+                v->w = k.w;
+                variant_record(k.cls, p->vh, p->fh, k.w.v);
+            }
+            p->var[1] = p->var[0];
+            p->var[0] = v;
+        }
+        lp = p; lcls = cls; lgen = g_tex_gen; lw0 = w0;
+    }
+    if (!v->sp) find_spec_pipe(p, v);
+    g_spec_draws++;
+    if (v->sp->state != 2) { g_spec_generic++; return p->pipe[cls]; }
+    return v->sp->pipe;
 }
 
 // The cache file (~130 MB after a few races) took ~540 ms to fetch and write: saved on the render thread every 600
@@ -1103,11 +1274,14 @@ Program& program_of(u64 key, u64 vh, u64 fh, u32 tex_used) {
     auto [it, fresh] = g_programs.try_emplace(key);
     Program& p = it->second;
     if (fresh) {
+        p.vh = vh;
         p.fh = fh;
         p.tex_used = tex_used;
         p.vs = &g_vp_cache[vh];
         p.fs = &g_fp_cache[fh].glsl;
         p.uses_vtex = p.vs->find("textureLod(vtex") != std::string::npos;
+        p.uses_2d = p.fs->find("sample_unit(tex") != std::string::npos;
+        p.uses_fog = p.fs->find("(fogc)") != std::string::npos;
         vc_range(*p.vs, p.vc_lo, p.vc_hi);
     }
     return p;
@@ -1116,6 +1290,7 @@ Program& program_of(u64 key, u64 vh, u64 fh, u32 tex_used) {
 // Program database (see rsx_common.cpp): the pipelines of all known programs are built before the game runs
 void precompile_programs() {
     std::vector<ProgEntry> entries = load_program_db();
+    const std::vector<VariantRecord> variants = g_spec_mode ? load_variant_db() : std::vector<VariantRecord>();
     if (entries.empty() || getenv("F1CE_NO_PRECOMPILE")) return;
     u64 t0 = time_usec(), last_bar = 0;
     std::vector<u32> saved_vp(vp_words, vp_words + 512 * 4);
@@ -1136,19 +1311,36 @@ void precompile_programs() {
     }
     memcpy(vp_words, saved_vp.data(), saved_vp.size() * 4);
     start_workers();
+    { std::lock_guard lk(g_job_m); g_var_max = 1000; }
     for (Program* p : progs) build_pipeline(p, 0);
+    for (const VariantRecord& r : variants) {
+        auto it = g_programs.find(r.vh * 31 + r.fh);
+        if (it == g_programs.end() || it->second.vh != r.vh || it->second.fh != r.fh) continue;   // (its program is not in the database)
+        Program* p = &it->second;
+        SpecKey k{p, r.cls, {}};
+        memcpy(k.w.v, r.words, sizeof(k.w.v));
+        auto [vit, fresh] = g_variants.try_emplace(k);
+        if (!fresh) continue;
+        vit->second.cls = r.cls;
+        vit->second.w = k.w;
+        build_pipeline(p, (int)r.cls);   // (lines and points: only triangles are built for every program)
+        find_spec_pipe(p, &vit->second);
+    }
+    const int total = std::max(1, g_jobs_left.load());
     while (g_jobs_left > 0) {
         if (time_usec() - last_bar > 50000) {
-            progress_bar(1.0 - (double)g_jobs_left.load() / progs.size(), "shaders");
+            progress_bar(std::max(0.0, 1.0 - (double)g_jobs_left.load() / total), "shaders");
             last_bar = time_usec();
         }
         sleep_usec(2000);
     }
+    { std::lock_guard lk(g_job_m); g_var_max = 2; }
     progress_bar(1.0, "shaders");
     u32 failed = 0;
     for (Program* p : progs) failed += p->state[0] != 2;
     save_pipeline_cache();
-    LOG_I("rsx: program database: %zu pipelines ready in %.1f s (%u failed)", progs.size(), (time_usec() - t0) / 1e6, failed);
+    LOG_I("rsx: program database: %zu pipelines ready in %.1f s (%u failed), with %u specialised ones for %zu draw states", progs.size(),
+          (time_usec() - t0) / 1e6, failed, g_spec_ready.load(), g_variants.size());
 }
 
 u32 g_vp_gen = 1;   // bumped by every write to vp_words: the vertex program hash of the last draw stays valid until then
@@ -1605,7 +1797,7 @@ void drop_rescaled_targets() {
     auto rescale = [&](Surface& s) {
         drop(s.ms_color);
         drop(s.ms_depth);
-        s.ms_active = s.ms_dirty = false;
+        s.ms_reset();
         s.attached_depth = nullptr;
         const s32 ow = (s32)scaled(s.width, s.scale_x), oh = (s32)scaled(s.height, s.scale_y);
         s.scale_x = target_scale_x(s.width, s.height);
@@ -1652,12 +1844,12 @@ void drop_msaa_images() {
         Surface& s = it->second;
         if (s.ms_color) { destroy_image(s.ms_color); s.ms_color = nullptr; }
         if (s.ms_depth) { destroy_image(s.ms_depth); s.ms_depth = nullptr; }
-        s.ms_active = s.ms_dirty = false;
+        s.ms_reset();
     }
     for (auto& [k, s] : g_surface_spares) {   // (spares keep theirs out of g_ms_surfaces' lookups)
         if (s.ms_color) { destroy_image(s.ms_color); s.ms_color = nullptr; }
         if (s.ms_depth) { destroy_image(s.ms_depth); s.ms_depth = nullptr; }
-        s.ms_active = s.ms_dirty = false;
+        s.ms_reset();
     }
     g_ms_surfaces.clear();
     g_surf_epoch++;
@@ -2036,6 +2228,8 @@ void draw(bool indexed) {
         }
     } else {
         tr.ok = true;
+        g_tex_gen++;
+        memset(g_aniso_cause, 0, sizeof(g_aniso_cause));
         tr.surf_units = tr.cube_units = 0;
         for (u32 u = 0; u < 16; u++) {
             dp.slot[u] = stale_slot[u];
@@ -2109,8 +2303,10 @@ void draw(bool indexed) {
             if (depth_func >= 1 && depth_func <= 8 && ((reg(0x1A14 + u * 0x20) >> 24) & 0xF) != 1) dp.tex_depth[u] = (float)(depth_func + 16);
             if (depth_func == 0 || depth_func == 12 || depth_func == 9) dp.remap[u] = (float)(reg(0x1A10 + u * 0x20) & 0xFFFF);
             if (depth_func == 0 || depth_func == 12) dp.remap[u] = (float)((u32)dp.remap[u] | (conv << 16));
-            if (depth_func == 0 && !from_surface)
-                dp.remap[u] = (float)((u32)dp.remap[u] | aniso_remap_bits(reg(0x1A0C + u * 0x20), reg(0x1A14 + u * 0x20)));
+            if (depth_func == 0 && !from_surface) {
+                g_aniso_cause[u] = aniso_remap_cause(reg(0x1A0C + u * 0x20), reg(0x1A14 + u * 0x20));
+                dp.remap[u] = (float)((u32)dp.remap[u] | aniso_remap_apply(g_aniso_cause[u]));
+            }
         }
         memcpy(tr.r, tex_regs, sizeof(tex_regs));
         tr.frame = g_frame;
@@ -2216,7 +2412,8 @@ void draw(bool indexed) {
     g_prof.t_bind += ta0 - tun;
     apply_state(target, topo);
     g_prof.t_apply += dt_usec() - ta0;
-    if (g_dyn.pipe != p->pipe[cls]) { vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe[cls]); g_dyn.pipe = p->pipe[cls]; }
+    const VkPipeline pipe = draw_pipeline(p, cls, dp);
+    if (g_dyn.pipe != pipe) { vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); g_dyn.pipe = pipe; g_pipe_binds++; }
     const u32 dyn[3] = {(u32)g_vc_off, (u32)g_params_off, (u32)fc_off};
     if (memcmp(g_dyn.set0, dyn, sizeof(dyn))) {
         vkCmdBindDescriptorSets(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl, 0, 1, &g_set0, 3, dyn);
@@ -2247,9 +2444,14 @@ void draw(bool indexed) {
     if (target->main_ea) target->wb_dirty = true;
     g_write_seq++;
     if (reg(0x0324)) target->write_seq = g_write_seq;
-    if (target->ms_active) target->ms_dirty = true;
+    const bool depth_written = (reg(0x0A74) & 1) && (reg(0x0A70) & 1);
+    if (target->ms_active) {
+        target->ms_dirty = true;
+        if (reg(0x0324)) target->ms_dc = true;
+        if (depth_written) target->ms_dd = true;
+    }
     if (reg(0x0324) && target->width == target->height) g_square_write_seq = g_write_seq;
-    if (g_cur_depth && (reg(0x0A74) & 1) && (reg(0x0A70) & 1)) g_cur_depth->write_seq = g_write_seq;
+    if (g_cur_depth && depth_written) g_cur_depth->write_seq = g_cur_depth->tex->wseq = g_write_seq;
     g_draws++;
 }
 
@@ -2257,7 +2459,11 @@ VkPipeline g_clear_pipe = 0;
 void clear(u32 mask) {
     Surface* s = bind_target();
     if (!s || cube_face_skipped(g_cube_faces, s->offset, g_frame)) return;
-    if (s->ms_active) s->ms_dirty = true;
+    if (s->ms_active) {
+        s->ms_dirty = true;
+        if (mask & 0xF0) s->ms_dc = true;
+        if (mask & 3) s->ms_dd = true;
+    }
     submit_at_pass_break(s);
     begin_pass(s);
     VkRect2D sc = target_scissor(s);
@@ -2293,7 +2499,7 @@ void clear(u32 mask) {
     g_write_seq++;
     if (mask & 0xF0) s->write_seq = g_write_seq;
     if ((mask & 0xF0) && s->width == s->height) g_square_write_seq = g_write_seq;
-    if ((mask & 3) && g_cur_depth) g_cur_depth->write_seq = g_write_seq;
+    if ((mask & 3) && g_cur_depth) g_cur_depth->write_seq = g_cur_depth->tex->wseq = g_write_seq;
 }
 
 // ------------------------------------------------------------------ occlusion counting
@@ -3494,6 +3700,11 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
                   g_prof.vertices / ns / 1e3, g_prof.other / nf / 1e3, idle / nf / 1e3, (unsigned long long)(g_prof.draws / nf), (unsigned long long)(g_prof.verts / nf));
             LOG_I("perf vertex heap: %.1f MB in use, %zu raw regions, %u failed allocations, %zu blocks pending; %llu pipelines built so far",
                   g_heap.used / 1048576.0, g_raw_regions.size(), g_heap.failed, g_heap.pending.size(), (unsigned long long)g_compiled.load());
+            LOG_I("perf variants: %zu draw states, %u specialised pipelines built, %d waiting | draws per frame: %.0f, %.0f of them with the generic "
+                  "pipeline; %.0f with another state than the last, %.0f looked up; %.0f pipeline changes",
+                  g_variants.size(), g_spec_ready.load(), g_jobs_left.load(), g_spec_draws / nf, g_spec_generic / nf, g_spec_other / nf,
+                  g_spec_lookups / nf, g_pipe_binds / nf);
+            g_spec_draws = g_spec_generic = g_spec_other = g_spec_lookups = g_pipe_binds = 0;
             LOG_I("perf front: ms draw calls %.2f (attributes %.2f params+pass %.2f) clears %.2f flip %.2f semaphore waits %.2f | %.0f commands %.0f words "
                   "(%.0f unchanged registers not queued), %.0f slow entries (%.0f nops %.0f flow)",
                   g_fe.t_draw / nf / 1e3, g_prof.t_pre / ns / 1e3, g_prof.t_bind / ns / 1e3, g_fe.t_clear / nf / 1e3, g_fe.t_flip / nf / 1e3,
@@ -3505,6 +3716,9 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
                 LOG_I("perf gpu: busy %.1f ms per frame (%.0f%% of the time), longest submission %.1f ms, %.1f submissions at pass breaks",
                       g_gpu_busy_ns / nf / 1e6, g_gpu_busy_ns / 10.0 / wall, g_gpu_max_ns / 1e6, g_break_subs / nf);
                 g_break_subs = 0;
+                if (g_resolves[0] + g_resolves[1] + g_resolves[2])
+                    LOG_I("perf msaa: resolves per frame: %.1f colour, %.1f depth, %.1f both", g_resolves[0] / nf, g_resolves[1] / nf, g_resolves[2] / nf);
+                g_resolves[0] = g_resolves[1] = g_resolves[2] = 0;
                 LOG_I("perf gpu passes (ms and passes per frame):%s", gpu_top(g_gpu_passes, nf, 8).c_str());
                 if (g_draw_prof) LOG_I("perf gpu programs (ms and runs of draws per frame):%s", gpu_top(g_gpu_passes, nf, 25).c_str());
             }
@@ -3559,7 +3773,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     if (g_frame % 60 == 0) { evict_raw_regions(); evict_textures(); }
     if (const u32 changed = settings_apply()) {
         if (changed & CHANGED_MSAA) drop_msaa_images();
-        if (changed & CHANGED_TARGETS) drop_rescaled_targets();
+        if (changed & CHANGED_TARGETS) { drop_rescaled_targets(); spec_settings_changed(); }
         if (changed & CHANGED_TEXTURES) drop_textures();
         if (changed & CHANGED_VSYNC) create_swapchain();
     }

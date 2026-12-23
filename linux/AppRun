@@ -225,8 +225,11 @@ mkdir -p "$DATA_DIR" "$CACHE_DIR/shader_cache" || fail "Cannot create $DATA_DIR 
 export F1CE_CACHE_DIR="$CACHE_DIR/shader_cache"
 # program database shipped with the build: the first start compiles every shader up front (progress bar) instead of
 # during play; later runs add the programs they meet to the copy in the cache
-seed="$HERE/usr/share/f1ce-recomp/programs.bin"
-[ -f "$seed" ] && [ ! -f "$F1CE_CACHE_DIR/programs.bin" ] && cp "$seed" "$F1CE_CACHE_DIR/programs.bin"
+# (variants.bin: the draw states they are used with, for the specialised Vulkan pipelines)
+for f in programs.bin variants.bin; do
+    seed="$HERE/usr/share/f1ce-recomp/$f"
+    [ -f "$seed" ] && [ ! -f "$F1CE_CACHE_DIR/$f" ] && cp "$seed" "$F1CE_CACHE_DIR/$f"
+done
 # onboard TV camera settings shipped with a build (make_appimage.py --tvcam); the player's own file is kept
 tv="$HERE/usr/share/f1ce-recomp/tvcam_tune.ini"
 [ -f "$tv" ] && [ ! -f "$DATA_DIR/tvcam_tune.ini" ] && cp "$tv" "$DATA_DIR/tvcam_tune.ini"

@@ -1159,8 +1159,8 @@ std::string shader_cache_dir() {
 }
 
 namespace {
-// what cleaning deletes: everything in the folder but the program database
-bool cleaned(const fs::path& p) { return p.filename() != "programs.bin"; }
+// what cleaning deletes: everything in the folder but the program database and its list of draw states
+bool cleaned(const fs::path& p) { return p.filename() != "programs.bin" && p.filename() != "variants.bin"; }
 }  // namespace
 
 std::string clean_shader_cache(std::atomic<size_t>& done, std::atomic<size_t>& total) {
