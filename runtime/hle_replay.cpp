@@ -56,6 +56,18 @@ u32 session() {
     return p ? ld32(p) : 0;
 }
 
+// Live spectator/replay world pointer captured from sub_00154624(world), which runs every frame in both Replay
+// (including Career Mode replays where session +0x18fc is not the world) and F1 TV (Watch a race).
+std::atomic<u32> g_tv_world{0};
+std::atomic<u64> g_tv_world_us{0};
+
+u32 recent_tv_world() {
+    const u64 last = g_tv_world_us.load(std::memory_order_relaxed);
+    if (!last || time_usec() - last >= 500000) return 0;
+    const u32 w = g_tv_world.load(std::memory_order_relaxed);
+    return (w && !(w & 3) && mem::readable(w, 0x230)) ? w : 0;
+}
+
 struct Replay {
     u32 session = 0, obj = 0, world = 0;
     bool playing = false;
@@ -66,10 +78,10 @@ Replay find_replay() {
     if (!r.session || !ld32(r.session + 0x28)) return r;
     r.obj = ld32(r.session + 0x10);
     if (!r.obj || !mem::readable(r.obj, 0x40)) return r;
-    // F1TV's Watch a race has no driver of its own and its world word is no pointer (fault at world +0x21c,
-    // 2026-11-21): the director runs without a world there (no car choice)
+    // Quick Race replays store world at session +0x18fc; Career Mode replays and F1 TV do not, so fall back to
+    // the world pointer captured from sub_00154624(world).
     const u32 w = ld32(r.session + 0x18FC);
-    r.world = w && !(w & 3) && mem::readable(w, 0x230) ? w : 0;
+    r.world = (w && !(w & 3) && mem::readable(w, 0x230)) ? w : recent_tv_world();
     r.playing = ld32(r.obj + 0x2C) == 2;
     return r;
 }
@@ -88,7 +100,24 @@ const std::vector<u32>& race_cars(u32 world) {
     if (world == g_cars_world && !g_cars.empty()) return g_cars;
     g_cars_world = world;
     g_cars.clear();
-    const u32 player = world ? ld32(world + 0x220) : 0;
+    if (!world || !mem::readable(world + 0x21C, 4)) return g_cars;
+    // Fast path: walk the engine's circular car list (+0x78 next) starting from the currently watched car (+0x21c).
+    // Works in Quick Race, Career Mode replays, and F1 TV (even when world +0x220 has no human player car).
+    u32 ring_by_index[32] = {};
+    const u32 head = ld32(world + 0x21C);
+    if (head >= 0x10000 && !(head & 3) && mem::readable(head, 0x80)) {
+        u32 cur = head;
+        for (int step = 0; step < 64 && cur >= 0x10000 && !(cur & 3) && mem::readable(cur, 0x80); ++step) {
+            const u32 idx = ld32(cur + 0x6C);
+            if (idx < 32 && !ring_by_index[idx]) ring_by_index[idx] = cur;
+            cur = ld32(cur + 0x78);
+            if (cur == head) break;
+        }
+        for (u32 i = 0; i < 32; i++)
+            if (ring_by_index[i]) g_cars.push_back(ring_by_index[i]);
+        if (!g_cars.empty()) return g_cars;
+    }
+    const u32 player = ld32(world + 0x220);
     const u32 pphys = player && mem::readable(player, 0x70) ? ld32(player + 0x1C) : 0;
     if (!pphys || !mem::readable(pphys, 4)) return g_cars;
     const u32 pvt = ld32(pphys), evt = ld32(player);
@@ -281,27 +310,82 @@ void step_car(const Replay& r, int dir) {
 }  // namespace
 
 int replay_watched_slot() {
-    if (!alive()) return -1;
-    const Replay r = find_replay();
-    if (!r.world || !mem::readable(r.world + 0x208, 4)) return -1;
-    const s32 slot = (s32)ld32(r.world + 0x208);
+    u32 world = 0;
+    if (alive()) {
+        world = find_replay().world;
+    } else {
+        world = recent_tv_world();
+    }
+    if (!world) return -1;
+    if (mem::readable(world + 0x21C, 4)) {
+        const u32 w = ld32(world + 0x21C);
+        if (w >= 0x10000 && mem::readable(w + 0x6C, 4)) {
+            const s32 slot = (s32)ld32(w + 0x6C);
+            if (slot >= 0 && slot < 22) return (int)slot;
+        }
+    }
+    if (!mem::readable(world + 0x208, 4)) return -1;
+    const s32 slot = (s32)ld32(world + 0x208);
     return (slot >= 0 && slot < 22) ? (int)slot : -1;
 }
 
 bool replay_watch_slot(int slot) {
-    if (!alive() || slot < 0 || slot >= 22) return false;
-    const Replay r = find_replay();
-    if (!r.world) return false;
-    const std::vector<u32>& cars = race_cars(r.world);
+    if (slot < 0 || slot >= 22) return false;
+    u32 world = 0;
+    if (alive()) {
+        world = find_replay().world;
+    } else {
+        world = recent_tv_world();
+    }
+    if (!world) return false;
+    const std::vector<u32>& cars = race_cars(world);
     for (u32 e : cars) {
         if (mem::readable(e + 0x6C, 4) && (int)ld32(e + 0x6C) == slot) {
-            st32(r.world + 0x21C, e);
-            st32(r.world + 0x208, (u32)slot);
+            st32(world + 0x21C, e);
+            st32(world + 0x208, (u32)slot);
             LOG_I("replay: watching car slot %d entity %08x (tower click)", slot, e);
             return true;
         }
     }
     return false;
+}
+
+bool replay_tv_world_hook(PPUContext& c) {
+    const u32 w = (u32)c.r[3];
+    if (!w || (w & 3) || !mem::readable(w, 0x230)) return false;
+    g_tv_world.store(w, std::memory_order_relaxed);
+    g_tv_world_us.store(time_usec(), std::memory_order_relaxed);
+
+    // Optional QoL: stay on the spectated car when it enters the pit lane instead of forcing a switch to another car.
+    // Still lets the engine switch away if the car is inactive / retired (DNF) per L_1546A8.
+    static const bool keep_pit = []() {
+        const char* e = getenv("F1CE_TV_KEEP_PIT");
+        return !e || atoi(e) != 0;
+    }();
+    if (!keep_pit) return false;
+
+    const u32 car = ld32(w + 0x21C);
+    if (car < 0x10000 || (car & 3) || !mem::readable(car, 0xF0)) return false;
+    const u32 fEC = ld32(car + 0xEC);
+    const u32 f68 = ld32(car + 0x68);
+    const u32 f64 = ld32(car + 0x64);
+
+    // L_1546A8 checks whether the car is still active / not retired (DNF): if inactive or retired, let native switch run.
+    const bool inactive_or_dnf = ((f68 >> 28) == 0u) || ((f64 & 0x04u) == 0u) || ((f64 & 0x08u) != 0u);
+    if (inactive_or_dnf) return false;
+
+    // (car + 0xEC) & 0x8000 is the pit-lane flag that normally forces sub_00154624 to kick the camera off the car.
+    if ((fEC & 0x8000u) == 0u) return false;
+
+    static u32 last_logged_car = 0;
+    static u32 last_logged_fEC = 0;
+    if (car != last_logged_car || fEC != last_logged_fEC) {
+        last_logged_car = car;
+        last_logged_fEC = fEC;
+        LOG_I("replay: keeping camera on pitting car slot %u (fEC=%08x f64=%08x f68=%08x)",
+              ld32(car + 0x6C), fEC, f64, f68);
+    }
+    return true;
 }
 
 namespace {
