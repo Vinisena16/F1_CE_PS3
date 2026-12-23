@@ -1,8 +1,681 @@
-# Performance handoff (2026-12-20): frame pacing, 60 fps on weaker machines
+# Performance handoff, phase 3 (2026-12-23): steady 60 fps and low power on the Steam Deck
 
-For the next Claude Code session (Opus 5.5 medium), which writes and tests the code. A review session (Opus 5.5, same day)
-read the runtime, the renderers and the recompiler with Graphify, ran 20 hidden benchmark runs on the user's PC, and
-wrote this plan. Nothing in the game code was changed. Read this file first, then the memory notes it links.
+For the next Claude Code session, which writes and tests the code on branch `optimization_phase3` (made from main
+2e72c0b, no commits yet). Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
+2026-12-20/21): read it only where part 1 points to it.
+
+No game code was changed for this plan. The steps P1-P6 were written as scratch builds outside the source tree and
+measured; where this file says "measured", it means those builds. "Estimate" means exactly that.
+
+**Goal (user):** a stable 60 fps and low power use on the Steam Deck, and a real gain on other weak CPUs. The 99th
+percentile counts, not only the average.
+
+# Part 1: the plan
+
+## 1. The result in short
+
+The Deck today (60 fps mode, 1280x800, 4x MSAA, Silverstone dry): 49-50 fps, 99th percentile 32 ms = 31 fps, at its 15 W
+limit. CPU and GPU both hold it back and share those 15 W, so whatever one side saves lets the other clock higher.
+
+| PC test with the Deck's settings (Ryzen 5 5600G, RX 6600) | main | with P1-P6 |
+|---|---|---|
+| **4 logical CPUs, dry**: fps | 50 | **59.9** |
+| p50 / p90 / p99 ms | 19.8 / 25.1 / 32.9 | 16.7 / 17.5 / **21.1** |
+| 99th-percentile fps | 31 | **47** |
+| **4 logical CPUs, heavy rain**: fps | 38 | **52** |
+| p50 / p90 / p99 ms | 25.9 / 32.9 / 42.3 | 18.9 / 22.5 / **26.8** |
+| 99th-percentile fps | 24 | **37** |
+| **8 logical CPUs, dry, at 60 fps**: CPU ms per frame, all threads | 64.5 | **45.0** (-30%) |
+| of it SPU workers / render thread | 37.7 / 10.9 | 22.1 / 8.5 |
+| **GPU ms per frame**, dry / heavy rain | 8.2 / 10.0 | **6.1-6.2 / 7.3** (-25 / -27%) |
+| **original 30 fps mode**, 8 logical CPUs: CPU / GPU ms per frame | 83.6 / 8.6 | 64.1 / 6.4 |
+
+The 4-CPU test matches the Deck closely today (Deck: 49-50 fps, p50 / p90 / p99 20 / 27 / 32 ms, 99th-percentile fps
+31.5), so its right-hand column is the best forecast there is for the CPU side. The PC's GPU never limits it; on the
+Deck it takes P1 and P2 to fit the GPU work into 16.7 ms. Estimates for the Deck with P1-P6: 60 fps in the dry, CPU 101
+-> ~70 ms per frame, render thread 17 -> ~13 ms, GPU 17.7 -> ~12.5-13 ms at today's clock, ~13-14 W. Heavy rain needs
+P8-P11 as well (estimate: another 5-6 ms of CPU per PC frame, 8-9 on the Deck) and the native droplets of P3.
+
+| item | what | gain (measured on the PC unless marked) | effort / risk |
+|---|---|---|---|
+| P0 | thread report off the render thread; measuring scripts into `tools/` | clean p99 numbers | tiny / none |
+| P1 | fragment shaders specialised by draw state (Vulkan) | GPU -21%, main pass -31% | medium / low |
+| P2 | MSAA resolves only for what changed | 4 -> 2 resolves per frame, GPU -0.34 ms (Deck estimate -1.2 ms) | small / low |
+| P3 | rain droplets at their original 30 steps per second | heavy rain +8% fps, p99 34 -> 29 ms | small / low |
+| P4 | SPU scheduler without the thundering herd, job grabs in batches | CPU -7.4 ms per frame | medium / medium |
+| P5 | covered geometry pieces straight from guest memory | CPU -9.5 ms per frame on top of P4 | large / medium |
+| P6 | write tracking instead of hashing vertex, index and texture data | render thread -1.5 ms, CPU -2.6 ms | medium / medium |
+| P7 | thread placement on Linux and 4-core Windows | render thread -15% | small / needs the Deck |
+| P8 | w0 and audio jobs without the job manager | est. -2.5 to -3 ms | large / medium |
+| P9 | skinned pieces straight from guest memory | est. -1.5 ms | large / medium |
+| P10 | cheaper SPURS task start (was W14) | est. -0.3 to -0.6 ms, shorter race-start hitch | medium / medium |
+| P11 | cache-friendly lookups in `draw()` | est. -0.6 to -1 ms on the render thread | medium / low |
+| P12 | the remaining slow frames | p99, race start | see there |
+| P13 | leaner Vulkan frame, huge pages | not measured | optional |
+| P14 | later or optional | see there | optional |
+
+(PC milliseconds; times ~1.56 for the Deck's CPU.)
+
+## 2. Rules (from the user)
+
+- Correctness and gameplay checks in the original 30 fps mode (`F1CE_60FPS` unset). Benchmarks may use 60 fps mode.
+  Every performance change also gets a heavy-rain run (`F1CE_QR_WEATHER=heavyrain`).
+- Never change the shadow update rate, only the cost per shadow pass ([[f1ce-shadow-frequency]]).
+- Do not change the default renderer. No Deck MSAA preset for now. Hardware sRGB (W11) was declined (tone change).
+- Test runs hidden and muted (`F1CE_HIDDEN=1`, `SDL_AUDIO_DRIVER=dummy`; the scripts do it). Window captures only, never
+  full-screen screenshots, never global keystrokes. Do not ask the user to drive test sessions: script the scenes. Stop
+  only programs you started yourself; the user may be playing.
+- Compare in alternating pairs (A B A B). Build in `build-win` only (`cmake --build build-win --target f1ce`).
+  Recompiler changes: `python tools/recomp.py`, and `python tools/recomp.py online` for f1ce_online; then, as after
+  changes to `ppu_runtime.h`, the compat and Linux builds need a rebuild too.
+- Commit or push only when the user asks. Send a Telegram status (skill telegram-saved-messages) before ending a long
+  turn. Delete your own `dbg/` run folders once their numbers are noted; never delete `dbg/menu/ps3_data`.
+- Navigation: Graphify, run in `recomp/` (its `graphify-out/` is newer than the one at the repo root;
+  `graphify callers <name>`, `graphify outline <file>`, `graphify query "<question>"`; not for `generated/`).
+- Every new path gets an environment switch that turns it off (names below). It is the fallback for players and gives a
+  clean A/B with one AppImage on the Deck.
+
+## 3. Where the time goes
+
+**Deck, code of main, 2026-12-21** (`out/deck_bench_w12w11`, mean of two runs): 49.4 fps; CPU 101 ms per frame = 5 of 8
+logical processors; render thread 17.1 ms busy + 1.7 idle, main 10.0, SPU workers 58.9 (geometry jobs 1.6 cores + 0.25
+cores of grabs at 106,000 jobs/s); GPU 17.7 ms at ~910 MHz, 88% busy (main pass 8.5-10.9 ms, "between passes" 3.2); 15.0
+W, 305 mJ per frame, CPU ~2.85 GHz.
+
+- **Both sides matter.** Dropping the sRGB decode (a test with wrong colours) cut GPU cycles by 42% but gave only +3%
+  fps: the render thread and total CPU were the next limit. CPU clocks rose from 2.85 to 3.05 GHz from the freed power.
+- **SPU work is the largest block.** Per frame ~2570 covered geometry pieces and 3300 skip entries. Moving 16.5 MB
+  through local stores and thread wake-ups cost more than the transform and cull themselves; only 23% of the triangles
+  survive the cull and 711 pieces keep none.
+- **Fragment shaders test RSX state per pixel.** One shader per program handles every texture remap, depth format, sRGB
+  flag, alpha function and fog mode through uniforms.
+- **Percentiles.** The game logic keeps 60 ticks per second, so at 45-50 fps about 20% of the frames run two ticks: that
+  is the p90. It goes away once 60 fps is held. The cube map is drawn every other frame (~500 draws, ~490 pieces), so
+  heavy and light frames alternate. With P1-P6 the slowest frame of a 5 s driving window is 21-28 ms at 4 CPUs.
+- **Heavy rain** adds one SPU task that no phase had looked at: `SpuRainDroplet` (P3), ~6-7 ms per Deck frame
+  (estimate).
+- **Power.** 15 W at 49.4 fps is 305 mJ per frame. 60 fps inside 15 W needs <= 250 mJ, 60 fps at 10 W needs 167 mJ.
+  P1-P6 give roughly 220-230 mJ (estimate), i.e. 13-14 W at 60 fps. The 30 fps mode gains the same share.
+
+## 4. How to measure
+
+**Commands.** Both tests are `tools/perf_bench.sh` with the Deck's settings:
+
+    EXE=<exe> TRACK=silverstone QUIT=45 sh tools/perf_bench.sh <name> F1CE_CPUS=<4|8> F1CE_SCALE=1280x800 \
+        F1CE_CUBE_RES=1 F1CE_SHADOW_RES=1 F1CE_GEOM_HLE_STATS=1 [F1CE_QR_WEATHER=heavyrain] [<switch>=...]
+
+- `F1CE_CPUS=4` (2 cores / 4 threads): CPU-bound like the Deck. Shows **fps and the percentiles**. Two rounds repeat
+  within ~1 fps and ~1.5 ms of p99.
+- `F1CE_CPUS=8` (4 cores / 8 threads, held at 60 fps): shows **CPU ms per frame per thread** (cores x 1000 / fps). Times
+  1.56 this is the Deck's value for every thread. Repeats within ~0.5 ms; use it to judge single steps.
+- `python -I out/phase3_prototypes/pc_runs.py <name> ...` prints both; `deck_cycles.py <folder>` does the same for a
+  Deck result folder, with GPU cycles and mJ per frame (P0 moves them into `tools/`).
+
+**Traps.**
+- The log's "1% low" is 1000 / p99 of a 5 s window, i.e. the 99th-percentile fps, not the mean of the slowest frames.
+- `F1CE_THREAD_CPU=1` (set by both scripts) adds one 45-70 ms frame every 5 s on Windows until P0 is done: 1-3 ms of p99
+  in an otherwise even run. All Windows percentiles in part 2 contain it; the Deck's do not.
+- A new exe name or path empties the AMD Windows driver's shader cache. Run once to warm up, measure the second run
+  (cold: 15-23 fps for ~10 s at the grid).
+- A build with other shader text needs its own `F1CE_CACHE_DIR` holding a copy of `dbg/perf_cache/programs.bin`.
+- Never compare runs with different `F1CE_CPUS`, and run nothing else heavy during a test.
+
+**Shader changes without a Deck.** Mesa can compile for the Deck's GPU on any machine: `RADV_FORCE_FAMILY=vangogh` and
+`VK_KHR_pipeline_executable_properties` give instruction counts, code size and throughput per shader. The tool is in
+`out/phase3_prototypes/radv/` and runs in the WSL distribution `pspdev` (Mesa 25.2.8). From Git Bash, 8 threads:
+
+    MSYS_NO_PATHCONV=1 wsl.exe -d pspdev -- bash \
+        /mnt/c/Users/user/Desktop/Repos/F1_CE_PS3/recomp/out/phase3_prototypes/radv/run.sh fragment 8
+    python -I out/phase3_prototypes/radv/sum_fragment.py
+
+**Correctness.** 30 fps scenario runs, `F1CE_HEAP_CHECK=1` and `F1CE_STALE_CHECK=1` for renderer changes, frame dumps
+(`F1CE_DUMP_FRAMES`) for the picture, the existing checkers for SPU changes (`F1CE_W0_CHECK`, `F1CE_GEOM_SK_CHECK`,
+`F1CE_PM_CHECK`) and the poison build for the recompiler (`F1CE_RECOMP_ABI_CHECK=1`), and the verify mode named in each
+item. Report numbers with the hardware and what was not tested.
+
+**Done means** (Deck, 60 fps mode, Silverstone): dry >= 59.5 fps, p99 <= 21 ms (>= 47 fps), <= 14 W; heavy rain >= 55
+fps.
+
+## 5. The prototypes
+
+`out/phase3_prototypes/` (git-ignored, on this PC only, ~145 MB; its README explains everything): one patch per step
+against 2e72c0b, `all_steps.patch`, the two measured executables, the scripts above, the kernel test with 2566 captured
+jobs, the RADV tool, an SPU disassembly of the droplet task and the logs. The patches are proofs, not finished code:
+they hold statistics, debug switches and shortcuts. Each item below lists what the real version must do differently.
+`git apply` works on 2e72c0b for patches 1, 2, 4, 5, 11 and `all_steps.patch`; the others need the steps before them.
+Delete the folder when phase 3 is done.
+
+| item | patch |
+|---|---|
+| P0 | `11_thread_report` |
+| P1 | `5_E_specialised_pipelines` (vertex part, P14: `8_E_vertex_formats`) |
+| P2 | `7_F_split_resolves` |
+| P3 | `10_R_rain_half_rate` |
+| P4 | `1_A_scheduler`, `2_B_batched_grabs` |
+| P5 | `3_C2_direct_pieces` |
+| P6 | `4_D_write_tracking` |
+
+What each step gave when added to the ones above it, in the order they were measured (8 logical CPUs, dry, ms per
+frame). Compare the real versions with this:
+
+| build | CPU, all threads | render thread | parse | main | SPU workers | us per draw | GPU (main pass) |
+|---|---|---|---|---|---|---|---|
+| main 2e72c0b, two runs | 64.5 | 10.9 | 3.4 | 6.4 | 37.7 | 4.2 | 8.2 (5.1) |
+| + P4, scheduler only | 62.9 | 10.7 | 3.2 | 6.0 | 36.3 | 4.1 | 8.3 |
+| + P4, all | 57.1 | 10.4 | 3.1 | 5.9 | 31.2 | 4.1 | 8.2 |
+| + P5 | 47.6 | 9.8 | 2.8 | 5.7 | 22.6 | 3.8 | 8.2 (5.1) |
+| + P6 | 45.0 | 8.3 | 3.0 | 5.7 | 21.8 | 3.2 | 8.2 (5.2) |
+| + P1 | 45.7 | 8.6 | 2.8 | 5.5 | 22.3 | 3.3 | 6.5 (3.5) |
+| + P2 | 45.0 | 8.5 | 2.7 | 5.6 | 22.1 | 3.3 | 6.1 (3.6) |
+
+Checks they passed: P5 verify mode 1,562,278 pieces the same, 0 different; P6 check mode 1,794,612 "unchanged" answers,
+0 wrong; P1 and P2 frame comparison at noise level (mean difference 0.01-0.03 of 255); all steps together in heavy rain
+look right. **Not tested with them:** the Deck, a Linux build, OpenGL, the compat (no AVX2) build, validation layers,
+replay, Time Trial, pit stop, career, LAN, the menus beyond the way into a race.
+
+## 6. The items
+
+Line numbers are those of 2e72c0b; files without a folder are in `runtime/`.
+
+### P0. Measuring tools first
+
+`log_thread_cpu()` (`runtime/core.cpp:377`, called from `log_cpu_use()`, `hle_gcm.cpp:285`, on the render thread) lists
+every thread of the system on Windows, 30-60 ms each time. Run it on a thread of its own:
+
+```cpp
+static void log_thread_cpu_now();              // today's body
+void log_thread_cpu() {
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    std::thread([] { log_thread_cpu_now(); busy = false; }).detach();
+}
+```
+
+Copy `pc_runs.py` and `deck_cycles.py` from the prototype folder to `tools/` (the first finds `dbg/` relative to its own
+place: adjust), and the `radv/` tool without its modules.
+
+### P1. Vulkan: fragment shaders specialised by draw state
+
+**Why.** `translate_fp()` (`rsx_common.cpp:512`) writes one shader per fragment program that reads the RSX state from
+uniforms for every pixel and every texture fetch: remap, sRGB flags, signed flag, anisotropy level (`u_remap`), surface
+flip, depth format, texel scale, alpha test, sRGB output, fog mode, UI clamp. Compiled for the Deck's GPU (RADV, 171
+program + state pairs of one race):
+
+| per shader | generic | specialised |
+|---|---|---|
+| instructions, median (largest) | 1613 (9911) | 236 (1019) |
+| branches, median | 128 | 0 |
+| code size, median (largest) | 8.1 KB (50.6 KB) | 1.5 KB (6.2 KB) |
+| vector ALU instructions | 784 | 186 |
+
+Several shaders were larger than the GPU's 32 KB instruction cache. The Windows AMD driver shows the same picture
+(294,795 -> 34,456 vector instructions over 160 shaders). RADV's throughput estimate weighted by GPU time: x0.73.
+
+**What.** The state becomes specialization constants of the same SPIR-V module, so there is still one module per
+program. The generic pipeline stays and draws until the specialised one is built.
+
+1. Shader text, Vulkan only (`g_shader_vk`; OpenGL keeps its uniforms):
+
+```glsl
+layout(constant_id = 0) const int S_ON = 0;      // 0: generic, reads the uniforms as today
+layout(constant_id = 1) const int S_STATE = 0;   // bit 0 alpha test, 1-3 its function, 4 sRGB output, 5-7 fog mode, 8 UI clamp
+layout(constant_id = 2) const int S_U0 = 0;      // ... 17 = S_U15. Per texture unit: bits 0-22 u_remap, 23 flip,
+                                                 // 24-28 u_tex_depth, 29 texel scale is not 1
+int s_unit(int u) { return u == 0 ? S_U0 : /* ... */ S_U15; }
+int un_remap(int u) { return S_ON != 0 ? s_unit(u) & 0x7FFFFF : int(u_remap[u]); }
+bool un_flip(int u) { return S_ON != 0 ? (s_unit(u) & 0x800000) != 0 : u_tex_flip[u] > 0.5; }
+int un_depth(int u) { return S_ON != 0 ? (s_unit(u) >> 24) & 31 : int(u_tex_depth[u]); }
+vec2 un_scale(vec2 c, int u) { return S_ON != 0 && (s_unit(u) & 0x20000000) == 0 ? c : c * u_tex_scale[u]; }
+// st_alpha(), st_func(), st_srgb(), st_fog(), st_clamp(): the same for the bits of S_STATE
+```
+
+   They replace the uniform reads in `tex_coord` (`:703`), `remap` (`:711`), `aniso_bias` (`:733`), `sample_unit_`
+   (`:742`), `fog_value` (`:814`), the alpha test and the sRGB output. The alpha reference, fog parameters and scale
+   values stay uniforms. In `remap()`, when `S_ON != 0`, decode only the channels whose bit is set; the generic branch
+   keeps its `mix` with a mask.
+
+2. `rsx_vk.cpp`: `make_pipeline()` (`:979`) takes a `VkSpecializationInfo*`. A variant is (program, topology class, 18
+   words). In `draw()`, where the pipeline is bound (`:2219`), take the variant's pipeline when it is ready, else
+   `p->pipe[cls]`.
+3. The lookup must be nearly free. Building the 18 words for every draw cost 0.8 ms per frame. Same program, class,
+   state floats and texture generation as the last draw -> last variant (`g_tex_gen` goes up where the texture
+   parameters are worked out anew, `tr.ok = true`, `:2038`); else compare with the program's two last variants; only
+   then hash and look in the map.
+
+**The real version must also:**
+- compare the whole key after the map lookup (the prototype trusts a 64-bit hash);
+- keep a `variants.bin` next to `programs.bin`: one record per variant (vertex hash, fragment hash, class, state words),
+  written like `db_record()` (`rsx_common.cpp:974`) and built on the loading screen in `precompile_programs()`
+  (`rsx_vk.cpp:1117`) after the generic pipelines. Two fields depend on settings, so store the cause and apply the
+  setting when reading. Anisotropy, bits 21-22: store what `aniso_remap_bits()` gives with `F1CE_ANISO=2`; on reading
+  use 0 when anisotropy is not forced, else the larger of the stored level and the setting's. UI clamp: store "depth
+  test off"; on reading use 0 at native resolution. A wrong guess costs one background build, never a wrong picture;
+- ship and keep it like `programs.bin`: `launcher/options.cpp:1163` (`cleaned()`), `linux/AppRun:228`,
+  `linux/make_appimage.py:237` and `:302`, and the release script `.claude/skills/f1ce-release/scripts/release.py:319`
+  and `:367` (repo root). Fill it with hidden scripted runs: each track dry and in heavy rain, Time Trial, a replay, the
+  menus;
+- build at most two variants at a time during play (`start_workers()`, `rsx_vk.cpp:1030`, starts hardware threads - 2 of
+  them: too many on a Deck in a race);
+- have the switch `F1CE_VK_SPEC=0`, and `=2` to alternate generic and specialised frames for the picture check.
+
+**Cost.** Build time per variant with RADV: 45 ms on one 5600G thread (generic 63 ms), ~70 ms on a Deck core (estimate).
+The 171 of one race take 2-3 s on the Deck's loading screen, once. Windows AMD: 260-480 ms each when cold and busy, 0.2
+ms from the driver's cache.
+
+**Measured.** GPU 8.2 -> 6.5 ms per frame, main pass 5.1 -> 3.5; the motion blur pass 1.10 -> 0.74.
+
+**Verify.** `F1CE_VK_SPEC=2` with `F1CE_DUMP_FRAMES`, `spec_diff.py` on the frames (mean difference near 0, mean
+absolute difference not above that of two generic runs); 30 fps run through the menus, a race, a replay, the trophy
+room; FW18 Time Trial for dark tones ([[f1ce-fw18-black-tyres]]). Watch the log for `rsx flip slow`: two early runs of
+this prototype had stalls inside `flip()` (755 + 1344 ms; 231 + 378 ms; `logs/stall_spec3.log` and `stall_spec2.log` in
+the prototype folder). The cause was not found and ~25 later runs were clean. The pipeline cache save was checked and is
+not it.
+
+### P2. Vulkan: resolve only what was drawn since the last resolve
+
+**Why.** `resolve_ms()` (`rsx_vk.cpp:596`) resolves colour and depth of the 4x target whenever either is read. A race
+frame has four such points: after the opaque scene both are needed; the two motion blur passes then read only the depth,
+which nobody has written since; the last one, before the post chain, is needed. On the Deck one 4x colour + depth
+resolve reads ~37 MB and "between passes" is 3.2 ms per frame. The 2026-12-10 study ([[f1ce-msaa-resolves]]) split
+colour and depth but did not look at whether the depth had been written, so it found nothing. `logs/frame_trace.log` in
+the prototype folder lists every pass of one frame.
+
+**What.** Track the two halves separately.
+
+```cpp
+// Img:      u64 wseq = 0;                       depth images: g_write_seq of the last draw or clear that wrote them
+// Surface:  bool ms_dc = false, ms_dd = false;  colour / depth drawn since they were resolved
+//           u32 ms_depth_in = 0; u64 ms_depth_seq = 0;   the image that holds the last depth resolve, and g_write_seq then
+bool resolve_ms(Surface& s, u32 want = 3) {      // 1: the colour is about to be read, 2: the depth
+    if (!s.ms_color || !s.ms_dirty) return false;
+    const bool rc = s.ms_dc;
+    const bool rd = s.attached_depth && (s.ms_dd || s.ms_depth_in != s.attached_depth->id || s.attached_depth->wseq > s.ms_depth_seq);
+    if (!(((want & 1) && rc) || ((want & 2) && rd))) return false;
+    // ... as today, with: ri.colorAttachmentCount = rc ? 1 : 0; if (rd) ri.pDepthAttachment = &d;
+    if (rc) s.ms_dc = false;
+    if (rd) { s.ms_dd = false; s.ms_depth_in = s.attached_depth->id; s.ms_depth_seq = g_write_seq; }
+    s.ms_dirty = s.ms_dc || s.ms_dd;
+    return true;
+}
+```
+
+- `resolve_for(tex)` (`:627`) passes `want` = 1 when `tex` is the surface's colour, 2 when it is its depth.
+- `draw()` (`:2249`), when `ms_active`: `ms_dirty = true`; `ms_dc = true` if `reg(0x0324)` (colour mask); `ms_dd = true`
+  if `(reg(0x0A74) & 1) && (reg(0x0A70) & 1)` (depth test and depth write). `clear()` (`:2257`): `mask & 0xF0` ->
+  `ms_dc`, `mask & 3` -> `ms_dd`.
+- Where `g_cur_depth->write_seq` is set (`:2251`, `:2296`) also set `g_cur_depth->tex->wseq`. This is the guard for
+  another target drawing into the same depth image. It never fired in the tests; keep it.
+- The places that reset `ms_active` / `ms_dirty` (`drop_rescaled_targets` `:1599`, `drop_msaa_images` `:1646`, twice
+  there) reset all new fields.
+
+**Measured.** 4 -> 2.0 resolves per frame, "between passes" 0.9-1.1 -> 0.6 ms, GPU 6.48 -> 6.14 ms. Deck estimate: -1.2
+ms.
+**Verify.** Frames with and without it alternating (as P1), MSAA 2x and 4x, the MSAA switch in the game, heavy rain.
+Switch: `F1CE_VK_SPLIT_RESOLVE=0`.
+
+### P3. Rain droplets: 30 steps per second, then a native version
+
+**Why.** In the rain the game starts the SPURS task `SpuRainDroplet` (ELF 0x100C3580) once per rendered frame: a scalar
+simulation of the drops on the glass on a 512x286 grid, 6 million SPU instructions, 3.5-4.7 ms per run at 8 CPUs and
+6-7.5 ms at 4. It is the only heavy SPU program without a native version. In 60 fps mode it also runs too often: the
+movement step is hard-coded to 1/30 s (constant 0x3D088888 at LS 0x3F20 and 0x4020) and new drops are added per call, so
+**in 60 fps mode the drops move twice as fast as in the original and twice as many are added per second.** Running it 30
+times a second restores the original look and halves the cost.
+
+**What, step 1.** Hook the function that starts it (0x64F3F0: waits for the last run, flips the buffer index, writes the
+parameters, adds drops, starts the task). Skipped frames show the last droplet texture again.
+
+```cpp
+// tools/recomp.py HOOKS:   0x64F3F0: "rain_droplet_hook",   # hle_gfxopts.cpp      then: python tools/recomp.py
+extern u32 g_ticks_per_frame_ea;               // loader.cpp: 0 in the original 30 fps mode
+bool rain_droplet_hook(PPUContext&) {          // true = skip this frame's step
+    static const bool on = !(getenv("F1CE_RAIN_30HZ") && atoi(getenv("F1CE_RAIN_30HZ")) == 0);
+    if (!on || !g_ticks_per_frame_ea) return false;   // 30 fps mode: a step per frame, as the game does
+    static u32 owed = 0;
+    owed += ld32(g_ticks_per_frame_ea);        // 59.94 Hz game ticks this frame covers: 1 or 2 (pace_ticks)
+    if (owed < 2) return true;
+    owed = std::min(owed - 2, 1u);
+    return false;
+}
+```
+
+   The prototype simply skipped every second call; counting ticks also keeps 30 steps per second when the frame rate
+   drops. The task's parameters need no change: word 0 is a speed, word 1 only the random seed, words 2 and 3 the buffer
+   indices. ONLINE.BIN has its own copy of the function (its hooks: `recomp.py:1033`); find it by its code, or leave
+   online as it is.
+
+**What, step 2.** A native program for the task, first as generated code: an `Image` in `tools/spu_native_fn.py` like
+`TC` (`:97`), code LS 0x3000-0x6760, entry 0x3010, main 0x5A30. Hot parts: the row loop 0x3E78-0x429C (it skips empty
+cells one by one at 0x3E78-0x3EB4), the merge search 0x4040-0x4250, row conversion 0x3240, random numbers 0x63D0.
+`raintask.txt` in the prototype folder is the disassembly. A hand-written loop that skips empty cells eight at a time
+should get below 1 ms per run (estimate). State: 288 rows of 0xE00 bytes in main memory. Compare the state and both
+textures with the SPU program for a few thousand runs.
+
+**Measured (step 1, 4 CPUs, heavy rain, on top of the other steps).** 49.5 -> 53.4 fps, p99 34.4 -> 29.0 ms, CPU -5 ms
+per frame.
+**Verify.** Heavy rain in 30 fps mode (unchanged) and 60 fps mode. Ask the user for one look at the drops in 60 fps
+mode, since their speed changes on purpose.
+
+### P4. SPU workers: scheduler wake-ups and job grabs
+
+Two parts, both in the way SPU workers find work.
+
+**Why, wake-ups.** The game stores ready counts 14,750 times a second, but workers have only ~2,400 workload runs to
+start. Every store wakes all idle workers (`line_written` on the ready-count line), and each of them takes the scheduler
+lock `g_sp.m` in `spu_worker()` (`hle_spurs.cpp:367`), finds nothing and spins again.
+**Why, grabs.** `geom_hle_run()` (`hle_geom.cpp:1185`) takes one queue entry per atomic update, skip entries included:
+~130,000 jobs per second, 5-6 GETLLARs per job, all workers fighting for one cache line.
+
+**What, scheduler.** An event count of its own instead of waiting on the guest line:
+
+```cpp
+std::atomic<u32> g_work_seq; std::atomic<int> g_sleepers, g_spinners;
+// futex_wake(address, n): new in core.cpp next to futex_wake_all; Linux FUTEX_WAKE n, Windows n x WakeByAddressSingle
+void wake_workers(u32 n) {                     // after the new ready count is visible (seq_cst fence before)
+    if (!n) return;
+    g_work_seq.fetch_add(1);
+    n -= std::min<u32>(n, std::max(0, g_spinners.load()));
+    futex_wake(&g_work_seq, std::min<u32>(n, std::max(0, g_sleepers.load())));
+}
+// a worker that finds nothing: at most one spins (30 us, looking with work_visible()), then
+g_sleepers.fetch_add(1);
+const u32 seq = g_work_seq.load();
+if (!work_visible()) futex_wait(&g_work_seq, seq, timeout_ms);
+g_sleepers.fetch_sub(1);
+```
+
+- `work_visible()` looks at the 16 ready bytes and the workloads' `running` counts without the lock, with the same three
+  rules as the scheduler (a workload that never ran: a bit mask set in `cellSpursAddWorkload`). Only when it says yes
+  does a worker take `g_sp.m` and choose as today. The choice itself does not change; rule 2 still needs ready > 0
+  ([[f1ce-joblist-race-freeze]]).
+- `cellSpursReadyCountStore` (`hle_spurs.cpp:716`) wakes min(ready, max_contention) - running workers, and only when the
+  count rose. PUTLLC and PUTLLUC on that line (`spu.cpp:741`, `:762`) compare the 16 bytes before and after and do the
+  same.
+- The 200 us pause after 16 short runs does not apply to the geometry queues.
+- **New, not in the prototype (power).** Sleeping workers still wake every 1 ms, 3,000-4,500 times a second. Only rule 2
+  (join after 1 ms) needs a clock. Let one sleeper be the watcher with a 1 ms time-out while a workload runs with ready
+  > 0 and running < max_contention; the others sleep 100 ms. Then a worker that picks a workload must pass the wake-up
+  on: wake one more sleeper when work is still visible, or when a rule 2 case has no watcher. Without this two producers
+  can count on the same spinner and the second workload waits for a time-out.
+
+**What, grabs.** `grab_batch()` takes up to 4 jobs in one atomic update: walk the entries from the head; kind 1 = job,
+take it; 3 = skip entry, pass; 0 = stop; anything else = wait entry, pass only when its counter halfword is 0. Store the
+new head and top. The worker's halfword names its oldest unfinished job, as the job manager keeps it. Retry the whole
+walk when the PUTLLC fails. For a job with counters, move the halfword to the next job held (or release it) before the
+counters are decremented. Prefetch the descriptors of the batch and the next job's data, read the clock twice per batch,
+ask `yield` only at the end of a batch. At most 5 x 4 = 20 jobs are open, the in-order window is 95.
+
+- **New, not in the prototype (safety).** After the queue looked empty, today's code and the prototype set ready to 0
+  and grab again. That second look may only peek: if there is an entry, restore ready and loop. Taking entries there can
+  run into the next frame's list while main still builds it, the freeze of 2026-11-07.
+
+**Measured.** CPU 64.5 -> 57.1 ms per frame, SPU workers 37.7 -> 31.2. Wake-ups ~1,050 per second. Grabs 0.26 -> 0.01
+cores, 4 jobs and 8-9 entries per update, PUTLLCs 710,000 -> 238,000 per second.
+**Verify.** 150 s races at 30 and 60 fps, `F1CE_CPUS=4` and 8, heavy rain, Time Trial load, the pause toggle at
+Interlagos every 3 s (recipe in [[f1ce-joblist-race-freeze]]), pit stop, menus <-> race ten times. No `long run` /
+watchdog lines, no frame over 300 ms after the start. Switches: `F1CE_SPURS_WAKE=0`, `F1CE_GEOM_BATCH=1`.
+
+### P5. Covered geometry pieces straight from guest memory
+
+**Why.** 98.4% of the geometry jobs have one fixed shape (`GEOMETRY_JOB.md`, "Native job"). Today their data goes from
+guest memory through a gather list into a local store, is transformed and culled natively (`geom_nj_kept`,
+`geom_native_job.cpp:55`), and the rest of the job's program then runs in the local store to write the result. All a
+piece leaves in main memory is index data, one command block and its completion record. Those can be computed from guest
+memory directly.
+
+**What.** In `Pool::run_job()` (`hle_geom.cpp:780`), before anything else: recognise the job, run the kernel, write the
+result. Anything unexpected goes down today's path. Reference: `3_C2_direct_pieces.patch` (the new file
+`runtime/geom_direct.cpp` is added to `CMakeLists.txt`).
+
+*Recognise.* Queue entry word 0 = 0x00300001, and a descriptor of these 12 words:
+
+    00000200 103C0100 00000220 58200100 3B00A400 100A1280 [w6] [list] 00000600 00000003 00000A00 00000000
+
+where `w6 & 0x1FFFF` = 0x0C420 (bit 17 is free) and `(w6 >> 18) * 2` = number of list entries (6-16). The list (at
+`list & ~15`) holds `size, address` pairs that lie back to back in the job's set-1 buffer; sizes and addresses are
+multiples of 16, entries of size 0 are skipped, the first three are 0x100 (commands), 0x30 (parameters), 0x70
+(constants). Walk the command stream (big-endian halfwords from the second one on, op in the high byte, lengths as in
+`hle_geom.cpp`'s `shape_count`) and accept only ops 4 6 8 9 12 14 [15] 30 35 37 0: op 6 = vertex count, op 9 = position
+offset (mask must be 1), op 12 = triangle offset and count (<= 5000), op 14 = constants, op 15 = matrix (missing in
+~36%). Operands are offsets into set 1: map them to guest addresses; a range that crosses list entries must be
+contiguous in guest memory.
+
+*Kernel.* Same operations in the same order as `geom_nj_kept`, so the result is the same bit for bit. Faster because:
+positions are read 8 at a time straight from the big-endian float3 data; the SPU's saturation steps are left out in a
+first pass (valid when every |x|, |y| stays below 1e15, else the exact pass runs); the near-plane test is skipped when
+no vertex is near; the cull is 8 wide and kept triangles are written branch-free. Flush-to-zero must be on, as it is in
+the worker. 1.94 -> 1.28 us per job.
+
+*Result.* Parameter block (big-endian words): +16 ring line, +20 offset base, +24 in-order line `B`, +28 kick value, +32
+address and +36 size of the command block (0x30-0x80), +40 / +44 zero.
+1. Ring space: `6 * round_up(kept, 8)` bytes rounded up to 128, taken under `atomic_lock(line)` with `line_written`. No
+   room: return to today's path before anything was written.
+2. Copy the kept indices, then write the command block: SET_INDEX_ARRAY (0x0008181C), begin (0x00041808, 5),
+   DRAW_INDEX_ARRAY chunks of up to 256 with the first one aligned, end, zeros to the block's end. A piece with nothing
+   kept gets zeros only.
+3. Completion, the same protocol as `complete()` in `geom_op0.cpp`. Six records at B + 128 + 16 * SPU say which jobs are
+   done: word 0 = base index, bytes 4-15 = a mask of the 96 jobs from there, first job in the top bit. Merge all six
+   (highest base, masks shifted to it, whole done bytes move the base on), add this job, and write the result only to
+   this SPU's record. Then:
+   - next in order and the line is free (+0 = 0): under `atomic_lock(B)` take the line (+0 = -1) and read kick address
+     (+32), list end (+48) and final value (+52); write the record; store the kick value, or the final value for the
+     list's last job (`st32`, then `guest_written`); under the lock set +16 = index, then +0 = 0;
+   - otherwise, less than 64 past the last kick (+16) and not the list's last job: write only the record, a later job
+     kicks;
+   - otherwise it has to wait: see 4. Nothing has been written yet.
+4. Park a waiting completion in a small queue of this worker, oldest first, and try again after each job. Flush the
+   queue completely before a job that takes today's path, before `leave()`, before yielding, and when no job is left.
+   While something is parked the worker's halfword names the oldest parked job.
+
+**Measured.** With P4: CPU 57.1 -> 47.6 ms per frame, SPU workers 31.2 -> 22.6. Geometry 1.26 -> 0.46 cores at
+126,000-129,000 jobs/s. Per 5 s ~600,000 direct, 8,000-13,000 not covered, 17,000-99,000 parked. Parking alone saves ~2
+ms of waiting per frame.
+**The real version must also:** keep today's path for the compat build (no AVX2 / FMA); keep a verify mode
+(`F1CE_GEOM_DIRECT=2`: today's path runs for real, its puts are compared with the direct result) next to `=0`; move the
+layout above into `GEOMETRY_JOB.md`.
+**Verify.** Verify mode on three tracks, dry and rain, 30 and 60 fps: 0 different. The offline kernel test
+(`kernel/build.sh`). Then the P4 runs.
+
+**Later in the same place.** (a) A cheap reject before the kernel, from a cached bounding box per piece plus normal
+cone: catches 568 of the 711 empty pieces and ~20% of the triangles. (b) Write little-endian indices with their known
+vertex range into a buffer the renderer uses directly: saves the conversion in `convert_indices()` (3.5% of the render
+thread).
+
+### P6. Write tracking instead of hashing
+
+Replaces W15. **Why.** The renderer finds changed vertex, index and texture memory by hashing it every frame: 9.8 MB of
+vertex and 1.4 MB of texture data per frame, 1.5 ms of the render thread on the PC. Large regions are only sampled,
+which has missed changes before ([[f1ce-ui-flash-sparse-check]]).
+
+**What.** Let the MMU report writes. A version number per 4 KB guest page (`std::atomic<u32> ver[1 << 20]`): odd =
+watched, the page is read-only; even = open.
+- `arm(ea, n)`: under a spin lock, version + 1 and read-only for each page that is open; the caller hashes the region
+  afterwards and keeps `watch = sum(ea, n)`. Refuse regions with a page that has faulted 4 times.
+- `sum(ea, n)`: 0 when a page is not watched, else the sum of the versions. `watch != 0 && watch == sum(...)` = nothing
+  was stored since that hash.
+- `on_fault(ea)`, first thing in the fault handler (Windows `core.cpp:715`) for write faults inside guest memory:
+  version 0 -> a real fault, go on as today; even -> another thread opened the page, retry; odd -> version + 1, then
+  make the page writable, retry.
+- `open(ea, n)` before a system call writes into guest memory: the kernel does not fault, it returns an error.
+- Used by the vertex regions (`setup_attrs_gpu`, `rsx_draw_shared.inl:137`), index regions (`gather_indices`, `:321`)
+  and `upload_texture` (`rsx_vk.cpp:1368`; the same in `rsx_gl.cpp`). Armed after 120 unchanged frames, at most 64
+  regions per frame, a refused region asks again after 600 frames, `watch = 0` when a region is loaded again. Not for
+  fragment programs: w0 rewrites them all the time.
+
+**The real version must also:**
+- find **every** place where the host writes guest memory through a system call. The prototype covers `fs.cpp:160` only.
+  Check `hle_net.cpp` (recv), save data, `ReadFile` / `fread` / `read` into `gmem()`, and SDL or decoder calls that get
+  a guest pointer. A missed one shows as a failed read;
+- do the same in the Linux handler (`core.cpp:730`): address from `si_addr`, write bit = bit 1 of
+  `uc_mcontext.gregs[REG_ERR]`. A protection change splits the memory mapping: count the areas against
+  `vm.max_map_count` and treat ENOMEM as a refusal. If arming costs too much on the Deck, lower the 64 per frame;
+- keep the check mode (`F1CE_WRITE_TRACK=2`: every "unchanged" answer is confirmed with a full hash) and the switch
+  `=0`.
+
+**Measured.** CPU 47.6 -> 45.0 ms per frame, render thread 9.8 -> 8.3. Hashed data 11.2 -> 2.4 MB per frame.
+~1,200-1,350 faults in a whole run (9-28 per 5 s while racing), ~28,500 pages watched.
+**Verify.** Check mode over a dry and a rain race, a track change, replay, livery change, the save dialog: 0 wrong.
+Loading times unchanged.
+
+### P7. A physical core for the render thread on Linux
+
+**Why.** `place_thread()` (`core.cpp:1076`) does nothing on Linux and needs 12 logical processors on Windows. On the
+Deck the 5 SPU workers share cores with the render thread, whose SMT sibling is then busy. **Measured** on the PC with 8
+logical CPUs (affinity set from outside, code of main): render thread 10.9 -> 9.3 ms per frame. p99 did not improve in
+that single run (18.6 against 17.5 ms), so this needs the Deck to decide, and P4-P6 first: they cut the SPU work from ~3
+cores to ~2, which then fits on three.
+
+**What.** Linux: read `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`; with at least 4 physical cores keep
+the SPU workers, the pipeline threads and the SPURS task threads off one core (`sched_setaffinity` with the thread id).
+Leave the render thread itself free: when it was pinned hard on Windows it sometimes did not run for 10-30 ms (comment
+above `place_thread`). Variant to compare: main on that core's second logical processor. Respect a mask that is already
+set (`F1CE_CPUS`, a user's `taskset`). Same for Windows with 8 logical processors. `F1CE_PIN=0` turns it off.
+**Verify.** Deck, three alternating pairs: render thread ms, p99, W.
+
+### P8. w0 and the audio jobs without the job manager
+
+**Why.** After P4-P6 the SPU workers need ~23 ms per PC frame: geometry 37%, w0's jobs 18%, **the job manager 15%**,
+audio jobs (0x100A0880) 9%, other SPU code 9%, the worker loop 9%. The job manager (policy module, `spu_pm.cpp` and its
+generated code) only serves w0 and the audio workloads by now: 3.5 ms per frame, 4.4 in heavy rain.
+**What.** Do for these queues what `hle_geom.cpp` did for w1 / w2: the worker takes the job itself (P4's grab), copies
+its inputs into a private local store, runs the job's generated code and writes the outputs. What a job gets from the
+job manager is listed in `GEOMETRY_JOB.md` ("Without the policy module") and `spu_pm.cpp`. New compared with geometry:
+outputs written back by the manager after the job (its output modes), and the next job's inputs loaded while one runs.
+Start with the audio jobs (small, one shape), then w0. Keep the "taken jobs" list that main's waits check
+([[f1ce-joblist-race-freeze]]).
+**Expected.** -2.5 to -3 ms per PC frame (estimate). **Verify.** As P4, plus sound: engines, commentary, music, pit
+radio.
+
+### P9. Skinned pieces straight from guest memory
+
+~30 jobs per frame (drivers, crew, ops 9[3] / 9[7] 23 24 32 40) take 65-106 us each: 2.2 ms per PC frame, more in a pit
+stop. They have native handlers that work in the local store (`geom_skin_job.cpp`, formats in `GEOMETRY_JOB.md`,
+"Skinned pieces"). Use P5's reader and completion with an 8-wide skinning loop. Expected -1.5 ms (estimate). Check with
+the existing run-twice harness (`F1CE_GEOM_NJ=2`).
+
+### P10. SPURS task start (was W14)
+
+`run_task()` (`hle_spurs.cpp:921`) compares the whole 256 KB local store with the task's image before each run: 512 KB
+of memory traffic, measured now at **42-60 us** (not the 18-21 us of W14), 540-770 starts per second; the race start
+runs ~900 TerrainCollider tasks in two frames. Keep per ELF a map of the 128-byte lines that were ever found changed. At
+a start restore those, and compare one eighth of the rest in turn; a changed line found there joins the map and is
+logged. First run with the full compare at every start and count lines outside the map: only when that stays 0 after the
+first 100 starts, over several tracks, may the partial compare become the default. Expected -0.3 to -0.6 ms per frame
+and ~10 ms of the race-start hitch (estimate).
+
+### P11. Lookups in `draw()`
+
+After P6 the render thread is busy 8.2 ms per PC frame: 27% own code of `draw()`, 38% driver and system. In `draw()` the
+time goes to cache misses: the `g_raw_lookup` slot (7%), the `RawRegion` node behind it (7%), `g_fp_memo` (6.5%), the
+comparison `last_fc != fp_consts` (4%, float by float: use `memcmp`), the chains of `g_raw_regions` (5-6%). Put the
+fields a draw needs (key, hash, watch, offset, first, count, checked frame) into one 64-byte entry of a flat table
+instead of map nodes, and prefetch the next draw's entries. The parse thread is idle ~80% of the time and sees each
+draw's registers first, so it can work out keys and prefetch. Remove the allocations per frame (`operator new` 2.4%).
+Expected -0.6 to -1 ms (estimate). Do it after P6, which changes the same structures.
+
+### P12. The slow frames that remain
+
+In order of what a player notices:
+1. **Race start:** one frame of ~125 ms at 4 CPUs (Deck 235-243 ms today) and one of ~50 ms. Parts: the TerrainCollider
+   burst (P10) and main's own physics (~40%, fns 0x115A24, 0x11D66C, 0x11C150). W6 (floating-point registers as locals)
+   and W7 (no `g_base` reload) in part 2 aim at exactly this code; they do not raise the average.
+2. **Pipelines built during play:** P1's `variants.bin`.
+3. **Work on the render thread that belongs elsewhere:** `log_msg()` (`core.cpp:62`) writes its line on the calling
+   thread. A disk hiccup there is a slow frame. Queue the lines and write them from one low-priority thread; flush on a
+   fault and at exit. The whole pipeline cache file is written again every 600 frames after a new pipeline (`flip()`,
+   `rsx_vk.cpp:3556`): once a minute at most, and at exit, is enough. It only ever grows: 57 MB for the user, 22 MB on
+   the Deck, 415 MB in `dbg/perf_cache`.
+4. **Loading and grid frames** of 70-90 ms: not during play, leave them.
+
+### P13. Leaner Vulkan frame (ideas, not measured)
+
+- Presenting at 1280x800 copies the frame to `g_present_img` and then draws it with a gamma function (`present_pass()`,
+  `rsx_vk.cpp:2705`). When no mip level is needed, sample the surface directly and leave the `pow` out at gamma 1.
+- Clears use `vkCmdClearAttachments` inside a pass that loads the old content. A full clear at the start of a pass could
+  be `LOAD_OP_CLEAR`.
+- The main target is drawn in ~11 passes per frame. ~7 of the breaks are target changes, ~3 of them pairs of small
+  shadow passes (04FA4C00, 05124D00) that could be recorded before the main pass. Expect little: W10 showed that a break
+  costs its resolve, not its barrier.
+- Huge pages for guest memory would cut TLB misses for every thread. They conflict with P6 (4 KB protection): only for
+  ranges P6 does not watch, and only if SteamOS allows them (`/sys/kernel/mm/transparent_hugepage/enabled`).
+
+### P14. Later or optional
+
+- **Vertex formats as specialization constants** (`8_E_vertex_formats.patch`): a third of the instructions and 1.29 x
+  the throughput in RADV, but on the PC only -0.07 ms of GPU time and 384-437 variants instead of 171-177. Decide with a
+  Deck run after P1.
+- 16-bit floats for the RSX's half registers (`f16`), measured first with the RADV tool.
+- No CPU cull, GPU culls instead: with today's switches (`F1CE_GEOM_NJ=0 F1CE_SPU_NOCULL=1` against `F1CE_GEOM_NJ=0`)
+  CPU -4.6 ms, GPU +0.3 ms on the PC. P5 already saves more than that on the CPU side.
+- Two render threads (translate, record): lower latency, not less CPU. PGO / LTO builds: dropped for releases by the
+  user.
+
+## 7. Order of work and Deck tests
+
+1. P0, P2, P3 step 1, P1 -> **Deck test 1**: GPU ms, Mcycles, W; heavy rain.
+2. P4, P5 -> **Deck test 2**: fps, p99, SPU ms.
+3. P6, P7 -> **Deck test 3**: all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
+   and ask the user whether to go on.
+4. P3 step 2, P8, P9, P10, P11 in the order the Deck profile suggests (heavy rain needs them most), then P12-P14.
+
+One AppImage per test (`linux/build_from_windows.sh`, `COMPAT=0` leaves the no-AVX2 build out) with the switches for the
+A/B, as in `out/deck_bench_w12w11/DECK_BENCH_COMMANDS.txt`; warm-up run first, new shader text means a new shader cache.
+The user runs it on the charger without a TDP limit; give the commands as one block to paste.
+
+**Missing baselines.** The Deck was never measured in heavy rain or in 30 fps mode with these tools. The AppImage of the
+last test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only
+warms up the rain shaders):
+
+    cd ~/deck_bench_w12w11
+    export EXE=$PWD/app/squashfs-root/usr/bin/f1ce
+    sh tools/deck_bench.sh p3_warm   F1CE_60FPS=1 F1CE_MSAA=4 F1CE_QR_WEATHER=heavyrain
+    sh tools/deck_bench.sh p3_dry    F1CE_60FPS=1 F1CE_MSAA=4
+    sh tools/deck_bench.sh p3_rain   F1CE_60FPS=1 F1CE_MSAA=4 F1CE_QR_WEATHER=heavyrain
+    sh tools/deck_bench.sh p3_30dry  F1CE_MSAA=4
+    sh tools/deck_bench.sh p3_30rain F1CE_MSAA=4 F1CE_QR_WEATHER=heavyrain
+    PERF=1 sh tools/deck_bench.sh p3_perf F1CE_60FPS=1 F1CE_MSAA=4
+    tar --exclude='*/ps3_data' -czf ~/deck_p3_base.tar.gz dbg/deck_p3_*
+
+(`PERF=1` needs the `perf` tool on the Deck; skip that line if it is missing.)
+
+**Tools that would help, if the user wants to install them:** the Vulkan SDK (validation layers, `F1CE_VK_VALIDATION=1`)
+for P1 and P2; Radeon GPU Profiler for the GPU items.
+
+## 8. Do not retry
+
+Measured in this phase, no gain or worse: 3 SPU workers instead of 5 (+4.7 ms CPU, p99 +1 ms; 4 were no better either,
+2026-12-20); cube faces split over frames (`F1CE_CUBE_HZ=half`: p99 17.5 -> 22.7 ms, GPU +0.6 ms); a longer or shorter
+idle spin; the scheduler change without the batched grabs (only -1.6 ms); skipping the checks of fragment program memory
+(wrong programs); splitting the resolves without looking at depth writes; a cull with AVX2 gathers or a scalar
+branch-free one; leaving only positions and indices uncopied while the rest of the job still runs in the local store. A
+40 or 45 fps cap gives uneven ticks (judder).
+
+From earlier phases: any change of the shadow rate (forbidden); w0 scheduling, priority or rule 2 tricks; a parser that
+blocks without a spin (-5% at 4 CPUs); a thread pool of its own for geometry; the native job command loop alone; SPU AOT
+self-loops and leaf inlining; `F1CE_LLAR_BLOCK`; the fragment program hash memo alone; attribute group dedup; W9 image
+layouts; W10 narrow barriers; W11 hardware sRGB (user's decision); a native audio rewrite (only ~0.23 cores in it).
+
+# Part 2: phases 1 and 2, the record (W1-W15, 2026-12-20/21)
+
+Kept for its measurements and for what was tried. The rules, the "do not retry" list and the measurement protocol moved
+to part 1. Line numbers are those of the commits of that time. The Windows percentiles contain the thread report's slow
+frame (P0).
+
+| item | state |
+|---|---|
+| W1 scene submitted without waiting for the swapchain, W2 submits at pass breaks | done, eca843c |
+| W3 reports without blocking the render thread | not done; after W1 and W2 few waits are left |
+| W4 OpenGL pacing | not done |
+| W5 ABI-aware calls in the recompiler | done, 12a59ae |
+| W6 FPRs as locals, W7 no `g_base` reload | not done; only for the race-start frame, see P12 |
+| W8 attachment layouts for the MSAA images, W13 `usbd` polling | done, 2c6b2f7; W8's optional resolve split is P2 |
+| W9 image layouts, W10 narrow barriers | no gain, reverted |
+| W11 hardware sRGB | measured, declined by the user |
+| W12 vertex fetch | done, fc02a65 |
+| W14 SPURS task start | now P10 |
+| W15 hashing on the parse thread | replaced by P6 |
+
+## The complaint and the first finding (2026-12-20)
 
 **The user's complaint:** the game does not hold 60 fps on the Steam Deck or older PCs the way PS3-era games on Steam
 do, and frame pacing is poor, worst at the race start: the 99th-percentile frame rate drops below 50 fps even on the
@@ -20,26 +693,7 @@ recompiler still writes back and reloads ~46 guest registers around every guest 
 image in `VK_IMAGE_LAYOUT_GENERAL` (which costs compression on AMD: on this PC the main pass is slower with MSAA off
 than with 4x MSAA), and a few threads poll.
 
-## Standing rules (from the user, see MEMORY.md)
-
-- Correctness and gameplay checks in the original 30 fps mode (`F1CE_60FPS` unset). Performance benchmarks may run in
-  60 fps mode. Every perf change also gets a heavy-rain run (`F1CE_QR_WEATHER=heavyrain`).
-- Never change the shadow update rate; only the cost per shadow pass ([[f1ce-shadow-frequency]]).
-- Test runs are hidden and muted (`F1CE_HIDDEN=1`, `SDL_AUDIO_DRIVER=dummy`; the scripts do it). Window captures only,
-  never full-screen screenshots. Do not ask the user to drive test sessions: make scenes reachable by script.
-- Compare in alternating pairs (A B A B A B); single runs vary a lot (four identical baselines below: p99 19.3-21.7 ms).
-- Build in `build-win` only (`cmake --build build-win --target f1ce`). Recompiler changes: `python tools/recomp.py`
-  (and `python tools/recomp.py online` for f1ce_online). The compat (`build-compat`) and Linux builds must be rebuilt
-  after recompiler or `ppu_runtime.h` changes; PGO profiles go stale.
-- Commit or push only when the user asks. Send a Telegram status (skill telegram-saved-messages) before ending a long
-  turn. Clean up your own `dbg/` run folders once their numbers are recorded; never delete `dbg/menu/ps3_data`.
-- Navigation: the Graphify graph of the repo is in `graphify-out/` (repo root; CLI in
-  `C:\Users\user\AppData\Roaming\uv\tools\graphifyy\Scripts\graphify.exe`). `graphify outline <file>`,
-  `graphify callers <name>` or `<file>:<name>`, `graphify query "<question>"`. Example: `graphify callers
-  recomp/runtime/rsx_vk.cpp:submit` shows that only `flip()`, `progress_bar()`, the debug readback and `wait_serial()`
-  ever submit.
-
-## Tools added for this work (test harness only)
+## Tools added in phase 1 (test harness only)
 
 - `tools/perf_bench.sh <name> [VAR=value ...]`: the user's everyday settings (Vulkan 1920x1080, default 4x MSAA, 60 fps
   mode, 2007 season pack, San Marino Quick Race started from boot, AI driving), hidden and muted, 70 s after the race
@@ -74,11 +728,7 @@ Per frame at the user's settings (dry): renderer thread ~9 ms (draw calls 6.6-7.
 breaks, post targets 02190000 / 02550000 ~1.7 ms. Race-start physics hitch: one frame of 78-87 ms (the 93-117 ms frames
 ~10 s earlier are the scene load). The parse thread's 0.18 cores include its idle spin.
 
-## Work plan, in order
-
-Each item: why (evidence), where, what to do, how to verify, expected gain, risks. Do W1 first and measure: it is the
-user's actual complaint and the evidence is strongest. W5-W7 are the largest CPU items for older PCs and the Deck;
-W8-W9 the largest GPU items for the Deck.
+## Items
 
 ### W1. Vulkan: the frame's GPU work must not wait for the swapchain image (highest priority)
 
@@ -117,7 +767,7 @@ larger on slower GPUs and on the 4-CPU proxy (8.1 s of report waits per 10 s in 
 
 **Risks.** Low-medium: semaphore and serial bookkeeping, swapchain recreation, the overlay upload.
 
-**Done 2026-12-20 (uncommitted, `flip()` only).** The scene is submitted with `submit()` (no wait); the present work is
+**Done 2026-12-20 (eca843c, `flip()` only).** The scene is submitted with `submit()` (no wait); the present work is
 recorded into the next slot (which `submit()` opens anyway) and submitted with the acquire wait, so two serials per frame
 come for free and every serial user stays as it was; a `memory_barrier` ends the present recording (step 3). `SLOTS`
 unchanged (present slots hold no queries). A/B against `build-base/f1ce_eaafcdd.exe`, 3 dry + 2 rain pairs:
@@ -149,7 +799,7 @@ per frame unchanged, the 4-CPU proxy (alternating rounds).
 **Expected.** Report waits near zero (the `F1CE_ZPASS_PRECISE=0` run is the bound: p99 17.8 ms, 1% low 56) with exact
 reports; lower latency; better 4-CPU pacing.
 
-**Done 2026-12-20 (uncommitted, rsx_vk.cpp).** Not in `end_pass()`: some of its callers run inside a draw's setup
+**Done 2026-12-20 (eca843c, rsx_vk.cpp).** Not in `end_pass()`: some of its callers run inside a draw's setup
 (`sampled()`), and `draw()` marks ring segments and heap reads with `g_serial` before `begin_pass`. Instead
 `submit_at_pass_break(target)` runs right after `bind_target()` in `draw()` / `clear()` and submits only when the pass would
 end anyway (`pass_is()` false). Rules as planned (report + 64 draws, or 500 draws, at most 4); `F1CE_VK_MIDFRAME=n` caps
@@ -186,8 +836,9 @@ OpenGL has the same chain: `zpass_service` -> `zpass_resolve(true, want)` blocks
 (`rsx_gl.cpp:2923`), and `host::gl_swap()` (`:3364`) blocks in SwapBuffers with vsync. Try `glFlush()` after a
 GET_REPORT when enough draws were issued since the last flush. OpenGL pacing cannot be measured hidden (a hidden GL
 window blocks SwapBuffers ~29 ms, [[f1ce-gl-renderer-costs]]): ask the user before running a visible window.
-**Ask the user** whether Vulkan should become the default renderer on Windows (cheaper per draw: 3.9 vs 5.0 ms per 1000
-draws on the render thread; explicit submission; race start 55 vs 44 fps on 2026-11-17), with OpenGL as fallback.
+**Ask the user** (answered: no) whether Vulkan should become the default renderer on Windows (cheaper per draw: 3.9 vs
+5.0 ms per 1000 draws on the render thread; explicit submission; race start 55 vs 44 fps on 2026-11-17), with OpenGL as
+fallback.
 
 ### W5. PPU recompiler: ABI-aware call boundaries (largest CPU item)
 
@@ -233,7 +884,7 @@ thread ms/frame at the 60 fps cap (`ppu main` cores x 16.7), 4-CPU fps in altern
 the main thread's own physics, fns 0x115A24 / 0x11D66C / 0x11C150). **Risk:** medium-high, contained by the verifier
 and the generation flag.
 
-**Done 2026-12-20 (uncommitted, tools/recomp.py; `F1CE_RECOMP_ABI=0` = the old output, verified byte-identical).**
+**Done 2026-12-20 (12a59ae, tools/recomp.py; `F1CE_RECOMP_ABI=0` = the old output, verified byte-identical).**
 Differs from the plan in one point: returns still store the preserved registers the function uses (plus r1-r4, v2),
 because callers with the full sync (indirect calls, calls of hooks/stubs/probe functions, the runtime) reload everything
 after the call, and a callee's mid-function full sync (a probe, an HLE call) would otherwise leak its own values back.
@@ -285,13 +936,13 @@ at creation (they are never sampled or copied) and use those layouts wherever th
 0xAA93 remap). Check the dynamic-rendering rules for a depth-only resolve of a combined depth/stencil image (validation
 layers need the Vulkan SDK, not installed on this PC: `F1CE_VK_VALIDATION=1` if the user installs it). Optional: resolve
 depth only when the resolved depth is read before the next resolve (the shelved split-resolve idea in
-[[f1ce-msaa-resolves]]; no PC gain, untested on the Deck).
+[[f1ce-msaa-resolves]]; no PC gain, untested on the Deck). Now P2, in another form.
 
 **Verify.** Race visuals (windscreen alpha-to-coverage, motion blur / DoF / shadow-mask passes that read depth), MSAA 2x
 and 4x, the in-game MSAA switch (`drop_msaa_images`). PC: main pass and "between passes" in perf_summary. The real test
 is the Deck: ask the user for `tools/deck_bench.sh` runs (60 fps, MSAA 4x, before / after).
 
-**Done 2026-12-21.** `Img::layout`: images with attachment usage only (`ms_color`,
+**Done 2026-12-21 (2c6b2f7).** `Img::layout`: images with attachment usage only (`ms_color`,
 `ms_depth`, the null depth) are moved once to COLOR / DEPTH_STENCIL_ATTACHMENT_OPTIMAL in `make_image` and `begin_pass` /
 `resolve_ms` use the image's layout; the stencil resolve is gone (no Vulkan pipeline enables the stencil test, stencil is
 only ever cleared, sampled depth views are depth-aspect only). Exe `build-base/f1ce_w8.exe` (includes W13). PC A/B against
@@ -386,7 +1037,7 @@ select (ring / heap) and a 32-bit load per component (16-bit formats load the sa
 (`F1CE_GPU_DRAW_PROF=1`, or Radeon GPU Profiler if the user installs it) whether the vertex shaders matter in the 7 ms
 main pass before changing anything (e.g. one load per 4 bytes of record, or variants per attribute-format set).
 
-**Measured + done 2026-12-21.** Temporary switches (removed again), same exe: a 1x1 scissor on every draw
+**Measured + done 2026-12-21 (fc02a65).** Temporary switches (removed again), same exe: a 1x1 scissor on every draw
 (vertex work only) and `va_fetch` returning a made-up value (no attribute loads). RX 6600, 1920x1080 MSAA 4x main pass:
 6.3-6.7 ms in full, 1.7-2.1 ms vertex-only, 0.7-0.8 ms vertex-only without fetching: the attribute fetch was ~1.2 ms.
 New `va_fetch` (rsx_common.cpp, GL and Vulkan): the buffer chosen once per attribute (the per-load ring / heap `?:` may
@@ -406,7 +1057,7 @@ is queued and no wheel is connected (wake on transfer submission and on wheel ho
 `std::condition_variable::wait_for` itself is expensive: micro-benchmark it, because `runtime/lv2.cpp` (`:16`, `:92`,
 `:229`, `:278`, `:331`) implements the game's timed waits with it; if it spins, use `futex_wait` with a timeout there.
 
-**Done 2026-12-21.** Micro-benchmark (llvm-mingw libc++, `timeBeginPeriod(1)` as in the game): the
+**Done 2026-12-21 (2c6b2f7).** Micro-benchmark (llvm-mingw libc++, `timeBeginPeriod(1)` as in the game): the
 predicate overload of `wait_for` costs ~175 us of CPU per 2 ms wait and ~620 us per 1 ms wait (0.57 cores at 1 ms).
 libc++'s Win32 backend truncates the remaining time to whole ms, so the predicate loop re-waits 0 ms over the sub-ms
 tail = a busy spin to the deadline; a single `wait_for` without a predicate costs ~0. Fixes: `kernel.h` `cv_slice()` /
@@ -422,21 +1073,22 @@ reports (throttle / steer reach the game) and ffb as before. Not tested: a real 
 
 ### W14. CPU: SPURS task start at the race start
 
-`run_task()` (`runtime/hle_spurs.cpp:938-941`) compares all 2048 local-store lines with the ELF image and rewrites the
-different ones before every task run (18-21 us; the race start runs ~900 TerrainCollider tasks in two frames,
-[[f1ce-race-start-freeze]]). Restore only what a task can have changed (the PT_LOAD segments, .bss to p_memsz, the
-stack), after checking what the TerrainCollider task touches (`F1CE_TASK_DMA_LOG`), and verify identical task results
-(serialized `F1CE_NATIVE_CHECK=2/3` as on 2026-12-10). Expected -10-15% of each task's wall time at the start.
+**Now P10.** `run_task()` (`runtime/hle_spurs.cpp:938-941`) compares all 2048 local-store lines with the ELF image and
+rewrites the different ones before every task run (18-21 us then, 42-60 us measured on 2026-12-23; the race start runs
+~900 TerrainCollider tasks in two frames, [[f1ce-race-start-freeze]]). Restore only what a task can have changed (the
+PT_LOAD segments, .bss to p_memsz, the stack), after checking what the TerrainCollider task touches
+(`F1CE_TASK_DMA_LOG`), and verify identical task results (serialized `F1CE_NATIVE_CHECK=2/3` as on 2026-12-10). Expected
+-10-15% of each task's wall time at the start.
 
 ### W15. Renderer CPU for weak machines (design item, later)
 
-The render thread needs ~9 ms per frame dry and ~13 ms in heavy rain on the 5600G (0.77 cores at 60 fps); the Deck's
-cores are ~1.7x slower per instruction ([[f1ce-deck-pacing]]), so 60 fps in rain cannot fit on the Deck's render thread.
-The per-draw path is already memoized ([[f1ce-renderer-costs-2026-12-08]]); what remains is change detection (hashing
-vertex regions under 64 KB every frame, sparse checks above) and recording. The parse thread has headroom (0.18-0.23
-cores) and sees each draw's registers (`g_rq_shadow`, `hle_gcm.cpp:644`) before the renderer: hashing the draw's
-vertex/texture ranges there (data is final once the draw is in the FIFO) would take the hashing off the render thread.
-Design-heavy; consider only after W1-W9 and with a Deck profile.
+**Replaced by P6.** The render thread needs ~9 ms per frame dry and ~13 ms in heavy rain on the 5600G (0.77 cores at 60
+fps); the Deck's cores are ~1.7x slower per instruction ([[f1ce-deck-pacing]]), so 60 fps in rain cannot fit on the
+Deck's render thread. The per-draw path is already memoized ([[f1ce-renderer-costs-2026-12-08]]); what remains is change
+detection (hashing vertex regions under 64 KB every frame, sparse checks above) and recording. The parse thread has
+headroom (0.18-0.23 cores) and sees each draw's registers (`g_rq_shadow`, `hle_gcm.cpp:644`) before the renderer:
+hashing the draw's vertex/texture ranges there (data is final once the draw is in the FIFO) would take the hashing off
+the render thread. Design-heavy; consider only after W1-W9 and with a Deck profile.
 
 **Measured 2026-12-21 (not started).** From the renderer's own `perf vtx` / `perf tex` lines (5600G, user settings, dry
 race): vertex hashing 0.7-1.0 ms + texture hashing ~0.65 ms per frame = ~1.6 ms of the ~6.3 ms draw-call time (~18%);
@@ -444,28 +1096,7 @@ index conversion 0.4-0.6 ms for ~400-460k geometry-job indices per frame, alread
 index), so nothing cheap there. Moving the hashing to the parse thread saves at most ~1.6 ms (PC) / ~2.7 ms (Deck, 1.7x)
 of render-thread time; it needs the region bookkeeping (RawRegion first/count, sentinels) split between two threads.
 
-## Product questions for the user (answered 2026-12-21)
+## Product questions (answered by the user on 2026-12-21)
 
 - Vulkan as the default renderer on Windows (W4): **no**, the renderer stays the player's choice; do not change defaults.
 - Steam Deck MSAA preset at 60 fps: **no Deck preset for now.**
-
-## Tried, no gain (do not retry)
-
-This session: `F1CE_CUBE_HZ=half` (no pacing gain), 4 instead of 5 SPU workers on 4 CPUs (no change), more CPUs (8 =
-12: not CPU-bound on this PC). Earlier (memory): any shadow-rate change (forbidden), w0 scheduling / priority / rule-2
-joins (main's wait moves to the renderer), parser blocking without a spin (-5% at 4 CPUs), AVX2 gather or branch-free
-culls (slower on Zen 3), the native job command loop (0 gain), SPU AOT indirect self-loops / leaf inlining,
-`F1CE_LLAR_BLOCK`, split MSAA resolves on the PC, FP hash memo alone, attribute group dedup. 2026-12-21: W9 (layouts
-for single-sample targets) and W10 (narrow barriers): no gain on the PC or the Deck, reverted.
-
-## Measurement protocol
-
-1. Base exe copy (`build-base/f1ce.exe`), new exe in `build-win`. `EXE=... tools/perf_bench.sh a1`, new `b1`, base `a2`,
-   new `b2`, `a3`, `b3`; dry and heavy rain; then `tools/perf_summary.py a1 a2 a3 b1 b2 b3`.
-2. W1-W4: p99, 1% low, frames > 40 ms, report waits. W5-W7: `ppu main` cores, `callsync_stats.py`, 4-CPU fps
-   (`F1CE_CPUS=4`, noisy: 42-48 fps for two identical runs, use 4 rounds), race-start burst frame. W8-W12: GPU ms, main
-   pass, between passes; the Deck through the user (`tools/deck_bench.sh`).
-3. Correctness: 30 fps scenario runs, `F1CE_HEAP_CHECK=1` / `F1CE_STALE_CHECK=1` for renderer changes, window captures
-   for visuals, the poison verifier for W5/W6, the existing SPU checkers (`F1CE_W0_CHECK`, `F1CE_GEOM_SK_CHECK`, ...)
-   for SPU-side changes.
-4. Report measured numbers with the hardware and what was not tested.
