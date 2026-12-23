@@ -3,7 +3,8 @@
 For the next Claude Code session, which writes and tests the code on branch `optimization_phase3` (made from main
 2e72c0b). **State 2026-12-23: P0, P1, P2 and step 1 of P3 are written and measured on the PC (see "Done" in each item),
 committed; Deck test 1 is done (section 7): GPU cycles -40%, heavy rain +8% fps, now CPU-bound. P4 is written, measured and
-checked on the PC, and so are P5 and P6. Deck test 2 (P4 + P5) is with the user; P7 is next.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
+checked on the PC, and so are P5 and P6. Deck test 2 (P4 + P5) is done (section 7): SPU work -40%, dry 50.6 -> 55.2 fps, heavy rain
+42.2 -> 44.9. P7 is next, then Deck test 3 (P6 + P7).** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
 2026-12-20/21): read it only where part 1 points to it.
 
 The plan itself was made without changing game code. The steps P1-P6 were written as scratch builds outside the source tree and
@@ -876,6 +877,37 @@ charger, means of 2 alternating runs. "Old" = `F1CE_VK_SPEC=0 F1CE_VK_SPLIT_RESO
 - First start with an empty shader cache: 63 s for 1,980 programs and 824 variants; later starts 0.3 s. No errors, no slow
   flips, no draws with the generic pipeline.
 - The user looked at the rain drops in 60 fps mode: good, no glitches.
+
+**Deck test 2, results (2026-12-23/24).** `out/deck_bench_p3t2/`, same settings and place as test 1, means of 2 alternating
+runs (30 fps mode: one run each). "Old" = `F1CE_SPURS_WAKE=0 F1CE_GEOM_BATCH=1 F1CE_GEOM_DIRECT=0`, which is test 1's "new".
+P6 is not in it.
+
+| | dry, old | dry, new | heavy rain, old | heavy rain, new | rain 30 fps mode, old | same, new |
+|---|---|---|---|---|---|---|
+| fps | 50.6 | **55.2** (+9%) | 42.2 | **44.9** (+6%) | 29.8 | 29.8 |
+| p50 / p90 / p99 ms | 18.6 / 27.6 / 33.0 | 17.2 / 24.5 / 29.4 | 22.4 / 32.6 / 38.7 | 21.0 / 30.9 / 36.8 | 33.5 / 34.7 / 36.9 | 33.4 / 34.5 / 36.1 |
+| CPU ms per frame, all threads | 97.8 | **71.7** (-27%) | 124.6 | **97.9** (-21%) | 172.1 | **139.1** (-19%) |
+| SPU workers ms | 57.0 | **33.9** (-41%) | 70.5 | **46.8** (-34%) | 97.6 | 65.9 |
+| render thread ms (idle) | 16.6 (1.5) | 15.7 (0.8) | 19.8 (1.5) | 19.3 (0.7) | 23.8 (8.6) | 23.3 (9.5) |
+| main ms | 9.7 | 9.0 | 11.0 | 10.6 | 13.6 | 13.4 |
+| GPU ms per frame, at MHz | 15.5 at 597 | 14.0 at 724 | 19.4 at 663 | 18.2 at 731 | 15.6 at 610 | 15.7 at 649 |
+| CPU MHz | 2996 | 3095 | 2934 | 3033 | 2418 | 2401 |
+| W, mJ per frame | 14.9, 294 | 14.6, 265 (-10%) | 15.1, 358 | 14.9, 332 (-7%) | 9.4, 317 | 8.9, 300 |
+
+- 30 fps mode, dry, new: 29.8 fps, p99 35.8 ms, 110.8 ms CPU per frame, 7.7 W. No old run of it.
+- **The render thread is the limit now**: 15.7 ms of work and 0.8 ms idle per frame in the dry, 19.3 and 0.7 in heavy rain.
+  P4 and P5 barely touch it, which is why -40% SPU work gives only +9% and +6% fps.
+- What P6 is there to remove is, in this test, 3.4 ms per frame of the render thread in the dry and 3.8 ms in heavy rain
+  (vertex hash 1.7 / 1.8, indices 0.8 / 1.0, texture hash 0.9 / 1.0). On the PC it took away about half of that kind of work
+  (1.6 ms of the thread's 9.9). Estimate for the Deck: about 2 ms, so ~13.5 ms dry and ~17 ms heavy rain, if `mprotect` is cheap.
+  Dry can then come near 60; heavy rain needs P7 and more render thread work (P11, P13).
+- The PC with 4 CPUs was a little optimistic: 58.3 / 49.2 fps there with P5, 55.2 / 44.9 here.
+- When the field has spread out (the last 5 s of the dry runs) the Deck reaches 60 fps, p99 22-25 ms. The start and the full
+  pack are the hard part (~49-50 fps).
+- The Linux `FUTEX_WAKE` path works: 0 late wake-ups, no timeouts, no frame over 60 ms while driving, frames over 40 ms:
+  dry 4 -> 0, heavy rain 42 -> 12 (both runs together). The frame of 200-240 ms at the race start is in all 13 runs, old and new (P12).
+- 30 fps mode averages 29.8, not 30.0, old and new alike: a frame now and then misses its tick although the render
+  thread is idle for 9-13 ms. That is pacing, not speed; not looked into yet.
 
 **Missing baselines.** (Heavy rain in 60 fps mode: done, the "old" columns above.) The Deck was never measured in 30 fps
 mode on main's code. The AppImage of the W12 test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only
