@@ -3,7 +3,7 @@
 For the next Claude Code session, which writes and tests the code on branch `optimization_phase3` (made from main
 2e72c0b). **State 2026-12-23: P0, P1, P2 and step 1 of P3 are written and measured on the PC (see "Done" in each item),
 committed; Deck test 1 is done (section 7): GPU cycles -40%, heavy rain +8% fps, now CPU-bound. P4 is written, measured and
-checked on the PC. P5 is next, then Deck test 2.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
+checked on the PC, and so is P5. Deck test 2 is next.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
 2026-12-20/21): read it only where part 1 points to it.
 
 The plan itself was made without changing game code. The steps P1-P6 were written as scratch builds outside the source tree and
@@ -625,6 +625,43 @@ layout above into `GEOMETRY_JOB.md`.
 **Verify.** Verify mode on three tracks, dry and rain, 30 and 60 fps: 0 different. The offline kernel test
 (`kernel/build.sh`). Then the P4 runs.
 
+**Done (2026-12-23).** `runtime/geom_direct.cpp` / `.h`, called from `Pool::run_job()`; layout and protocol are in
+`GEOMETRY_JOB.md`, "Straight from guest memory". `F1CE_GEOM_DIRECT`: 1 default, 0 off, 2 check mode. Different from the
+prototype:
+- The parser also declines a misaligned ring or in-order line and a command block that would not fit its slot. None of
+  the runs met one.
+- The scratch buffers belong to the worker's `Pool`, not to every thread of the process.
+- `grab_batch()` writes the oldest parked job into the worker's halfword; the one-entry grab (`F1CE_GEOM_BATCH=1`)
+  empties the parked queue first.
+- The debug switches that look into the local store turn the direct path off (list at `g_direct` in `hle_geom.cpp`).
+- No prefetch of the next job's data. Not tried.
+
+P4 against + P5 (5600G, RX 6600), means of 2 alternating runs:
+
+| | fps | p50 / p90 / p99 ms | CPU ms per frame | SPU workers |
+|---|---|---|---|---|
+| 8 CPUs, dry: P4 | 59.9 | 16.7 / 16.9 / 17.8 | 57.4 | 31.9 |
+| + P5 | 59.9 | 16.7 / 16.9 / 17.5 | **47.0** | **22.1** |
+| 4 CPUs, dry: P4 | 52.8 | 18.5 / 24.0 / 32.7 | 64.4 | 36.4 |
+| + P5 | **58.3** | 16.9 / 18.7 / **23.5** | 51.6 | 25.4 |
+| 4 CPUs, heavy rain: P4 | 42.3 | 23.6 / 28.6 / 35.2 | 81.7 | 46.2 |
+| + P5 | **49.2** | 20.4 / 23.3 / **27.9** | 65.9 | 33.0 |
+
+8.2 -> 4.0 us per job, 1.1 -> 0.53 cores at 8 CPUs. 122,000 direct jobs per second, 2,200 in the local store (none for a full
+ring), ~15,000 parked.
+
+Checks: check mode on Silverstone, Monaco and Interlagos, dry and heavy rain, 30 and 60 fps mode (12 runs): 56.9 million
+pieces the same, 0 different. Offline: 0 of 2566 captured jobs different, cull 1.94 -> 1.24 us; the completion with 2, 5 and
+6 threads over 3,300 lists: no early, backward or missing kick (check mode does not cover the completion, so run
+`stress.cpp` again after any change to it).
+
+Freeze checks, P4's list again plus a 60 fps race with every car at detail level 0: pause toggle (3 runs), 150 s races (3),
+Time Trial load (3 tracks), ten times race -> menus -> race, a full 10% race with a pit stop to the finish. 12 runs, 45 minutes:
+no frame over 300 ms in the race, no stall line, 0 late wake-ups. Pictures of the long race and the menus look complete.
+
+Not tested: a run on Linux / the Deck (it compiles; Deck test 2), online play (compiles), the build without AVX2 (compiles,
+keeps the local store path), OpenGL (the renderer does not see the difference).
+
 **Later in the same place.** (a) A cheap reject before the kernel, from a cached bounding box per piece plus normal
 cone: catches 568 of the 711 empty pieces and ~20% of the triangles. (b) Write little-endian indices with their known
 vertex range into a buffer the renderer uses directly: saves the conversion in `convert_indices()` (3.5% of the render
@@ -763,7 +800,7 @@ In order of what a player notices:
 
 1. P0, P2, P3 step 1, P1 (written 2026-12-23) -> **Deck test 1** (`out/deck_bench_p3t1/`, `sh run_all.sh`; old and new
    way by switches in one AppImage; `tools/deck_cycles.py` reads the results): GPU ms, Mcycles, W; heavy rain.
-2. P4 (written 2026-12-23), P5 -> **Deck test 2**: fps, p99, SPU ms.
+2. P4, P5 (written 2026-12-23) -> **Deck test 2** (`out/deck_bench_p3t2/`, `sh run_all.sh`): fps, p99, SPU ms.
 3. P6, P7 -> **Deck test 3**: all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
    and ask the user whether to go on.
 4. P3 step 2, P8, P9, P10, P11 in the order the Deck profile suggests (heavy rain needs them most), then P12-P14.

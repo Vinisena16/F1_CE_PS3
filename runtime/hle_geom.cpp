@@ -34,6 +34,7 @@
 #include <vector>
 #include <algorithm>
 
+#include "geom_direct.h"
 #include "kernel.h"
 #include "spu.h"
 
@@ -356,6 +357,20 @@ std::atomic<u64> g_jobs{0}, g_usec{0}, g_insns{0}, g_interp{0}, g_slow{0}, g_bui
 
 std::atomic<u64> g_grabs{0}, g_grab_entries{0};   // batches taken, entries they passed
 
+// Covered pieces straight from guest memory (geom_direct.cpp). F1CE_GEOM_DIRECT: 1 (default), 0 = every job in the local
+// store, 2 = check: the job runs in the local store and what it puts is compared with the direct result. The debug
+// switches that look into the local store keep the jobs there.
+const int g_direct = [] {
+    if (!GEOM_DIRECT) return 0;
+    const char* v = getenv("F1CE_GEOM_DIRECT");
+    const int mode = v ? atoi(v) : 1;
+    for (const char* n : {"F1CE_GEOM_SHAPES", "F1CE_GEOM_SNAP", "F1CE_GEOM_HLE_TRACE", "F1CE_GEOM_NJ_CHECK", "F1CE_GEOM_NJ_REGS",
+                          "F1CE_GEOM_OP0_CHECK", "F1CE_GEOM_PC_HIST", "F1CE_GEOM_OP_PROF", "F1CE_GEOM_NJ", "F1CE_GEOM_OP0", "F1CE_GEOM_NJ_OPS"})
+        if (mode == 1 && getenv(n)) return 0;
+    return mode;
+}();
+std::atomic<u64> g_dir_n{0}, g_dir_other{0}, g_dir_full{0}, g_dir_parked{0}, g_dir_same{0}, g_dir_differ{0}, g_dir_skipped{0};
+
 struct Set { u32 a0 = 0, a1 = 0, a2 = 0; };
 struct Elem { bool used = false; u32 ea = 0, size = 0, mode = 0, tag = 0; };
 
@@ -627,7 +642,8 @@ struct Pool {
             if (h == h0) return 0;
             be16(l + 0x10, std::max(top, h));
             be16(l + 0x12, h);
-            if (n && (holding || be16(l + pos) > out[0].v[2])) be16(l + pos, out[0].v[2]);
+            // (the lowest job this worker has not completed: a parked one comes before the new ones)
+            if (n) be16(l + pos, !done.empty() ? done.oldest() : holding ? out[0].v[2] : std::min<u32>(be16(l + pos), out[0].v[2]));
             t.mfc_lsa = LS_LINE; t.mfc_eal = q;
             t.dma(0xB4);
             const u32 st = t.atomic_stat;
@@ -835,7 +851,65 @@ struct Pool {
         }
     }
 
+    GeomDoneQueue done;   // completions of this worker's direct jobs that have to wait for jobs of other workers
+    std::unique_ptr<GeomDirectWork> work;
+    void flush_done() { if (!done.empty()) done.flush(k, true); }
+
     void run_job(const Queue& q, const u32 j[3]) {
+        if (!g_direct) return run_job_ls(q, j);
+        if (!work) work = std::make_unique<GeomDirectWork>();
+        GeomPiece d;
+        const bool covered = geom_direct_parse(j[0], j[1], d) && geom_direct_cull(d, *work);
+        if (g_direct == 2) return covered ? check_job(q, j, d) : run_job_ls(q, j);
+        if (covered) {
+            const u64 p0 = done.parked;
+            nwords = 0;   // (the covered form has no counters to decrement)
+            if (geom_direct_finish(done, d, *work, k, j[2])) {
+                g_dir_n.fetch_add(1, std::memory_order_relaxed);
+                if (done.parked != p0) g_dir_parked.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            g_dir_full.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_dir_other.fetch_add(1, std::memory_order_relaxed);
+        }
+        flush_done();   // (the job in the local store may wait for this worker's earlier ones)
+        run_job_ls(q, j);
+    }
+
+    // F1CE_GEOM_DIRECT=2
+    void check_job(const Queue& q, const u32 j[3], const GeomPiece& d) {
+        const auto be = [&](u32 o) { u32 v; memcpy(&v, d.par + o, 4); return __builtin_bswap32(v); };
+        const u32 cmd_ea = be(32), bs = be(36), base = be(20), B = be(24), bytes = 6 * ((d.kept + 7) & ~7u);
+        u32 ring = 0, ring_n = 0;
+        bool same = true, got_cmd = false;
+        t.on_dma = [&](SPUThread& s, u32 cmd, u32 lsa, u32 ea, u32 size) {
+            if ((cmd & 0xFF) != 0x20 || got_cmd || (ea & ~127u) == B + 128) return;
+            const u8* data = s.ls + (lsa & 0x3FFFF);
+            if (ea == cmd_ea) {
+                got_cmd = true;
+                alignas(16) u8 c[0x100];
+                if (size != bs || !geom_direct_block(c, bs, d.kept ? ring - base : 0, 3 * d.kept) || memcmp(c, data, bs)) same = false;
+                return;
+            }
+            if (!ring_n) ring = ea;   // the indices (more than 0x4000 bytes: several puts)
+            if (ea != ring + ring_n || ring_n + size > bytes) { same = false; return; }
+            const u32 used = 6 * d.kept;   // (behind the kept ones: padding)
+            if (ring_n < used && memcmp(work->tris + ring_n, data, std::min(size, used - ring_n))) same = false;
+            ring_n += size;
+        };
+        run_job_ls(q, j);
+        t.on_dma = nullptr;
+        if (!got_cmd && !ring_n) { g_dir_skipped.fetch_add(1, std::memory_order_relaxed); return; }   // (the ring was full)
+        if (!got_cmd || ring_n != bytes) same = false;
+        (same ? g_dir_same : g_dir_differ).fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> logged{0};
+        if (!same && logged++ < 20)
+            LOG_W("geom direct check: job %u desc %08x differs: %u of %u kept, ring %08x %x (%x expected), commands %d", j[2], j[1], d.kept,
+                  d.in.ntri, ring, ring_n, bytes, got_cmd);
+    }
+
+    void run_job_ls(const Queue& q, const u32 j[3]) {
         const u64 prof_t0 = g_geom_op_prof ? __rdtsc() : 0;
         const u32 e0 = j[0], e1 = j[1], idx = j[2];
         free_all();
@@ -1260,8 +1334,10 @@ u32 geom_hle_run(u32 num, u32 wid, u32 queue, bool (*yield)(u32 wid)) {
     bool holding = false;   // the halfword still names a job of ours; the next grab (or leave) replaces it
     u64 g0 = time_usec();
     for (;;) {
+        if (want == 1) p->flush_done();
         u32 n = want > 1 ? p->grab_batch(queue, b, want, holding) : p->grab(queue, b[0].v, holding);
         if (!n) {
+            p->flush_done();
             if (holding) { p->leave(queue); holding = false; }
             const u32 old = p->ready(wid, 0);
             if (want > 1) {
@@ -1306,6 +1382,7 @@ u32 geom_hle_run(u32 num, u32 wid, u32 queue, bool (*yield)(u32 wid)) {
         g_jobs.fetch_add(n, std::memory_order_relaxed);
         jobs += n;
         if (yield(wid)) {
+            p->flush_done();
             if (holding) p->leave(queue);
             break;
         }
@@ -1361,6 +1438,12 @@ void geom_hle_report() {
         LOG_I("geom grabs: %.0f/s, %.2f jobs and %.2f entries each", (g[0] - last_g[0]) / 5.0, jobs / (g[0] - last_g[0]),
               (double)(g[1] - last_g[1]) / (g[0] - last_g[0]));
     for (int i = 0; i < 2; i++) last_g[i] = g[i];
+    if (g_direct == 1)
+        LOG_I("geom direct: %.0f jobs/s, %.0f/s in the local store (%llu for a full ring), %.0f/s parked", g_dir_n.exchange(0) / 5.0,
+              g_dir_other.exchange(0) / 5.0, (unsigned long long)g_dir_full.exchange(0), g_dir_parked.exchange(0) / 5.0);
+    else if (g_direct == 2)
+        LOG_I("geom direct check: %llu same, %llu differ, %llu skipped (ring full)", (unsigned long long)g_dir_same.load(),
+              (unsigned long long)g_dir_differ.load(), (unsigned long long)g_dir_skipped.load());
     if (g_nj_used.load())
         LOG_I("geom nj: %llu jobs native (op35 %llu), %llu declined; run twice: %llu same, %llu differ",
               (unsigned long long)g_nj_used.load(), (unsigned long long)g_nj_op35.load(), (unsigned long long)g_nj_declined.load(),

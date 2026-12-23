@@ -103,6 +103,7 @@ set(RUNTIME_SOURCES
   runtime/geom_native_job.cpp
   runtime/geom_skin_job.cpp
   runtime/geom_op0.cpp
+  runtime/geom_direct.cpp
   runtime/w0_cmd.cpp
   runtime/w0_loop.cpp
 )

@@ -390,6 +390,45 @@ run ~5.7 us (op0 2.1, job entry 0.9, op37 0.46, op12 0.44, op35 0.31, op4 0.30, 
   allocation initialises the output buffer through the job manager's services +0x30 / +0x34), the job's entry (0.9).
   The SpinLock in the profile (2.6%) is contention on the queue / in-order line atomics.
 
+## Straight from guest memory (`F1CE_GEOM_DIRECT`, on unless 0, `runtime/geom_direct.cpp`, 2026-12-23)
+
+A covered piece no longer goes through the local store. `Pool::run_job()` recognises it, culls it with its inputs where
+they lie in guest memory, and writes its indices, command block and completion. Every other job runs as described above.
+
+**Recognised** (`geom_direct_parse`): queue entry word 0 = 0x00300001 and a descriptor of these 12 words:
+
+    00000200 103C0100 00000220 58200100 3B00A400 100A1280 [w6] [list] 00000600 00000003 00000A00 00000000
+
+`w6 & 0x1FFFF` = 0x0C420 (bit 17 is free), `(w6 >> 18) * 2` = entries of the gather list at `list & ~15` (6-16). An entry
+is `size, address`, both multiples of 16; the entries lie back to back in buffer set 1, size 0 is skipped. The first
+three are 0x100 (commands), 0x30 (parameters) and 0x70 (constants). The commands must be `4 6 8 9[1] 12 14 [15] 30 35 37 0`.
+Their operands are offsets into set 1; a range over several entries must also be contiguous in guest memory.
+
+**Parameter block** (big-endian words): +16 ring line, +20 offset base, +24 in-order line `B`, +28 kick value, +32 address
+and +36 size of the command block (0x30-0x80), +40 / +44 zero.
+
+**Written:**
+1. Ring space, `6 * round_up(kept, 8)` bytes rounded up to 128: line word 0 = write pointer, +16 = end. When it does not
+   fit, the job goes to the local store, before anything was written.
+2. The kept indices, then the command block: SET_INDEX_ARRAY (0x0008181C), begin (0x00041808, 5), DRAW_INDEX_ARRAY chunks
+   of up to 256 with the first one aligned, end, zeros. Zeros only when nothing is kept.
+3. The completion, with the decisions of `complete()` in `geom_op0.cpp` (see `try_complete`). Line `B`: +0 lock, +16 last
+   kicked job, +32 kick address, +48 list end, +52 final value; six done records at `B` + 128 + 16 * SPU.
+
+A job that would have to wait for others (more than 64 past the last kick, or the list's last job) is **parked** in its
+worker's `GeomDoneQueue` and tried again after each job. The queue is emptied before a job in the local store, before
+the worker leaves the queue or yields, and when no job is left. While something is parked, the worker's halfword in the queue
+line names the oldest parked job, because main reads "done up to here" from the halfwords.
+
+The cull is `geom_nj_kept` with the same operations in the same order, but reads positions eight at a time and leaves the
+SPU's saturation out in a first pass, which is valid while all |x|, |y| < 1e15; else an exact pass follows.
+
+**Checks.** `F1CE_GEOM_DIRECT=2`: the job runs in the local store and its puts are compared with the direct result (indices
+and command block; not the completion). The build without AVX2 / FMA has no direct path. The debug switches that look into
+the local store (`F1CE_GEOM_SNAP`, `_HLE_TRACE`, `_SHAPES`, `_OP_PROF`, `_NJ`, `_OP0`...) turn it off.
+Offline, on this PC only, in `out/phase3_exe/direct_test/`: `bench.cpp` (the cull against `geom_nj_kept` on 2566 captured
+jobs) and `stress.cpp` (the completion with 2-6 threads: no early, backward or missing kick).
+
 ## Next steps (as of 2026-11-27, ranked by expected payoff)
 
 State: geometry HLE + native job on by default, FIFO parse thread on. PC (Ryzen 5600G): 60 fps held at race starts;
