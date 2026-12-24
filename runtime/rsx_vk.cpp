@@ -1346,16 +1346,12 @@ void precompile_programs() {
 }
 
 u32 g_vp_gen = 1;   // bumped by every write to vp_words: the vertex program hash of the last draw stays valid until then
-FpMemo g_fp_memo[4096];   // (see rsx_common.h)
 Program* get_program(std::vector<float>& fp_consts) {
     u32 vp_start = reg(0x1EA0) & 511;
     static u32 memo_gen = 0, memo_start = 0, vp_len = 0;
     static u64 vh = 0;
     if (memo_gen != g_vp_gen || memo_start != vp_start) {
-        vp_len = 0;
-        while (vp_start + vp_len < 512 && !(vp_words[(vp_start + vp_len) * 4 + 3] & 1)) vp_len++;
-        vp_len++;
-        vh = hash_words(&vp_words[vp_start * 4], vp_len * 4);
+        vh = vp_hash(vp_start, vp_len);
         memo_gen = g_vp_gen;
         memo_start = vp_start;
     }
@@ -1366,16 +1362,23 @@ Program* get_program(std::vector<float>& fp_consts) {
     for (u32 u = 0; u < 16; u++)
         if ((reg(0x1A0C + u * 0x20) & 0x80000000) && (reg(0x1A04 + u * 0x20) & 4)) cube_mask |= 1u << u;
     const u32 bits = (shader_control & 0x4E) | cube_mask << 8;
-    FpMemo& fm = g_fp_memo[mix64((u64)fp_ea << 32 | bits) >> 52];
+    const FpMemo* fm = fp_memo_find(fp_ea, bits);
     u32 fp_size;
     u64 fh;
     const FPInfo* fpi;
-    if (fm.info && fm.ea == fp_ea && fm.bits == bits && fp_memo_valid(fm)) {
-        fh = fm.fh; fp_size = fm.size; fpi = fm.info;
+    if (fm) {
+        fh = fm->fh; fp_size = fm->size; fpi = fm->info;
+        if (g_draw_check) {
+            u32 n;
+            u64 full = hash_fp(fp_ea, n) ^ ((u64)(shader_control & 0x4E) << 56);
+            if (cube_mask) full ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
+            draw_check(full == fh && n == fp_size, "fragment program");
+        }
         g_prof.fp_memo_hits++;
     } else {
-        fm.blocks.clear();
-        fh = hash_fp(fp_ea, fp_size, &fm.blocks) ^ ((u64)(shader_control & 0x4E) << 56);
+        static std::vector<u32> blocks;
+        blocks.clear();
+        fh = hash_fp(fp_ea, fp_size, &blocks) ^ ((u64)(shader_control & 0x4E) << 56);
         if (cube_mask) fh ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
         auto fit = g_fp_cache.find(fh);
         if (fit == g_fp_cache.end()) {
@@ -1384,21 +1387,21 @@ Program* get_program(std::vector<float>& fp_consts) {
             fit = g_fp_cache.emplace(fh, translate_fp(fp_ea, shader_control, cube_mask)).first;
         }
         fpi = &fit->second;
-        fm.ea = fp_ea; fm.bits = bits; fm.size = fp_size; fm.fh = fh; fm.info = fpi;
-        fm.bytes.resize(fm.blocks.size());
-        for (size_t i = 0; i < fm.blocks.size(); i++) fm.bytes[i] = _mm_loadu_si128((const __m128i*)gmem(fp_ea + fm.blocks[i]));
+        fp_memo_store(fp_ea, bits, fp_size, fh, fpi, blocks);
         g_prof.fp_memo_miss++;
     }
-    fp_consts.resize(std::max<size_t>(fpi->const_offsets.size(), 1) * 4);
-    for (size_t i = 0; i < fpi->const_offsets.size(); i++)
-        for (int k = 0; k < 4; k++) {
-            u32 v = fp_word(fp_ea + fpi->const_offsets[i] + k * 4);
-            memcpy(&fp_consts[i * 4 + k], &v, 4);
-        }
+    fp_load_consts(fp_ea, *fpi, fp_consts);
     u64 key = vh * 31 + fh;
     static u64 last_key = ~0ull;   // (programs are never erased: the pointer stays valid)
     static Program* last = nullptr;
     if (key == last_key) return last;
+    static struct { u64 key; Program* p; } known[1024];
+    auto& kn = known[key & 1023];
+    if (kn.p && kn.key == key && g_draw_fast) {
+        if (g_draw_check) { auto it = g_programs.find(key); draw_check(it != g_programs.end() && &it->second == kn.p, "program"); }
+        last_key = key;
+        return last = kn.p;
+    }
     auto pit = g_programs.find(key);
     if (pit == g_programs.end()) {   // (a known program's vertex program is translated already)
         if (!g_vp_cache.count(vh)) g_vp_cache.emplace(vh, translate_vp(vp_start).glsl);
@@ -1410,6 +1413,7 @@ Program* get_program(std::vector<float>& fp_consts) {
         last = &pit->second;
     }
     last_key = key;
+    kn = {key, last};
     return last;
 }
 
@@ -2165,9 +2169,11 @@ void draw(bool indexed) {
     static u32 calls = 0;
     g_draw_timed = (++calls & 7) == 0;   // (the detailed timers: one draw in 8, scaled at the perf line)
     u64 t0 = dt_usec();
+    if (g_draw_fast) fp_prefetch();
     Surface* target = bind_target();
     if (!target || cube_face_skipped(g_cube_faces, target->offset, g_frame)) return;
     submit_at_pass_break(target);
+    if (g_draw_fast) plan_attrs();
     static std::vector<float> fp_consts;
     Program* p = get_program(fp_consts);
     u64 t1 = dt_usec();
@@ -2335,16 +2341,27 @@ void draw(bool indexed) {
     g_prof.t_upload += dt_usec() - tu0;
     for (u32 u = 0; u < 4; u++) {
         if (!(reg(0x090C + u * 0x20) & 0x80000000)) continue;
+        // (the same registers in the same frame: the same texture, upload_vertex_texture looks at it once a frame)
+        struct VtxTexMemo { u32 r[4]; u64 frame = ~0ull; u32 epoch = 0; int slot = 0; };
+        static VtxTexMemo vmemo[4];
+        const u32 vr[4] = {reg(0x0900 + u * 0x20), reg(0x0904 + u * 0x20), reg(0x0910 + u * 0x20), reg(0x0918 + u * 0x20)};
+        VtxTexMemo& vm = vmemo[u];
+        if (g_draw_fast && vm.frame == g_frame && vm.epoch == g_surf_epoch && !memcmp(vm.r, vr, sizeof(vr)) && !g_draw_check) { dp.vslot[u] = vm.slot; continue; }
+        const bool vm_same = g_draw_check && vm.frame == g_frame && vm.epoch == g_surf_epoch && !memcmp(vm.r, vr, sizeof(vr));
         Img* t = upload_vertex_texture(u);
         SamplerKey k{};
         k.mag = k.min = VK_FILTER_NEAREST; k.mip = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         k.u = k.v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         dp.vslot[u] = t ? (int)tex_slot(t, get_sampler(k)) : 0;
+        if (vm_same) draw_check(dp.vslot[u] == vm.slot, "vertex texture");
+        memcpy(vm.r, vr, sizeof(vr));
+        vm.frame = t ? g_frame : ~0ull; vm.epoch = g_surf_epoch; vm.slot = dp.vslot[u];
     }
     u64 t2 = dt_usec();
     g_prof.textures += t2 - t1;
 
     u64 ti0 = dt_usec();
+    if (g_draw_fast) g_attr_plan.touch();
     DrawGeom geom;
     if (!gather_indices(indexed, geom)) return;
     u64 tat = dt_usec();
@@ -2377,7 +2394,7 @@ void draw(bool indexed) {
     static u32 fc_seg = ~0u;
     static std::vector<float> last_fc;
     u8* q;
-    if (fc_seg != g_uring.cur || last_fc != fp_consts) {
+    if (fc_seg != g_uring.cur || last_fc.size() != fp_consts.size() || memcmp(last_fc.data(), fp_consts.data(), fp_consts.size() * 4)) {
         const u32 fc_bytes = (u32)fp_consts.size() * 4;
         q = ring_take(g_uring, fc_bytes, ua, &fc_off);
         memcpy(q, fp_consts.data(), fc_bytes);
@@ -3571,6 +3588,12 @@ void upload_words(u32 m, const u32* a, u32 n, bool non_inc) {
         memcpy(&vp_words[vp_load_pos], a, k * 4);
         vp_load_pos += k;
         g_vp_gen++;
+        return;
+    }
+    if (g_draw_fast) {   // (vp_slot_ver is for OpenGL; constants that are there already get no new version, so no new copy)
+        const u32 k = std::min(n, 468 * 4 - std::min(vp_const_pos, 468u * 4));
+        if (memcmp(&vp_consts[vp_const_pos], a, k * 4)) { memcpy(&vp_consts[vp_const_pos], a, k * 4); ++vp_ver; }
+        vp_const_pos += k;
         return;
     }
     for (u32 i = 0; i < n && vp_const_pos < 468 * 4; i++) {

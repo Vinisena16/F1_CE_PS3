@@ -53,7 +53,7 @@ P8-P11 as well (estimate: another 5-6 ms of CPU per PC frame, 8-9 on the Deck) a
 | P8 | w0 and audio jobs without the job manager | est. -2.5 to -3 ms | large / medium |
 | P9 | skinned pieces straight from guest memory | est. -1.5 ms | large / medium |
 | P10 | cheaper SPURS task start (was W14) | est. -0.3 to -0.6 ms, shorter race-start hitch | medium / medium |
-| P11 | cache-friendly lookups in `draw()` | est. -0.6 to -1 ms on the render thread | medium / low |
+| P11 | cache-friendly lookups in `draw()` (**written 2026-12-24**) | -0.7 to -0.9 ms on the render thread at 8 CPUs, +6% fps in heavy rain at 4 CPUs | medium / low |
 | P12 | the remaining slow frames | p99, race start | see there |
 | P13 | leaner Vulkan frame, huge pages | not measured | optional |
 | P14 | later or optional | see there | optional |
@@ -844,6 +844,32 @@ fields a draw needs (key, hash, watch, offset, first, count, checked frame) into
 instead of map nodes, and prefetch the next draw's entries. The parse thread is idle ~80% of the time and sees each
 draw's registers first, so it can work out keys and prefetch. Remove the allocations per frame (`operator new` 2.4%).
 Expected -0.6 to -1 ms (estimate). Do it after P6, which changes the same structures.
+
+**Written 2026-12-24** (`F1CE_DRAW_FAST=0` turns it off, `=2` works every remembered answer out again and compares). A
+new profile and counters showed other causes than the text above. Per frame in heavy rain (~3050 draws):
+
+- ~540 draws hashed their fragment program again, all from collisions: `g_fp_memo` had one entry for each of 4096 sets,
+  a race uses 5000-12000 program addresses. Now 4 entries per set, and the bytes to compare with are kept once per
+  program instead of once per address, so they stay in the cache (`fp_memo_find`, both renderers).
+- ~1900 vertex program hashes, two thirds with the same result as before. Known programs are compared (`vp_hash`, both).
+- `RawRegion` stayed in its map, but each draw works out its regions first (`plan_attrs`), prefetches the lookup slots and
+  then the regions; what a draw reads of a checked region is in its first 64 bytes (`setup_attrs_gpu` and the lookups:
+  ~10% of our samples -> ~4%). Whole attribute sets are not worth reusing: only 22% of the draws repeat the registers.
+- Vulkan only: a direct program cache, vertex textures looked up once a frame, no new copy for unchanged constants.
+
+Means of 3 alternating pairs, Silverstone, 60 fps mode, P7 build against P11:
+
+| | render thread ms, before | after | fps before | after |
+|---|---|---|---|---|
+| 8 CPUs, dry | 8.7 | **7.9** | 59.9 | 59.9 |
+| 8 CPUs, heavy rain | 10.4 | **9.5** | 59.9 | 59.9 |
+| 4 CPUs, dry | 10.1 | **8.8** | 59.8 | 59.9 |
+| 4 CPUs, heavy rain | 10.3 | 10.1 | 52.0 | **55.0** |
+
+Check mode at 30 fps in heavy rain: 144 million answers under Vulkan, 226 million under OpenGL, none wrong, no stale data. The
+speed under OpenGL was not measured, and nothing on the Deck. `F1CE_DRAW_FAST=0` was slower than the P7 build in one test (11.2 against
+10.4 ms), so compare with an older build, not with the switch. Left in the profile: the comparison of the fragment
+programs (~6%, waiting for guest memory; the parse thread could prefetch it), index conversion and region hashes (~5% each).
 
 ### P12. The slow frames that remain
 

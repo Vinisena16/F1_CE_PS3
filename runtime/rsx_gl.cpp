@@ -562,7 +562,6 @@ std::unordered_map<u64, Program> g_programs;
 std::unordered_map<u64, std::pair<GLuint, FPInfo>> g_fp_cache;   // fp hash -> shader (compiled on first link)
 struct VPEntry { GLuint sh = 0; std::string glsl; };
 std::unordered_map<u64, VPEntry> g_vp_cache;
-FpMemo g_fp_memo[4096];   // (see rsx_common.h)
 
 u64 g_compile_us = 0, g_compiled = 0, g_cache_hits = 0, g_preload_hits = 0;
 
@@ -916,10 +915,7 @@ Program* get_program(std::vector<float>& fp_consts) {
     static u32 memo_gen = 0, memo_start = 0, vp_len = 0;
     static u64 vh = 0;
     if (memo_gen != g_vp_gen || memo_start != vp_start) {
-        vp_len = 0;
-        while (vp_start + vp_len < 512 && !(vp_words[(vp_start + vp_len) * 4 + 3] & 1)) vp_len++;
-        vp_len++;
-        vh = hash_words(&vp_words[vp_start * 4], vp_len * 4);
+        vh = vp_hash(vp_start, vp_len);
         memo_gen = g_vp_gen;
         memo_start = vp_start;
     }
@@ -935,16 +931,23 @@ Program* get_program(std::vector<float>& fp_consts) {
     if (no_cube) cube_mask = 0;
     // fragment program memo (as under Vulkan): hashing every word again on each draw cost ~0.5 us per draw
     const u32 bits = (shader_control & 0x4E) | cube_mask << 8;
-    FpMemo& fm = g_fp_memo[mix64((u64)fp_ea << 32 | bits) >> 52];
+    const FpMemo* fm = fp_memo_find(fp_ea, bits);
     u32 fp_size;
     u64 fh;
     const FPInfo* fpp;
-    if (fm.info && fm.ea == fp_ea && fm.bits == bits && fp_memo_valid(fm)) {
-        fh = fm.fh; fp_size = fm.size; fpp = fm.info;
+    if (fm) {
+        fh = fm->fh; fp_size = fm->size; fpp = fm->info;
+        if (g_draw_check) {
+            u32 n;
+            u64 full = hash_fp(fp_ea, n) ^ ((u64)(shader_control & 0x4E) << 56);
+            if (cube_mask) full ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
+            draw_check(full == fh && n == fp_size, "fragment program");
+        }
         g_prof.fp_memo_hits++;
     } else {
-        fm.blocks.clear();
-        fh = hash_fp(fp_ea, fp_size, &fm.blocks) ^ ((u64)(shader_control & 0x4E) << 56);
+        static std::vector<u32> blocks;
+        blocks.clear();
+        fh = hash_fp(fp_ea, fp_size, &blocks) ^ ((u64)(shader_control & 0x4E) << 56);
         if (cube_mask) fh ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
         auto fit = g_fp_cache.find(fh);
         if (fit == g_fp_cache.end()) {
@@ -961,18 +964,11 @@ Program* get_program(std::vector<float>& fp_consts) {
             fit = g_fp_cache.emplace(fh, std::make_pair(0u, std::move(info))).first;
         }
         fpp = &fit->second.second;
-        fm.ea = fp_ea; fm.bits = bits; fm.size = fp_size; fm.fh = fh; fm.info = fpp;
-        fm.bytes.resize(fm.blocks.size());
-        for (size_t i = 0; i < fm.blocks.size(); i++) fm.bytes[i] = _mm_loadu_si128((const __m128i*)gmem(fp_ea + fm.blocks[i]));
+        fp_memo_store(fp_ea, bits, fp_size, fh, fpp, blocks);
         g_prof.fp_memo_miss++;
     }
     const FPInfo& fpi = *fpp;
-    fp_consts.resize(std::max<size_t>(fpi.const_offsets.size(), 1) * 4);
-    for (size_t i = 0; i < fpi.const_offsets.size(); i++)
-        for (int k = 0; k < 4; k++) {
-            u32 v = fp_word(fp_ea + fpi.const_offsets[i] + k * 4);
-            memcpy(&fp_consts[i * 4 + k], &v, 4);
-        }
+    fp_load_consts(fp_ea, fpi, fp_consts);
 
     u64 key = vh * 31 + fh;
     static u64 last_key = ~0ull;   // (programs are never erased: the pointer stays valid)

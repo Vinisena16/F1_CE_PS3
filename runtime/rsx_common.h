@@ -100,9 +100,22 @@ u64 hash_words(const u32* p, size_t n, u64 h = 1469598103934665603ull);
 u64 hash_fp(u32 ea, u32& size_out, std::vector<u32>* blocks = nullptr);
 // Fragment programs by address (and the bits of their key): the guest bytes of the instruction blocks hash_fp read, inline
 // constants left out (the game patches those between draws). A program whose blocks still match takes its hash, size
-// and translation from here: hashing every word again cost ~0.5 us per draw. (Each renderer keeps a table of them.)
-struct FpMemo { u32 ea = ~0u, bits = 0, size = 0; u64 fh = 0; const FPInfo* info = nullptr; std::vector<u32> blocks; std::vector<__m128i> bytes; };
-bool fp_memo_valid(const FpMemo& m);
+// and translation from here: hashing every word again cost ~0.5 us per draw. Four entries per set: a race uses 5000-12000
+// program addresses, and one entry per set (of 4096) lost ~540 draws a frame in heavy rain to collisions.
+// The bytes to compare with are kept once per program, not per address: the copies the game makes of the same few hundred
+// programs all compare with bytes that are in the cache already.
+struct FpMemo { u64 fh = 0; const FPInfo* info = nullptr; const u8* data = nullptr; u32 size = 0, n = 0; };   // data: n blocks of 16 bytes, their n offsets
+void fp_prefetch();   // the program of the draw that starts
+const FpMemo* fp_memo_find(u32 ea, u32 bits);   // nullptr: not known, or the program there is another one now
+const FpMemo* fp_memo_store(u32 ea, u32 bits, u32 size, u64 fh, const FPInfo* info, const std::vector<u32>& blocks);
+// the inline constants of the fragment program at ea, in the order of const_offsets (at least one vec4)
+void fp_load_consts(u32 ea, const FPInfo& info, std::vector<float>& out);
+// hash and length (instructions) of the vertex program in vp_words at start; known programs are recognised by comparing them
+u64 vp_hash(u32 start, u32& len);
+// F1CE_DRAW_FAST=0: the per-draw lookups as they were before P11 (one entry per set, no memos, no prefetching)
+// F1CE_DRAW_FAST=2: every remembered answer is also worked out again and compared ("draw check:" lines)
+extern const bool g_draw_fast, g_draw_check;
+void draw_check(bool same, const char* what);
 // the constants a vertex program's GLSL reads: C[lo..hi], or all of them when it indexes with an address register
 void vc_range(const std::string& vs, u16& lo, u16& hi);
 std::string shader_cache_dir();

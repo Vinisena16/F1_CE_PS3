@@ -963,11 +963,113 @@ u64 hash_fp(u32 ea, u32& size_out, std::vector<u32>* blocks) {
     return h;
 }
 
-bool fp_memo_valid(const FpMemo& m) {
-    __m128i diff = _mm_setzero_si128();
-    for (size_t i = 0; i < m.blocks.size(); i++)
-        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128((const __m128i*)gmem(m.ea + m.blocks[i])), m.bytes[i]));
-    return _mm_testz_si128(diff, diff);
+const bool g_draw_fast = !(getenv("F1CE_DRAW_FAST") && atoi(getenv("F1CE_DRAW_FAST")) == 0);
+const bool g_draw_check = getenv("F1CE_DRAW_FAST") && atoi(getenv("F1CE_DRAW_FAST")) == 2;
+void draw_check(bool same, const char* what) {
+    static u64 n = 0, bad = 0;
+    n++;
+    if (!same && ++bad <= 50) LOG_W("draw check: wrong %s (frame %llu)", what, (unsigned long long)g_frame);
+    if (n % 2000000 == 0) LOG_I("draw check: %llu answers, %llu wrong", (unsigned long long)n, (unsigned long long)bad);
+}
+
+namespace {
+constexpr u32 FP_SETS = 4096, FP_WAYS = 4;
+alignas(64) u64 g_fp_tag[FP_SETS][FP_WAYS];   // (apart from the entries: a set's tags are half a cache line)
+FpMemo g_fp_entry[FP_SETS][FP_WAYS];
+u8 g_fp_next[FP_SETS];
+u64 fp_tag(u32 ea, u32 bits) { return ~((u64)ea << 32 | bits); }   // (0: empty)
+u32 fp_set(u32 ea, u32 bits) { return (u32)(mix64((u64)ea << 32 | bits) >> 52); }
+}  // namespace
+
+const FpMemo* fp_memo_find(u32 ea, u32 bits) {
+    const u64 tag = fp_tag(ea, bits);
+    const u32 set = fp_set(ea, bits);
+    for (u32 w = 0; w < FP_WAYS; w++) {
+        if (g_fp_tag[set][w] != tag) continue;
+        const FpMemo& m = g_fp_entry[set][w];
+        const u32* off = (const u32*)(m.data + m.n * 16);
+        __m128i diff = _mm_setzero_si128();
+        for (u32 i = 0; i < m.n; i++)
+            diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128((const __m128i*)gmem(ea + off[i])), _mm_load_si128((const __m128i*)(m.data + i * 16))));
+        return _mm_testz_si128(diff, diff) ? &m : nullptr;
+    }
+    return nullptr;
+}
+
+void fp_prefetch() {
+    const u32 ctl = reg(0x08E4), ea = location_to_ea(ctl & ~3u, (ctl & 3) == 2);
+    for (u32 o = 0; o < 512; o += 64) __builtin_prefetch(gmem(ea + o));   // (the hardware follows from there)
+}
+
+const FpMemo* fp_memo_store(u32 ea, u32 bits, u32 size, u64 fh, const FPInfo* info, const std::vector<u32>& blocks) {
+    const u64 tag = fp_tag(ea, bits);
+    const u32 set = fp_set(ea, bits);
+    u32 w = 0;
+    while (w < FP_WAYS && g_fp_tag[set][w] != tag) w++;   // (the entry of the program that was there)
+    if (w == FP_WAYS) w = g_draw_fast ? g_fp_next[set]++ % FP_WAYS : 0;
+    const u32 n = (u32)blocks.size();
+    static std::unordered_map<u64, u8*> codes;   // (by hash, as the translations; never freed: the entries point there)
+    u8*& data = codes[fh];
+    if (!data) {
+        data = (u8*)::operator new(n * 20, std::align_val_t{64});
+        for (u32 i = 0; i < n; i++) memcpy(data + i * 16, gmem(ea + blocks[i]), 16);
+        memcpy(data + n * 16, blocks.data(), n * 4);
+    }
+    FpMemo& m = g_fp_entry[set][w];
+    m.fh = fh; m.info = info; m.size = size; m.n = n; m.data = data;
+    g_fp_tag[set][w] = tag;
+    return &m;
+}
+
+void fp_load_consts(u32 ea, const FPInfo& info, std::vector<float>& out) {
+    const size_t n = info.const_offsets.size();
+    out.resize(std::max<size_t>(n, 1) * 4);
+    if (g_draw_fast && !g_fp_override) {   // fp_word: the bytes of each half word swapped
+        const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+        for (size_t i = 0; i < n; i++)
+            _mm_storeu_si128((__m128i*)&out[i * 4], _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)gmem(ea + info.const_offsets[i])), swap));
+        if (g_draw_check)
+            for (size_t i = 0; i < n * 4; i++) {
+                const u32 v = fp_word(ea + info.const_offsets[i / 4] + (u32)(i % 4) * 4);
+                draw_check(!memcmp(&out[i], &v, 4), "fragment constant");
+            }
+        return;
+    }
+    for (size_t i = 0; i < n; i++)
+        for (int k = 0; k < 4; k++) {
+            u32 v = fp_word(ea + info.const_offsets[i] + k * 4);
+            memcpy(&out[i * 4 + k], &v, 4);
+        }
+}
+
+// The game uploads a vertex program for most draws (~1900 a frame in heavy rain, two thirds of them the one already
+// there): hashing it word by word is a chain of multiplications. The last program with the same first two instructions
+// is compared instead; its last instruction carries the end bit, so equal words also mean an equal length.
+u64 vp_hash(u32 start, u32& len) {
+    struct Memo { u32 len = 0; u64 h = 0; std::vector<u32> words; };
+    static Memo memo[256];
+    const u32* p = &vp_words[start * 4];
+    Memo* m = nullptr;
+    if (g_draw_fast && start < 511) {
+        u64 a[4];
+        memcpy(a, p, 32);
+        m = &memo[mix64(a[0] ^ a[1] * 31 ^ a[2] * 131 ^ a[3] * 1031) >> 56];
+        if (m->len && start + m->len <= 512 && !memcmp(m->words.data(), p, m->len * 16)) {
+            len = m->len;
+            if (g_draw_check) {
+                u32 l = 0;
+                while (start + l < 512 && !(vp_words[(start + l) * 4 + 3] & 1)) l++;
+                draw_check(l + 1 == len && hash_words(p, len * 4) == m->h, "vertex program");
+            }
+            return m->h;
+        }
+    }
+    len = 0;
+    while (start + len < 512 && !(vp_words[(start + len) * 4 + 3] & 1)) len++;
+    len++;
+    const u64 h = hash_words(p, len * 4);
+    if (m && start + len <= 512) { m->len = len; m->h = h; m->words.assign(p, p + len * 4); }   // (it ends inside the memory)
+    return h;
 }
 
 void vc_range(const std::string& vs, u16& lo, u16& hi) {

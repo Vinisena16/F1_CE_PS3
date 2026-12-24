@@ -101,10 +101,11 @@ void evict_index_caches(u32 slices) {
 
 // Raw vertex data per buffer region (vertex pulling): as RegionEntry, but the guest bytes are copied unconverted
 // into a heap block. Keyed by base address, stride and element size (the bytes a record's attribute occupies).
-struct RawRegion {
+struct alignas(64) RawRegion {   // (the first 64 bytes: what a draw reads of a region checked earlier in the frame)
     u32 off = ~0u, bytes = 0;   // heap block
     u32 base_ea = 0, stride = 0, elem = 0, first = 0, count = 0;
-    u64 hash = 0, checked_frame = ~0ull, last_frame = 0, seen_frame = 0, last_change = 0;
+    u64 checked_frame = ~0ull, last_frame = 0, last_change = 0;
+    u64 hash = 0, seen_frame = 0;
     u64 sentinel = 0;   // sparse hash (one word per 256 bytes) taken with the last full hash of a large region; 0: none
     ww::Watch watch;
     bool partial = false;   // a change was seen that the sparse words did not show: always checked in full
@@ -135,6 +136,52 @@ std::string shared_mem_report() {
     return b;
 }
 
+// The vertex buffers of a draw. Attributes interleaved in one record share a region: the buffer is hashed and copied once,
+// not once per attribute (va_fetch reads bytes at any offset). Same stride, and together they fit in a record.
+// draw() works them out before it looks up its program and textures: the lookup slots (plan_attrs), then the regions
+// (touch) are on their way into the cache by the time setup_attrs_gpu reads them.
+struct AttrPlan {
+    u32 group_ea[16], group_end[16], group_of[16], group_stride[16];
+    u64 group_key[16];
+    u32 ngroups = 0;
+    bool fresh = false;   // made for this draw
+    void touch() const {
+        for (u32 g = 0; g < ngroups; g++) {
+            const auto& s = g_raw_lookup.slot[group_key[g] & (g_raw_lookup.N - 1)];
+            if (s.key == group_key[g] && s.v) __builtin_prefetch(s.v);
+        }
+    }
+};
+AttrPlan g_attr_plan;
+void plan_attrs() {
+    AttrPlan& p = g_attr_plan;
+    const u32 input_mask = reg(0x1FF0);
+    p.ngroups = 0;
+    p.fresh = true;
+    for (u32 i = 0; i < 16; i++) {
+        u32 fmt = reg(0x1740 + i * 4);
+        u32 type = fmt & 0xF, size = (fmt >> 4) & 0xF, stride = (fmt >> 8) & 0xFF;
+        p.group_of[i] = 16;
+        if (!size || !(input_mask & (1u << i)) || !stride || (fmt >> 16) > 1) continue;
+        u32 off = reg(0x1680 + i * 4);
+        u32 ea = location_to_ea(off & 0x7FFFFFFF, off >> 31);
+        u32 end = ea + (type == 6 ? 4 : std::min(size, 4u) * (type == 2 ? 4 : type == 4 || type == 7 ? 1 : 2));
+        u32 g = 0;
+        for (; g < p.ngroups; g++) {
+            if (p.group_stride[g] != stride) continue;
+            if (std::max(end, p.group_end[g]) - std::min(ea, p.group_ea[g]) <= stride) break;
+        }
+        if (g == p.ngroups) { p.group_ea[g] = ea; p.group_end[g] = end; p.group_stride[g] = stride; p.ngroups++; }
+        p.group_ea[g] = std::min(ea, p.group_ea[g]);
+        p.group_end[g] = std::max(end, p.group_end[g]);
+        p.group_of[i] = g;
+    }
+    for (u32 g = 0; g < p.ngroups; g++) {
+        p.group_key[g] = mix64(((u64)p.group_ea[g] << 32) ^ (p.group_stride[g] << 8) ^ (p.group_end[g] - p.group_ea[g])) ^ 0x7f4a7c15ull;
+        if (g_draw_fast) __builtin_prefetch(&g_raw_lookup.slot[p.group_key[g] & (g_raw_lookup.N - 1)]);
+    }
+}
+
 // sets u_va for the attributes of this draw (vertices min_v .. max_v); the draw then uses base vertex 0
 void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
     u32 input_mask = reg(0x1FF0), nverts = max_v - min_v + 1;
@@ -162,31 +209,12 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
         g_prof.t_conv += dt_usec() - tc;
         return (long long)roff;
     };
-    // Attributes interleaved in one record share a region: the buffer is hashed and copied once, not once per attribute
-    // (va_fetch reads bytes at any offset). Same stride, and together they fit in a record.
-    u32 group_ea[16], group_end[16], group_of[16], group_stride[16];
+    if (!g_attr_plan.fresh) plan_attrs();
+    g_attr_plan.fresh = false;
+    const auto& [group_ea, group_end, group_of, group_stride, group_key, ngroups, plan_fresh] = g_attr_plan;
     // the group's region: offset of record min_v in the vertex heap, or -1 (streamed); found once for all its attributes
     long long group_base[16];
     bool group_done[16] = {};
-    u32 ngroups = 0;
-    for (u32 i = 0; i < 16; i++) {
-        u32 fmt = reg(0x1740 + i * 4);
-        u32 type = fmt & 0xF, size = (fmt >> 4) & 0xF, stride = (fmt >> 8) & 0xFF;
-        group_of[i] = 16;
-        if (!size || !(input_mask & (1u << i)) || !stride || (fmt >> 16) > 1) continue;
-        u32 off = reg(0x1680 + i * 4);
-        u32 ea = location_to_ea(off & 0x7FFFFFFF, off >> 31);
-        u32 end = ea + (type == 6 ? 4 : std::min(size, 4u) * (type == 2 ? 4 : type == 4 || type == 7 ? 1 : 2));
-        u32 g = 0;
-        for (; g < ngroups; g++) {
-            if (group_stride[g] != stride) continue;
-            if (std::max(end, group_end[g]) - std::min(ea, group_ea[g]) <= stride) break;
-        }
-        if (g == ngroups) { group_ea[g] = ea; group_end[g] = end; group_stride[g] = stride; ngroups++; }
-        group_ea[g] = std::min(ea, group_ea[g]);
-        group_end[g] = std::max(end, group_end[g]);
-        group_of[i] = g;
-    }
     for (u32 i = 0; i < 16; i++) {
         u32 fmt = reg(0x1740 + i * 4);
         u32 type = fmt & 0xF, size = (fmt >> 4) & 0xF;
@@ -214,14 +242,14 @@ void setup_attrs_gpu(u32 min_v, u32 max_v, int* va) {
             const u32 g = group_of[i], base_ea = group_ea[g], elem = group_end[g] - base_ea;
             group_done[g] = true;
             group_base[g] = -1;
-            u64 key = mix64(((u64)base_ea << 32) ^ (stride << 8) ^ elem) ^ 0x7f4a7c15ull;
+            const u64 key = group_key[g];
             RawRegion& re = raw_region(key);
             if (re.base_ea != base_ea || re.stride != stride || re.elem != elem) {
                 heap_free(g_heap, re.off, re.bytes);
                 re = RawRegion{};
                 re.base_ea = base_ea; re.stride = stride; re.elem = elem;
             }
-            re.last_frame = g_frame;
+            if (re.last_frame != g_frame) re.last_frame = g_frame;   // (no store: the line stays clean)
             auto region_bytes = [&](u32 count) { return (count - 1) * stride + elem; };
             auto upload = [&](u32 first, u32 count) {   // a new block with records first .. first+count-1
                 u32 n = region_bytes(count), ea = base_ea + first * stride;
