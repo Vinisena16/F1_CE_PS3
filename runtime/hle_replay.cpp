@@ -337,15 +337,20 @@ bool replay_watch_slot(int slot) {
     } else {
         world = recent_tv_world();
     }
-    if (!world) return false;
-    const std::vector<u32>& cars = race_cars(world);
-    for (u32 e : cars) {
-        if (mem::readable(e + 0x6C, 4) && (int)ld32(e + 0x6C) == slot) {
+    if (!world || !mem::readable(world + 0x21C, 4)) return false;
+    // the game's own car ring, walked anew: race_cars() keeps its list per world address (an F1 TV race started later
+    // can have the same address and other cars) and belongs to the game's thread, a tower click comes from the overlay
+    const u32 head = ld32(world + 0x21C);
+    u32 e = head;
+    for (int step = 0; step < 64 && e >= 0x10000 && !(e & 3) && mem::readable(e, 0x80); ++step) {
+        if ((int)ld32(e + 0x6C) == slot) {
             st32(world + 0x21C, e);
             st32(world + 0x208, (u32)slot);
             LOG_I("replay: watching car slot %d entity %08x (tower click)", slot, e);
             return true;
         }
+        e = ld32(e + 0x78);
+        if (e == head) break;
     }
     return false;
 }
@@ -582,6 +587,7 @@ void replay_ticks_probe(PPUContext& c) {
         g.active = true;
         g.session = r.session;
         g.world = r.world;
+        g_cars.clear();   // (another replay can have the same world address)
         read_director_buttons(g.prev1, g.prev2);
         show_bar();
         LOG_I("replay: director on (length %.1f s)", ld32(r.obj + 0x18) / 60.0f);
