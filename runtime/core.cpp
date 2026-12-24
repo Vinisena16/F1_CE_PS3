@@ -1203,13 +1203,18 @@ void start_host_profiler() {
                     CONTEXT c{};
                     c.ContextFlags = CONTEXT_FULL;
                     bool got = GetThreadContext(h, &c);
+                    // (driver functions without unwind data lead the walk astray: it stays inside the thread's stack)
+                    MEMORY_BASIC_INFORMATION mb{};
+                    if (got) VirtualQuery((void*)c.Rsp, &mb, sizeof(mb));
+                    const u64 top = (u64)mb.BaseAddress + mb.RegionSize;
+                    const auto inside = [&](const CONTEXT& u, u64 last) { return u.Rsp >= last && u.Rsp + 64 <= top && !(u.Rsp & 7); };
                     u64 caller = 0;
                     auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
                     u64 image_size = nt->OptionalHeader.SizeOfImage;
                     std::array<u32, 48> st{};   // (no allocation while suspended: a fixed array, stored after resume)
                     if (got && want_stacks) {
                         CONTEXT u = c;
-                        for (int depth = 0; depth < 48 && u.Rip; depth++) {
+                        for (int depth = 0; depth < 48 && u.Rip && inside(u, c.Rsp); depth++) {
                             st[depth] = u.Rip - base < image_size ? (u32)(u.Rip - base) : 0;
                             DWORD64 img = 0;
                             RUNTIME_FUNCTION* fe = RtlLookupFunctionEntry(u.Rip, &img, nullptr);
@@ -1221,7 +1226,7 @@ void start_host_profiler() {
                     }
                     if (got) {
                         CONTEXT u = c;
-                        for (int depth = 0; depth < 32 && u.Rip - base >= image_size; depth++) {
+                        for (int depth = 0; depth < 32 && u.Rip - base >= image_size && inside(u, c.Rsp); depth++) {
                             DWORD64 img = 0;
                             RUNTIME_FUNCTION* fe = RtlLookupFunctionEntry(u.Rip, &img, nullptr);
                             if (!fe) { u.Rip = *(DWORD64*)u.Rsp; u.Rsp += 8; continue; }   // leaf function

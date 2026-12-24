@@ -39,7 +39,7 @@ void report_issued(u32 ea) {
     s_report_frames.push_back({f, ea});
     s_reports_issued++;
 }
-void report_written() {
+void report_written(bool publish) {
     if (s_report_frames.empty()) return;
     s_report_frames.pop_front();
     s_reports_written++;
@@ -48,6 +48,9 @@ void report_written() {
         for (u32 l = 0; l < c.lines; l++) memmove(gmem(c.dea + l * c.pitch_out), gmem(c.sea + l * c.pitch_in), c.len);
         s_report_copies.pop_front();
     }
+    if (publish) report_publish();
+}
+void report_publish() {
     // (after the copies: the PPU reads their results once it sees this. seq_cst: the store must not pass the load of
     // g_report_want, or a PPU just starting to wait sleeps on to its 1 ms timeout)
     g_report_oldest.store(s_report_frames.empty() ? ~0ull : s_report_frames.front().frame, std::memory_order_seq_cst);

@@ -68,7 +68,8 @@ enum class ZpassMode { lazy, late, flip };   // F1CE_ZPASS_PRECISE: unset = lazy
 ZpassMode zpass_mode();
 extern std::atomic<u64> g_frames_done;   // flips the RSX ran: a report's frame is this count when it is issued
 void report_issued(u32 ea);   // RSX thread, in the order the reports are written later (ea: the report)
-void report_written();
+void report_written(bool publish = true);   // publish = false: the PPU learns of it at report_publish (a batch)
+void report_publish();
 // NV0039 copies out of a report area (the game copies the sky and sun counts of the tone mapping to main memory right
 // after their GET_REPORTs): a copy whose source holds a report not written yet runs once it is. True: deferred.
 bool defer_report_copy(u32 sea, u32 dea, u32 len, u32 lines, s32 pitch_in, s32 pitch_out);

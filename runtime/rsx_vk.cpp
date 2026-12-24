@@ -66,7 +66,7 @@ namespace {
     X(vkGetDeviceProcAddr)
 #define VK_DEVICE_FUNCS(X)                                                                                           \
     X(vkGetDeviceQueue) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR)                  \
-    X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkQueueSubmit2) X(vkQueueWaitIdle) X(vkDeviceWaitIdle)           \
+    X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkCmdCopyQueryPoolResults) X(vkQueueSubmit2) X(vkQueueWaitIdle) X(vkDeviceWaitIdle)           \
     X(vkCreateSemaphore) X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue) X(vkCreateCommandPool)                    \
     X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                  \
     X(vkAllocateMemory) X(vkMapMemory) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements)         \
@@ -136,6 +136,7 @@ struct Slot {
     u64 qfirst = 0, serial = 0;        // id of its first query, serial it was submitted with
     u64 frame = 0;                      // the frame its commands belong to (g_rec_frame)
     bool qread = true, tread = true;
+    bool qcopied = false, tcopied = false, detail = false;   // counts copied to g_qcopy; a timestamp at every pass (g_detail)
 };
 Slot g_slots[SLOTS];
 u32 g_slot = 0;
@@ -158,9 +159,15 @@ constexpr u64 GPU_UPLOADS = 0, GPU_OTHER = 1;
 const bool g_draw_prof = getenv("F1CE_GPU_DRAW_PROF") != nullptr;
 std::unordered_map<u64, std::pair<u32, u32>> g_draw_tex;   // (texture of unit 0, target)
 bool g_ts_ok = false;
+// Reading the timestamps of every pass took 0.33 ms a frame on the render thread (AMD on Windows keeps query results in
+// memory that is slow to read): one frame in 13 has them (a prime: some work runs every 2nd or 6th frame), the others only
+// the first and last one of each submission, for the busy time. F1CE_GPU_STAMPS=1: all frames.
+const u32 g_detail_every = g_draw_prof || (getenv("F1CE_GPU_STAMPS") && atoi(getenv("F1CE_GPU_STAMPS")) == 1) ? 1 : 13;
+bool g_detail = true;       // the frame being recorded has them
+u64 g_detail_frames = 0;    // (in this log window)
 void gpu_mark(u64 label) {
     Slot& s = g_slots[g_slot];
-    if (!g_ts_ok || s.tused + 1 >= STAMPS) return;   // (one kept for the end of the submission)
+    if (!g_ts_ok || !g_detail || s.tused + 1 >= STAMPS) return;   // (one kept for the end of the submission)
     vkCmdWriteTimestamp2(g_cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.tpool, s.tused);
     s.tlabel[s.tused++] = label;
 }
@@ -203,7 +210,7 @@ u32 mem_type(u32 bits, VkMemoryPropertyFlags want, VkDeviceSize min_heap = 0) {
 }
 struct Buffer { VkBuffer buf = 0; VkDeviceMemory mem = 0; u8* ptr = nullptr; VkDeviceSize size = 0; };
 // host = mapped; video = also in video memory when the whole of it is mapped (resizable BAR)
-Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, bool video) {
+Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, bool video, bool cached = false) {   // cached: read by the CPU
     Buffer b;
     b.size = size;
     VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -215,6 +222,7 @@ Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, bool 
     constexpr VkMemoryPropertyFlags HV = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     u32 type = ~0u;
     if (host && video) type = mem_type(mr.memoryTypeBits, HV | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1024ull << 20);
+    if (host && cached) type = mem_type(mr.memoryTypeBits, HV | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (host && type == ~0u) type = mem_type(mr.memoryTypeBits, HV);
     if (!host) type = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (type == ~0u) fatal("no memory type for a buffer");
@@ -858,7 +866,11 @@ void submit_at_pass_break(Surface* s) {
     submit();
 }
 
-void begin_pass(Surface* s) {
+// A clear of the whole target that opens its pass is the pass's load operation (cl): the old content is not read, and the
+// driver clears without recording a draw of its own. F1CE_VK_LOAD_CLEAR=0: always vkCmdClearAttachments.
+struct PassClear { u32 mask = 0; VkClearColorValue color{}; VkClearDepthStencilValue ds{}; };   // mask: as CLEAR_SURFACE (0xF0 colour, 1 depth, 2 stencil)
+u64 g_load_clears = 0, g_all_clears = 0;
+void begin_pass(Surface* s, const PassClear& cl = {}) {
     Img* c = s->ms_active ? s->ms_color : s->tex;
     Img* d = s->ms_active ? s->ms_depth : s->attached_depth;
     const u32 pw = scaled(s->width, s->scale_x), ph = scaled(s->height, s->scale_y);
@@ -873,13 +885,17 @@ void begin_pass(Surface* s) {
     VkRenderingAttachmentInfo da = ca;
     da.imageView = d->att;
     da.imageLayout = d->layout;
+    VkRenderingAttachmentInfo sa = da;
+    if (cl.mask & 0xF0) { ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca.clearValue.color = cl.color; }
+    if (cl.mask & 1) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil = cl.ds; }
+    if (cl.mask & 2) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = cl.ds; }
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {pw, ph}};
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     ri.pDepthAttachment = &da;
-    ri.pStencilAttachment = &da;
+    ri.pStencilAttachment = &sa;
     gpu_mark((u64)s->offset << 32 | (u64)(pw & 0x3FFF) << 18 | (u64)(ph & 0x3FFF) << 4 | (s->ms_active ? 2 : 0));
     vkCmdBeginRendering(g_cb, &ri);
     g_pass.on = true;
@@ -2487,7 +2503,7 @@ void clear(u32 mask) {
         if (mask & 3) s->ms_dd = true;
     }
     submit_at_pass_break(s);
-    begin_pass(s);
+    const bool opens = !pass_is(s);
     VkRect2D sc = target_scissor(s);
     VkClearRect rect{sc, 0, 1};
     VkClearAttachment att[2]{};
@@ -2505,6 +2521,18 @@ void clear(u32 mask) {
         att[n].clearValue.depthStencil = {(float)((reg(0x1D8C) >> 8) / 16777215.0), reg(0x1D8C) & 0xFF};
         if (g_cur_depth || s->ms_active) n++;
     }
+    static const bool load_clear = !(getenv("F1CE_VK_LOAD_CLEAR") && atoi(getenv("F1CE_VK_LOAD_CLEAR")) == 0);
+    g_all_clears++;
+    if (load_clear && opens && n && !partial && !sc.offset.x && !sc.offset.y && sc.extent.width == scaled(s->width, s->scale_x) &&
+        sc.extent.height == scaled(s->height, s->scale_y)) {
+        PassClear cl;
+        cl.mask = (mask & 0xF0) | (g_cur_depth || s->ms_active ? mask & 3 : 0);
+        memcpy(cl.color.float32, col, sizeof(col));
+        cl.ds = {(float)((reg(0x1D8C) >> 8) / 16777215.0), reg(0x1D8C) & 0xFF};
+        begin_pass(s, cl);
+        g_load_clears++;
+        n = 0;
+    } else begin_pass(s);
     if (n && sc.extent.width && sc.extent.height) vkCmdClearAttachments(g_cb, n, att, 1, &rect);
     if (partial && sc.extent.width && sc.extent.height) {   // some channels: clear attachments ignore write masks
         const u32 saved_cm = R[0x0324 >> 2], saved_be = R[0x0310 >> 2], saved_dt = R[0x0A74 >> 2], saved_cull = R[0x183C >> 2];
@@ -2529,21 +2557,72 @@ void clear(u32 mask) {
 constexpr u32 QRES = 1u << 16;
 std::vector<u32> g_qres(QRES);
 u64 g_qnext = 1;
+// The queries since the last clear have consecutive ids: a report keeps the first and the last, and its count is the
+// difference of two running totals. (Each report had a copy of the list of ids: with ~680 reports and ~1100 queries a
+// frame in heavy rain, copying and adding up the lists took ~0.5 ms.) F1CE_ZPASS_SPANS=1: the lists, 2: both, compared.
+const int g_zspans = getenv("F1CE_ZPASS_SPANS") ? atoi(getenv("F1CE_ZPASS_SPANS")) : 0;
+u64 g_qsum[QRES];        // running total of the counts up to a query id
+u64 g_qsum_id = 0;       // the last id in it
 struct ZPassState {
-    std::vector<u64> spans;   // query ids since the last clear
-    struct Pending { u32 ea; std::vector<u64> spans; u64 serial; u64 frame = 0; };
+    u64 first = 1;            // the first query id after the last clear
+    std::vector<u64> spans;   // (g_zspans) query ids since the last clear
+    struct Pending { u32 ea; u64 first, last; std::vector<u64> spans; u64 serial; u64 frame = 0; };
     std::deque<Pending> pending;
 } g_zpass;
 
+// Where reading the counts is slow (as the timestamps above: 0.29 ms a frame), the GPU copies them to cached memory at the
+// end of each submission. The first direct reads are timed to find out. F1CE_VK_QUERY_COPY=0 / 1: never / always,
+// 2: always, and compared with the direct read ("query copy check:").
+const int g_qcopy_env = getenv("F1CE_VK_QUERY_COPY") ? atoi(getenv("F1CE_VK_QUERY_COPY")) : -1;
+bool g_qcopy = g_qcopy_env > 0;
+Buffer g_qcopy_buf;   // QUERIES counts per slot, then STAMPS timestamps per slot
+VkDeviceSize stamps_at(const Slot& s) { return (VkDeviceSize)SLOTS * QUERIES * 4 + (VkDeviceSize)(&s - g_slots) * STAMPS * 8; }
+void copy_queries(Slot& s) {   // (at the end of its commands, outside a pass)
+    s.qcopied = s.tcopied = false;
+    if (!g_qcopy || (!s.qused && !g_ts_ok)) return;
+    if (!g_qcopy_buf.buf) g_qcopy_buf = make_buffer((VkDeviceSize)SLOTS * (QUERIES * 4 + STAMPS * 8), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, false, true);
+    const VkDeviceSize off = (VkDeviceSize)(&s - g_slots) * QUERIES * 4;
+    if (s.qused) vkCmdCopyQueryPoolResults(s.cb, s.qpool, 0, s.qused, g_qcopy_buf.buf, off, 4, VK_QUERY_RESULT_WAIT_BIT);
+    if (g_ts_ok) vkCmdCopyQueryPoolResults(s.cb, s.tpool, 0, s.tused, g_qcopy_buf.buf, stamps_at(s), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    b.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.memoryBarrierCount = 1;
+    d.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(s.cb, &d);
+    s.qcopied = s.qused != 0;
+    s.tcopied = g_ts_ok;
+}
 void slot_read_queries(Slot& s) {
     if (s.qread) return;
-    std::vector<u64> r(s.qused);
-    if (s.qused) {
-        VkResult res = vkGetQueryPoolResults(g_dev, s.qpool, 0, s.qused, r.size() * 8, r.data(), 8, VK_QUERY_RESULT_64_BIT);
-        if (res != VK_SUCCESS) LOG_W("rsx: query results: %d", (int)res);
-        for (u32 i = 0; i < s.qused; i++) g_qres[(s.qfirst + i) & (QRES - 1)] = (u32)r[i];
-    }
     s.qread = true;
+    if (!s.qused) return;
+    static std::vector<u32> r(QUERIES);
+    const u32* counts = r.data();
+    if (s.qcopied) counts = (const u32*)(g_qcopy_buf.ptr + (size_t)(&s - g_slots) * QUERIES * 4);
+    if (!s.qcopied || g_qcopy_env == 2) {
+        const u64 t = time_usec();
+        VkResult res = vkGetQueryPoolResults(g_dev, s.qpool, 0, s.qused, (size_t)s.qused * 4, r.data(), 4, 0);
+        if (res != VK_SUCCESS) LOG_W("rsx: query results: %d", (int)res);
+        static u64 us = 0, n = 0;
+        if (g_qcopy_env < 0 && n < 4000) {
+            us += time_usec() - t;
+            n += s.qused;
+            if (n >= 4000) {
+                g_qcopy = us * 10 > n;
+                LOG_I("rsx: occlusion counts: %.2f us per direct read, %s", (double)us / n, g_qcopy ? "copied by the GPU from now on" : "read directly");
+            }
+        }
+        if (s.qcopied) {
+            static u64 answers = 0, wrong = 0;
+            for (u32 i = 0; i < s.qused; i++) wrong += r[i] != counts[i];
+            if ((answers += s.qused) % 50000 < s.qused) LOG_I("query copy check: %llu counts, %llu wrong", (unsigned long long)answers, (unsigned long long)wrong);
+        }
+    }
+    for (u32 i = 0; i < s.qused; i++) g_qres[(s.qfirst + i) & (QRES - 1)] = counts[i];
 }
 void q_begin() {
     Slot& s = g_slots[g_slot];
@@ -2558,7 +2637,7 @@ void q_begin() {
 void q_end() {
     if (!g_q.open) return;
     vkCmdEndQuery(g_cb, g_slots[g_slot].qpool, g_slots[g_slot].qused - 1);
-    g_zpass.spans.push_back(g_q.id);
+    if (g_zspans) g_zpass.spans.push_back(g_q.id);
     g_q.open = false;
 }
 void zpass_enable(bool on) {
@@ -2568,12 +2647,23 @@ void zpass_enable(bool on) {
 }
 void zpass_resolve() {
     for (Slot& s : g_slots) if (!s.qread && s.serial && s.serial <= g_completed) slot_read_queries(s);
+    // (told to the PPU once per batch: ~680 reports a frame in heavy rain, and it watches that word)
+    const bool any = !g_zpass.pending.empty() && g_zpass.pending.front().serial <= g_completed;
     while (!g_zpass.pending.empty() && g_zpass.pending.front().serial <= g_completed) {
         auto& p = g_zpass.pending.front();
-        u64 total = 0;
-        for (u64 id : p.spans) total += g_qres[id & (QRES - 1)];
+        // (its queries, and all before them, are in submissions that are read)
+        for (; g_qsum_id < p.last; g_qsum_id++) g_qsum[(g_qsum_id + 1) & (QRES - 1)] = g_qsum[g_qsum_id & (QRES - 1)] + g_qres[(g_qsum_id + 1) & (QRES - 1)];
+        u64 total = p.last >= p.first ? g_qsum[p.last & (QRES - 1)] - g_qsum[(p.first - 1) & (QRES - 1)] : 0;
+        if (g_zspans) {
+            u64 sum = 0;
+            for (u64 id : p.spans) sum += g_qres[id & (QRES - 1)];
+            static u64 n = 0, wrong = 0;
+            wrong += sum != total;
+            if (g_zspans == 2 && ++n % 20000 == 0) LOG_I("report check: %llu reports, %llu wrong, this one of %zu queries", (unsigned long long)n, (unsigned long long)wrong, p.spans.size());
+            total = sum;
+        }
         st32(p.ea + 8, zpass_value(p.ea, total));
-        rsx::report_written();
+        rsx::report_written(false);
         static const bool zlog = getenv("F1CE_ZPASS_LOG") != nullptr;   // debug: frames between a report and its value
         if (zlog) {
             static u64 hist[5] = {}, n = 0;
@@ -2583,6 +2673,7 @@ void zpass_resolve() {
         }
         g_zpass.pending.pop_front();
     }
+    if (any) rsx::report_publish();
 }
 
 }  // namespace
@@ -2632,8 +2723,10 @@ std::string gpu_top(const std::unordered_map<u64, GpuPass>& m, double div, size_
 void slot_read_timestamps(Slot& s) {
     if (s.tread) return;
     s.tread = true;
-    u64 t[STAMPS];
-    if (s.tused < 2 || vkGetQueryPoolResults(g_dev, s.tpool, 0, s.tused, s.tused * 8, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    static u64 r[STAMPS];
+    const u64* t = s.tcopied ? (const u64*)(g_qcopy_buf.ptr + stamps_at(s)) : r;
+    if (s.tused < 2) return;
+    if (!s.tcopied && vkGetQueryPoolResults(g_dev, s.tpool, 0, s.tused, s.tused * 8, r, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
     const u32 n = s.tused;
     if (t[n - 1] < t[0]) return;
     const double period = g_props.limits.timestampPeriod;
@@ -2651,7 +2744,7 @@ void slot_read_timestamps(Slot& s) {
         p.ns += d;
         p.n++;
     }
-    for (auto& [k, p] : sub) { g_gpu_passes[k].ns += p.ns; g_gpu_passes[k].n += p.n; }
+    if (s.detail) for (auto& [k, p] : sub) { g_gpu_passes[k].ns += p.ns; g_gpu_passes[k].n += p.n; }
     static int slow_logged = 0;
     if (span > 40000000 && slow_logged < 100) {   // a frame's worth of GPU work that took over 40 ms: what it was
         slow_logged++;
@@ -2675,7 +2768,8 @@ void begin_slot() {
     vkCmdResetQueryPool(s.ucb, s.qpool, 0, QUERIES);
     s.tused = 0;
     if (g_ts_ok) {   // uploads from here to the first timestamp of the draw command buffer
-        vkCmdResetQueryPool(s.ucb, s.tpool, 0, STAMPS);
+        const bool many = g_detail || (g_rec_frame + 1) % g_detail_every == 0;   // (the next frame's first commands go here too)
+        vkCmdResetQueryPool(s.ucb, s.tpool, 0, many ? STAMPS : 4);
         vkCmdWriteTimestamp2(s.ucb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s.tpool, 0);
         s.tlabel[0] = GPU_UPLOADS;
         s.tused = 1;
@@ -2693,8 +2787,10 @@ void begin_slot() {
 void submit(VkSemaphore wait, VkSemaphore signal) {
     end_pass("submit");
     Slot& s = g_slots[g_slot];
+    s.detail = g_detail;
     memory_barrier(s.ucb);
     if (g_ts_ok) { vkCmdWriteTimestamp2(s.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.tpool, s.tused++); s.tread = false; }
+    copy_queries(s);
     check(vkEndCommandBuffer(s.ucb), "vkEndCommandBuffer");
     check(vkEndCommandBuffer(s.cb), "vkEndCommandBuffer");
     VkCommandBufferSubmitInfo cbs[2]{{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
@@ -3573,7 +3669,8 @@ void method_2d(u32 sub, u32 mm, u32 arg) {
 bool report(u32 type, u32 ea) {
     if (type != 1 || !g_vk_ok) return false;   // CELL_GCM_ZPASS_PIXEL_CNT
     if (g_q.enabled) { q_end(); q_begin(); }    // the report covers everything drawn so far
-    g_zpass.pending.push_back({ea, g_zpass.spans, g_serial, g_frame});
+    // (an open query belongs to the next report)
+    g_zpass.pending.push_back({ea, g_zpass.first, g_q.open ? g_q.id - 1 : g_qnext - 1, g_zpass.spans, g_serial, g_frame});
     g_sub_report = true;
     rsx::report_issued(ea);
     return true;
@@ -3627,6 +3724,7 @@ void method(u32 m, u32 arg) {
         bool on = g_q.enabled;
         zpass_enable(false);
         g_zpass.spans.clear();
+        g_zpass.first = g_qnext;
         zpass_enable(on);
         return;
     }
@@ -3668,7 +3766,7 @@ void method(u32 m, u32 arg) {
     }
 }
 
-u64 g_flip_t0 = 0, g_flip_t1 = 0;
+u64 g_flip_t0 = 0, g_flip_t1 = 0, g_flip_part[7] = {};
 void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     g_flip_t0 = time_usec();
     note_display(ea - mem::RSX_LOCAL);
@@ -3731,7 +3829,10 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         tp[4] = time_usec();
         rsx::g_swap_wait_us.fetch_add((tp[2] - tp[1]) + (tp[4] - tp[3]), std::memory_order_relaxed);
     }
+    if (g_detail) g_detail_frames++;
     g_rec_frame++;
+    g_detail = g_rec_frame % g_detail_every == 0;
+    if (g_detail && g_slots[g_slot].tused == 1) gpu_mark(GPU_OTHER);
     g_frame_subs = 0;
     static u64 flip_serial[2] = {};   // at most two frames in flight
     wait_serial(flip_serial[1]);
@@ -3750,6 +3851,10 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
             LOG_I("rsx flip slow: %.1f ms | before %.1f heaps %.1f submit %.1f acquire %.1f present submit %.1f present %.1f wait %.1f", (tp[5] - g_flip_t0) / 1e3,
                   (g_flip_t1 - g_flip_t0) / 1e3, (ts - g_flip_t1) / 1e3, (tp[1] - ts) / 1e3, (tp[2] - tp[1]) / 1e3, (tp[3] - tp[2]) / 1e3,
                   (tp[4] - tp[3]) / 1e3, (tp[5] - tp[4]) / 1e3);
+    }
+    if (tp[4]) {
+        const u64 part[7] = {g_flip_t1 - g_flip_t0, ts - g_flip_t1, tp[1] - ts, tp[2] - tp[1], tp[3] - tp[2], tp[4] - tp[3], tp[5] - tp[4]};
+        for (int i = 0; i < 7; i++) g_flip_part[i] += part[i];
     }
     flip_serial[1] = flip_serial[0];
     flip_serial[0] = g_serial - 1;
@@ -3777,6 +3882,11 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
             LOG_I("perf: %.1f fps | per frame ms: program %.1f textures %.1f (state %.1f uploads %.1f) vertices %.1f swap %.1f, fifo idle %.1f | %llu draws %llu verts",
                   nf * 1e6 / wall, g_prof.program / ns / 1e3, g_prof.textures / ns / 1e3, g_prof.t_apply / ns / 1e3, g_prof.t_upload / ns / 1e3,
                   g_prof.vertices / ns / 1e3, g_prof.other / nf / 1e3, idle / nf / 1e3, (unsigned long long)(g_prof.draws / nf), (unsigned long long)(g_prof.verts / nf));
+            LOG_I("perf clears: %.1f per frame, %.1f of them as the load operation of their pass", g_all_clears / nf, g_load_clears / nf);
+            g_all_clears = g_load_clears = 0;
+            LOG_I("perf flip: us before %.0f heaps %.0f submit %.0f acquire %.0f present submit %.0f present %.0f frames in flight %.0f", g_flip_part[0] / nf, g_flip_part[1] / nf,
+                  g_flip_part[2] / nf, g_flip_part[3] / nf, g_flip_part[4] / nf, g_flip_part[5] / nf, g_flip_part[6] / nf);
+            memset(g_flip_part, 0, sizeof(g_flip_part));
             LOG_I("perf vertex heap: %.1f MB in use, %zu raw regions, %u failed allocations, %zu blocks pending; %llu pipelines built so far",
                   g_heap.used / 1048576.0, g_raw_regions.size(), g_heap.failed, g_heap.pending.size(), (unsigned long long)g_compiled.load());
             LOG_I("perf variants: %zu draw states, %u specialised pipelines built, %d waiting | draws per frame: %.0f, %.0f of them with the generic "
@@ -3798,8 +3908,8 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
                 if (g_resolves[0] + g_resolves[1] + g_resolves[2])
                     LOG_I("perf msaa: resolves per frame: %.1f colour, %.1f depth, %.1f both", g_resolves[0] / nf, g_resolves[1] / nf, g_resolves[2] / nf);
                 g_resolves[0] = g_resolves[1] = g_resolves[2] = 0;
-                LOG_I("perf gpu passes (ms and passes per frame):%s", gpu_top(g_gpu_passes, nf, 8).c_str());
-                if (g_draw_prof) LOG_I("perf gpu programs (ms and runs of draws per frame):%s", gpu_top(g_gpu_passes, nf, 25).c_str());
+                LOG_I("perf gpu passes (ms and passes per frame):%s", gpu_top(g_gpu_passes, (double)std::max<u64>(g_detail_frames, 1), 8).c_str());
+                if (g_draw_prof) LOG_I("perf gpu programs (ms and runs of draws per frame):%s", gpu_top(g_gpu_passes, (double)std::max<u64>(g_detail_frames, 1), 25).c_str());
             }
             {
                 std::vector<std::pair<u32, std::pair<u32, const char*>>> v;
@@ -3816,6 +3926,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
             }
             g_gpu_busy_ns = g_gpu_max_ns = 0;
             g_gpu_passes.clear();
+            g_detail_frames = 0;
             g_fe = {};
             g_prof = {};
             window_start = now;

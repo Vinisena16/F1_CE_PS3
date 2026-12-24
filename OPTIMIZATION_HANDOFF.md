@@ -53,9 +53,9 @@ P8-P11 as well (estimate: another 5-6 ms of CPU per PC frame, 8-9 on the Deck) a
 | P8 | w0 and audio jobs without the job manager | est. -2.5 to -3 ms | large / medium |
 | P9 | skinned pieces straight from guest memory | est. -1.5 ms | large / medium |
 | P10 | cheaper SPURS task start (was W14) | est. -0.3 to -0.6 ms, shorter race-start hitch | medium / medium |
-| P11 | cache-friendly lookups in `draw()` (**written 2026-12-24**) | -0.7 to -0.9 ms on the render thread at 8 CPUs, +6% fps in heavy rain at 4 CPUs | medium / low |
+| P11 | cache-friendly lookups in `draw()` (**done 2026-12-24**) | -0.7 to -0.9 ms on the render thread at 8 CPUs, +6% fps in heavy rain at 4 CPUs | medium / low |
 | P12 | the remaining slow frames | p99, race start | see there |
-| P13 | leaner Vulkan frame, huge pages | not measured | optional |
+| P13 | leaner Vulkan frame (**done 2026-12-24**; huge pages not done) | -0.6 to -0.7 ms on the render thread at 8 CPUs, +4% fps in heavy rain at 4 CPUs; Deck with P11: heavy rain +13% fps | medium / low |
 | P14 | later or optional | see there | optional |
 
 (PC milliseconds; times ~1.56 for the Deck's CPU.)
@@ -885,7 +885,37 @@ In order of what a player notices:
    the Deck, 415 MB in `dbg/perf_cache`.
 4. **Loading and grid frames** of 70-90 ms: not during play, leave them.
 
-### P13. Leaner Vulkan frame (ideas, not measured)
+### P13. Leaner Vulkan frame
+
+**Written 2026-12-24.** Measured first (heavy rain, PC): the ideas listed below were not where the time went. Changes:
+
+- **Occlusion reports** (~0.5 ms a frame, the largest part): every report kept a copy of the list of all queries since
+  the last clear (~680 reports, ~1100 queries a frame, up to 298 queries in one list). Queries of a report are
+  consecutive, so it keeps the first and last id and takes the difference of two running totals. The PPU is told once per
+  batch. `F1CE_ZPASS_SPANS=1`: the lists; `=2`: both, compared. OpenGL still has the lists (`rsx_gl.cpp`, `Pending::spans`).
+- **Query results** (AMD on Windows: slow memory, 0.25 us per count, ~19 us per timestamp read): copied by the GPU to
+  cached memory where the first direct reads take over 0.1 us each. `F1CE_VK_QUERY_COPY=0/1/2`. Timestamps at every pass
+  only in one frame of 13 (`F1CE_GPU_STAMPS=1`: all), so `perf gpu passes` lines are now samples.
+- **Clears**: 16 of 17 a frame open their pass and cover it: now its load operation (`F1CE_VK_LOAD_CLEAR=0`: off). No
+  measurable gain on the PC (GPU 5.4 ms either way).
+- New log lines `perf clears:` and `perf flip:`. The host profiler's stack mode no longer crashes in driver code.
+
+Means of 3 alternating pairs, Silverstone, 60 fps mode, P11 build against P13, faster in all 12 pairs:
+
+| | render thread ms, before | after | fps before | after |
+|---|---|---|---|---|
+| 8 CPUs, dry | 7.8 | **7.1** | 59.9 | 59.9 |
+| 8 CPUs, heavy rain | 9.2 | **8.5** | 59.9 | 59.9 |
+| 4 CPUs, dry | 9.1 | **8.4** | 59.6 | 59.9 |
+| 4 CPUs, heavy rain | 9.9 | **8.9** | 55.5 | **57.9** |
+
+The PPU's wait for reports in heavy rain fell from ~0.35 to ~0.03 ms per flip. Checked at 30 fps in heavy rain: 680,000 reports
+and 1 million counts, none wrong. On the Deck, together with P11 (**Deck test 5**, section 7): heavy rain 48.9 -> 55.4 fps, dry 58.4 -> 59.8.
+
+Left: queue submission, acquire and present take ~0.5 ms a frame on the PC's render thread; a submission thread could take
+them. OpenGL runs at 30 fps mode sometimes hold only 24 fps, waiting in the buffer swap (P11 build too; cause unknown).
+
+The ideas as first listed, apart from the clears not done:
 
 - Presenting at 1280x800 copies the frame to `g_present_img` and then draws it with a gamma function (`present_pass()`,
   `rsx_vk.cpp:2705`). When no mip level is needed, sample the surface directly and leave the `pow` out at gamma 1.
@@ -917,7 +947,8 @@ In order of what a player notices:
    first two runs are check mode). P7 (written 2026-12-24) -> **Deck test 4** (`out/deck_bench_p3t4/`, `sh run_all.sh`, ~75 minutes: `F1CE_PIN` 0 / 5 / 3,
    and it replaces test 3: check mode and `F1CE_WRITE_WATCH=0` runs are in it): all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
    and ask the user whether to go on.
-4. P3 step 2, P8, P9, P10, P11 in the order the Deck profile suggests (heavy rain needs them most), then P12-P14.
+4. P11, P13 (done 2026-12-24) -> **Deck test 5** (`out/deck_bench_p3t5/`): the goals of section 4 are met, heavy rain just so.
+5. Open: P10 and P12 (race start), P8, P9, P3 step 2 (more headroom in heavy rain), P14.
 
 One AppImage per test (`linux/build_from_windows.sh`, `COMPAT=0` leaves the no-AVX2 build out) with the switches for the
 A/B, as in `out/deck_bench_w12w11/DECK_BENCH_COMMANDS.txt`; warm-up run first, new shader text means a new shader cache.
@@ -996,6 +1027,27 @@ no errors. P6 check mode: 6.1 million answers, 0 wrong.
   The render thread's own time hardly moves (0.2 ms); the 15% of the plan are not there.
 - Heavy rain in 30 fps mode: 29.7-29.8 fps in all three (no P6 / P6 / P6 + bound), p99 35.8-36.2 ms, 8.7-9.1 W.
 - Against "Done means": dry 59.0 of 59.5 fps, p99 24.0 of 21 ms, 13.5 of 14 W; heavy rain 49.5 of 55 fps. Rain needs P8-P11 / P13.
+
+**Deck test 5, results (2026-12-24).** `out/deck_bench_p3t5/` (`results/`), P7 build ("old") against P11 + P13, same settings and place,
+means of 2 alternating runs; 16 runs, no errors. Check run in heavy rain: 418 million draw answers, 3.95 million occlusion counts,
+2.58 million reports, none wrong.
+
+| | dry: old | P11 + P13 | copy forced | rain: old | P11 + P13 | copy forced |
+|---|---|---|---|---|---|---|
+| fps | 58.4 | **59.8** | 60.0 | 48.9 | **55.4** | 55.4 |
+| p90 / p99 ms | 21.3 / 26.2 | 17.3 / **20.6** | 17.2 / 21.0 | 27.8 / 32.2 | 23.1 / **28.8** | 22.6 / 28.0 |
+| render thread ms (idle) | 14.5 (1.6) | 12.9 (3.3) | 13.0 (3.2) | 17.7 (0.7) | 15.2 (1.6) | 15.1 (1.7) |
+| CPU ms, all threads | 71.5 | 73.8 | 73.8 | 93.0 | 92.2 | 91.4 |
+| GPU ms | 13.1 | 12.3 | 12.4 | 17.1 | 15.8 | 15.8 |
+| W | 14.2 | 11.7 | 12.4 | 15.1 | 15.1 | 15.1 |
+
+- Against "Done means": dry met (59.8 fps, p99 20.6 ms, 11.7 W); heavy rain met on average but without margin (runs of 54.9 and 55.8
+  against 55).
+- A direct read of an occlusion count costs 0.33-0.45 us on the Deck, so the renderer switched to GPU copies by itself in every
+  P13 run: "copy forced" is the same thing, and the automatic choice is right.
+- Heavy rain in 30 fps mode (one run): 29.9 fps, p99 35.7 ms, 8.6 W.
+- What limits heavy rain now: the APU sits at its 15 W limit, the GPU is busy 85-88% and the render thread idles 1.6 ms a frame.
+  All three are close together, so less CPU work in any thread (P8, P9) should help through the power budget; not proven.
 
 **Missing baselines.** (Heavy rain in 60 fps mode: done, the "old" columns above.) The Deck was never measured in 30 fps
 mode on main's code. The AppImage of the W12 test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only
