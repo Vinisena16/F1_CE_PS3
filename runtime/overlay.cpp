@@ -1860,11 +1860,12 @@ void draw_timing_tower(ImDrawList* dl, float W, float H) {
     const float y1 = y0 + g_tower.count * row_h;
     f1_frame(dl, ImVec2(x0, y0), ImVec2(x0 + bw, y1), U);
 
-    // Subtle bottom-right resize grip (brightens on hover/drag)
-    const ImU32 grip_col = g_tower_ui.hover_grip ? IM_COL32(255, 255, 255, 230) : IM_COL32(220, 224, 232, 110);
-    const float g1 = 4.0f * S, g2 = 9.0f * S;
-    dl->AddLine(ImVec2(x0 + bw - g1, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g1), grip_col, 1.3f);
-    dl->AddLine(ImVec2(x0 + bw - g2, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g2), grip_col, 1.3f);
+    // Subtle bottom-right resize grip (scales with resolution and tower scale; brightens on hover/drag)
+    const ImU32 grip_col = g_tower_ui.hover_grip ? IM_COL32(255, 255, 255, 240) : IM_COL32(220, 224, 232, 150);
+    const float g1 = 5.0f * U, g2 = 10.5f * U;
+    const float g_thick = std::max(1.3f, 1.4f * S);
+    dl->AddLine(ImVec2(x0 + bw - g1, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g1), grip_col, g_thick);
+    dl->AddLine(ImVec2(x0 + bw - g2, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g2), grip_col, g_thick);
 }
 
 // ------------------------------------------------------------------ Steward / Penalty banner (hle_penalties.cpp)
