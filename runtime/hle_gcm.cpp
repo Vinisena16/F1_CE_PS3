@@ -582,7 +582,30 @@ void sync_get() { if (g_my_get != g_cur_get) set_get(g_cur_get); }
 // the front end's own methods (the parser thread); everything else goes to the renderer (rq_method)
 void exec_method(u32 method, u32 arg) {
     switch (method) {
-        case 0x0050: defer_st32(g.control_addr + 8, arg); g_front_ref = arg; break;   // NV406E_SET_REFERENCE
+        case 0x0050:   // NV406E_SET_REFERENCE
+            defer_st32(g.control_addr + 8, arg);
+            g_front_ref = arg;
+            {   // F1CE_RSX_STALL_TEST=<reference> (debug): the RSX stops for 10 s before this reference and 50 ms after it, then
+                // counts the words of the list it is about to run that the game has rewritten meanwhile (must be 0)
+                static const u32 stall = getenv("F1CE_RSX_STALL_TEST") ? (u32)atoi(getenv("F1CE_RSX_STALL_TEST")) : 0;
+                if (stall && arg == stall) {
+                    sleep_usec(9500000);   // (over twice the 4 s after which the game gives up; it waits in the throttle, the list is complete)
+                    u32 list = 0;          // where the ring slot jumps to (its word 16 or 24)
+                    for (u32 k = 0; k <= 0x60 && !list; k += 4) {
+                        const u32 w = ld32(io_to_ea((g_cur_get & ~0xFFFu) + k));
+                        if (w >> 29 == 1) list = io_to_ea(w & 0x1FFFFFFC);
+                    }
+                    std::vector<u32> before(256);
+                    if (list) memcpy(before.data(), gmem(list), 1024);
+                    sleep_usec(500000);
+                    flush_pending();
+                    sleep_usec(50000);
+                    u32 changed = 0;
+                    if (list) for (u32 k = 0; k < 256; k++) changed += memcmp(&before[k], gmem(list + k * 4), 4) != 0;
+                    LOG_I("RSX: stall test at reference %u: list at %08x, %u of its first 256 words rewritten before it ran", arg, list, changed);
+                }
+            }
+            break;
         case 0x0064: rsx_state.sem_offset_406e = arg; break;           // NV406E_SEMAPHORE_OFFSET
         case 0x0068: {                                                  // NV406E_SEMAPHORE_ACQUIRE
             sync_get();

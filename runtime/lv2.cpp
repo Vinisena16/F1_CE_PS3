@@ -489,7 +489,24 @@ SYS(timer_usleep) {
     static const bool old_spin = getenv("F1CE_SPIN_WAIT") != nullptr;
     const u64 us_start = time_usec();
     const u64 tl0 = g_w0tl.load(std::memory_order_relaxed) ? __rdtsc() : 0;
-    if (!old_spin && c.pc == 0x4EF074 && ARG(0) <= 100) rsx_ref_wait();
+    // The game gives up on this wait after 4 s (r27, in timebase ticks) and then starts the next frame, rewriting
+    // the command list the RSX is still to run if it is that far behind: a renderer that takes seconds to start or to compile
+    // a shader ended in a FIFO fault (an OpenGL start with a cold driver cache, 2026-12-24). The throttle below does not help:
+    // it lets go at one frame behind, inside this loop, with the limit long passed. So the sleep only returns when the
+    // reference has arrived. r26 -> the control registers' address, r31 + 52: the reference waited for, in both programs.
+    // F1CE_REF_WAIT_LIMIT=1: the game's limit, as before.
+    static const bool game_limit = getenv("F1CE_REF_WAIT_LIMIT") != nullptr;
+    if (!old_spin && !game_limit && c.pc == (g_online_image ? 0x4AA2F4u : 0x4EF074u) && ARG(0) <= 100) {
+        const u32 ref = ld32((u32)c.r[26]) + 8, want = (u32)c.r[31] + 52;
+        u64 from = us_start;
+        do {
+            rsx_ref_wait();
+            if (g_rsx_starting) from = time_usec();   // (no limit while the renderer starts, as below)
+        } while ((s32)(ld32(ref) - ld32(want)) < 0 && time_usec() - from < 15000000);
+        const u64 us = time_usec() - us_start, limit = c.r[27] * 1000000 / 79800000;
+        static u32 n = 0;
+        if (us > limit && n++ < 20) LOG_I("PPU waited %llu us for the RSX's reference (the game's limit: %llu us)", (unsigned long long)us, (unsigned long long)limit);
+    } else if (!old_spin && c.pc == 0x4EF074 && ARG(0) <= 100) rsx_ref_wait();
     else sleep_usec(ARG(0));
     if (tl0) w0tl('Z', 255, w0tl_ppu(), (u32)ARG(0), c.pc == 0x4EF074, w0tl_ns(__rdtsc() - tl0));
     {   // with F1CE_PROFILE: the main thread's sleeps, for the slow-frame lines of hle_gcm.cpp
