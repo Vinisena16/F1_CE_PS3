@@ -1223,6 +1223,9 @@ constexpr DriverIdCode kDriverCodes[22] = {
 };
 
 const char* code_for_driver_hash(u32 id_hash) {
+    const auto& custom = mods::driver_codes();
+    auto it = custom.find(id_hash);
+    if (it != custom.end()) return it->second.c_str();
     static const std::array<u32, 22> hashes = [] {
         std::array<u32, 22> h{};
         for (int i = 0; i < 22; ++i) h[i] = mods::name_hash(kDriverCodes[i].id);
@@ -1350,8 +1353,12 @@ void sample_timing_tower(u64 now) {
         return;
     }
     const u64 sflags = mem::readable(tl + 2056, 8) ? ld64(tl + 2056) : 0;
+    const u32 total_laps = mem::readable(tl + 0x1A24, 4) ? ld32(tl + 0x1A24) : 0;
     const bool is_race_bit = (sflags & (1ull << 61)) != 0;
     const bool is_race_session = (sflags & 0xE000000000000000ull) != 0;
+    // F1 TV (Watch Race) sets bit 59 with bits 63..60 clear (sflags top nibble 0x08..0x0F) and a real race lap count
+    // (2..200), whereas Qualifying/Practice sets bit 60 (0x1D...) and Time Trial has total_laps == 0/4000.
+    const bool is_f1tv_race = ((sflags & 0xF800000000000000ull) == (1ull << 59)) && total_laps >= 2 && total_laps <= 200;
     const float dt = std::bit_cast<float>(ld32(0x10041BA8));
     const u32 tick = ld32(0x100DB35C);
     if (!(dt > 0.005f && dt < 0.05f)) {
@@ -1439,7 +1446,7 @@ void sample_timing_tower(u64 now) {
             else if (snaps[i].pos != first_pos) has_native_pos = true;
         }
     }
-    const bool quali_sheet = !is_race_session;
+    const bool quali_sheet = !(is_race_session || is_f1tv_race);
     std::sort(order, order + cnt, [&](int a, int b) {
         if (quali_sheet) {
             const int ta = snaps[a].best_ticks > 0 ? snaps[a].best_ticks : 0x7FFFFFFF;
@@ -1447,7 +1454,7 @@ void sample_timing_tower(u64 now) {
             if (ta != tb) return ta < tb;
             return a < b;
         }
-        if (is_race_bit && has_native_pos) {
+        if ((is_race_bit || is_f1tv_race) && has_native_pos) {
             const int pa = (snaps[a].pos >= 1 && snaps[a].pos <= 22) ? snaps[a].pos : 99;
             const int pb = (snaps[b].pos >= 1 && snaps[b].pos <= 22) ? snaps[b].pos : 99;
             if (pa != pb) return pa < pb;
@@ -1457,8 +1464,8 @@ void sample_timing_tower(u64 now) {
         return a < b;
     });
 
-    const int ref_idx = (human_idx >= 0) ? human_idx : (cnt > 0 ? order[0] : -1);
-    const bool tv_mode = (human_idx < 0);
+    const bool tv_mode = (human_idx < 0) || is_f1tv_race;
+    const int ref_idx = (!tv_mode && human_idx >= 0) ? human_idx : (cnt > 0 ? order[0] : -1);
     bool sector_crossed = false;
     if (ref_idx >= 0) {
         const CarSnap& ref = snaps[ref_idx];
@@ -1504,8 +1511,8 @@ void sample_timing_tower(u64 now) {
         const CarSnap& cs = snaps[order[r]];
         TowerRow& tr = g_tower.rows[r];
         tr.slot = cs.slot;
-        tr.pos = (!quali_sheet && is_race_bit && has_native_pos && cs.pos >= 1 && cs.pos <= 22) ? cs.pos : (r + 1);
-        tr.is_human = quali_sheet ? cs.is_human : ((!tv_mode && cs.is_human) || (tv_mode && r == 0));
+        tr.pos = (!quali_sheet && (is_race_bit || is_f1tv_race) && has_native_pos && cs.pos >= 1 && cs.pos <= 22) ? cs.pos : (r + 1);
+        tr.is_human = quali_sheet ? cs.is_human : (!tv_mode && cs.is_human);
         tr.is_dnf = quali_sheet ? (cs.best_ticks <= 0) : cs.is_dnf;
         tr.is_in_pit = !quali_sheet && !cs.is_dnf && cs.is_in_pit;
         tr.is_ahead = (!quali_sheet && !tv_mode && ref_idx >= 0) && (tr.pos < snaps[ref_idx].pos);
@@ -1853,11 +1860,12 @@ void draw_timing_tower(ImDrawList* dl, float W, float H) {
     const float y1 = y0 + g_tower.count * row_h;
     f1_frame(dl, ImVec2(x0, y0), ImVec2(x0 + bw, y1), U);
 
-    // Subtle bottom-right resize grip (brightens on hover/drag)
-    const ImU32 grip_col = g_tower_ui.hover_grip ? IM_COL32(255, 255, 255, 230) : IM_COL32(220, 224, 232, 110);
-    const float g1 = 4.0f * S, g2 = 9.0f * S;
-    dl->AddLine(ImVec2(x0 + bw - g1, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g1), grip_col, 1.3f);
-    dl->AddLine(ImVec2(x0 + bw - g2, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g2), grip_col, 1.3f);
+    // Subtle bottom-right resize grip (scales with resolution and tower scale; brightens on hover/drag)
+    const ImU32 grip_col = g_tower_ui.hover_grip ? IM_COL32(255, 255, 255, 240) : IM_COL32(220, 224, 232, 150);
+    const float g1 = 5.0f * U, g2 = 10.5f * U;
+    const float g_thick = std::max(1.3f, 1.4f * S);
+    dl->AddLine(ImVec2(x0 + bw - g1, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g1), grip_col, g_thick);
+    dl->AddLine(ImVec2(x0 + bw - g2, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g2), grip_col, g_thick);
 }
 
 // ------------------------------------------------------------------ Steward / Penalty banner (hle_penalties.cpp)

@@ -656,6 +656,73 @@ const std::map<std::string, u32>& mods::engine_values() {
     return v;
 }
 
+// Driver 3-letter abbreviations from the active season pack's entities.bin (update.wad preferred over offline.wad).
+const std::map<u32, std::string>& mods::driver_codes() {
+    static const std::map<u32, std::string> v = [] {
+        std::map<u32, std::string> codes;
+        const auto& ix = index();
+        const u32 h_ent = mods::name_hash("entities.bin");
+        stdfs::path ent_path;
+        for (const char* wad_name : {"update.wad", "offline.wad"}) {
+            auto wit = ix.wads.find(wad_name);
+            if (wit == ix.wads.end()) continue;
+            auto fit = wit->second.find(h_ent);
+            if (fit != wit->second.end()) {
+                ent_path = fit->second;
+                break;
+            }
+        }
+        if (ent_path.empty()) return codes;
+        FILE* f = open_read(ent_path);
+        if (!f) return codes;
+        fseek(f, 0, SEEK_END);
+        long fsz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (fsz < 12 || fsz > 16 * 1024 * 1024) {
+            fclose(f);
+            return codes;
+        }
+        std::vector<u8> buf((size_t)fsz);
+        if (fread(buf.data(), 1, buf.size(), f) != buf.size()) {
+            fclose(f);
+            return codes;
+        }
+        fclose(f);
+        auto rd32 = [&](size_t o) -> u32 {
+            return ((u32)buf[o] << 24) | ((u32)buf[o + 1] << 16) | ((u32)buf[o + 2] << 8) | (u32)buf[o + 3];
+        };
+        const u32 rec_sz = rd32(4);
+        const u32 count = rd32(8);
+        if (rec_sz < 36 || rec_sz > 4096 || count > 256) return codes;
+        size_t pos = 12;
+        for (u32 i = 0; i < count; ++i) {
+            if (pos + rec_sz + 12 > buf.size()) break;
+            const u32 id_hash = rd32(pos);
+            const u32 abbr_off = rd32(pos + 6 * 4);
+            const u32 abbr2_off = rd32(pos + 8 * 4);
+            const u32 pool_sz = rd32(pos + rec_sz);
+            const size_t pool_start = pos + rec_sz + 4;
+            if (pool_start + pool_sz + 8 > buf.size()) break;
+            const u32 off = (abbr_off < pool_sz) ? abbr_off : abbr2_off;
+            if (id_hash != 0xA006D293u && off < pool_sz) {
+                std::string s;
+                for (u32 k = off; k < pool_sz && buf[pool_start + k] != 0 && s.size() < 3; ++k) {
+                    char ch = (char)buf[pool_start + k];
+                    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) s.push_back(ch);
+                }
+                if (s.size() >= 2) codes[id_hash] = s;
+            }
+            pos = pool_start + pool_sz + 8;
+        }
+        if (!codes.empty()) {
+            LOG_I("mods: driver abbreviations from the season pack: %zu drivers", codes.size());
+        }
+        return codes;
+    }();
+    return v;
+}
+
 // probe at 0x4A528: Wad::open (0x4A4B8, r30 = the archive) is about to hash the entry name, r4 = {u32 length,
 // u32 string}. F1CE_WAD_NAMES=<file> appends every new name to that file (paths are only stored as hashes in the
 // archives: tools/wad_names.py merges these into tools/wad_names.txt).
