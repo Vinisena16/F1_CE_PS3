@@ -378,6 +378,7 @@ void set_thread_name(const char* name) {
     char n[16];   // (at most 15 characters)
     snprintf(n, sizeof(n), "%s", name);
     pthread_setname_np(pthread_self(), n);
+    place_undo_inherited();
 #endif
 }
 
@@ -398,6 +399,7 @@ void log_thread_cpu() {
     std::thread([] {
         set_thread_name("thread report");
         log_thread_cpu_now();
+        place_report();
         busy = false;
     }).detach();
 }
@@ -964,13 +966,12 @@ PPUThread* thread_create(u32 entry_opd, u64 arg, s32 prio, u32 stack_size, bool 
     return t.get();
 }
 
-void place_thread(int kind);
 void profile_register_thread();   // below (host profiler)
 static void thread_body(PPUThread* t) {
     t_self = t;
     set_thread_name(("ppu " + t->name).c_str());
     if (t->id == 0x01000000) {
-        place_thread(1);
+        place_thread(PLACE_MAIN);
         raise_thread_priority();
         if (getenv("F1CE_HOST_PROFILE_MAIN")) profile_register_thread();   // (the host profiler samples main only)
     }
@@ -1096,32 +1097,6 @@ void start_profiler() {
             hist.clear();
         }
     }).detach();
-}
-
-// With at least 12 logical processors (assumed two per core): the renderer gets a core, with its second logical processor
-// left to the rest of the process, and the SPU workers stay off it, so their polling does not slow the renderer down.
-// The renderer only prefers its processor (ideal processor), it is not bound to it: hard-pinned, it sometimes did not run
-// for 10-30 ms while something above its priority held that processor (not one of our threads: HIGHEST priority did not
-// help), and the flip label the vblank handler released was taken a vblank late every 0.25-0.5 s (30 fps average, 1% low
-// ~16 at Silverstone). F1CE_PIN=1 also gives the main PPU thread a core, F1CE_PIN=0 leaves all threads to the system.
-void place_thread(int kind) {
-#ifdef _WIN32
-    static const char* pin = getenv("F1CE_PIN");
-    DWORD_PTR proc_mask = 0, sys_mask = 0;
-    GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask);
-    const u32 n = proc_mask == sys_mask ? GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) : 0;   // (not with F1CE_CPUS)
-    if ((pin && pin[0] == '0') || n < 12 || n > 64 || (n & 1)) return;
-    const u64 all = n == 64 ? ~0ull : (1ull << n) - 1;
-    const bool only_rsx = !pin || pin[0] != '1';
-    if (only_rsx && kind == 1) return;
-    if (kind == 0) {
-        PROCESSOR_NUMBER p = {0, (BYTE)(n - 2), 0};
-        if (!SetThreadIdealProcessorEx(GetCurrentThread(), &p, nullptr)) LOG_W("place_thread: ideal processor not set");
-        return;
-    }
-    const u64 mask = kind == 1 ? 1ull << (n - 4) : all >> (only_rsx ? 2 : 4);
-    if (!SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)mask)) LOG_W("place_thread: affinity not set");
-#endif
 }
 
 // Threads on the frame's critical path (the main PPU thread, SPURS task threads: main waits for their flags) run above

@@ -234,6 +234,12 @@ template <class CV, class Lock, class Pred> bool cv_wait_us(CV& cv, Lock& lk, u6
     }
     return true;
 }
+// thread_place.cpp: which processors a thread may use (F1CE_PIN)
+enum ThreadPlace { PLACE_RENDERER, PLACE_MAIN, PLACE_WORKER, PLACE_ANYWHERE };
+void place_thread(ThreadPlace kind);
+void place_undo_inherited();
+void place_sample();
+void place_report();
 void raise_thread_priority(bool highest = false);   // core.cpp: threads on the frame's critical path (F1CE_PRIO=0: off)
 void lower_thread_priority(int nice);               // core.cpp: background threads, Linux only (F1CE_PRIO=0: off)
 u64 process_cpu_usec();   // user + kernel time of all threads

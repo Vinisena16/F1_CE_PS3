@@ -21,7 +21,6 @@ void futex_wake(std::atomic<u32>* a, u32 n);
 double watch_after();   // core.cpp (debug)
 u64 dma_count(int k);   // spu.cpp (profiling)
 void line_written(u32 ea);         // core.cpp: a write under the lock (fails SPU PUTLLCs on the line)
-void place_thread(int kind);   // core.cpp
 void joblist_kick(u32 queue, u32 value);   // hle_joblist.cpp (F1CE_JOBLIST_LOG): ready stores, workers entering
 extern std::atomic<bool> g_w0tl;           // hle_joblist.cpp (F1CE_W0_TIMELINE): workload runs
 void w0tl(char kind, u32 who, u32 a, u32 b, u32 c, u32 d);
@@ -521,7 +520,7 @@ static void check_long_runs() {
 
 void spu_worker(u32 num) {
     set_thread_name(("spu w" + std::to_string(num)).c_str());
-    place_thread(2);
+    place_thread(PLACE_WORKER);
     lower_thread_priority(5);
     if (!getenv("F1CE_HOST_PROFILE_RSX") && !getenv("F1CE_HOST_PROFILE_MAIN") && !getenv("F1CE_HOST_PROFILE_TASKS")) profile_register_thread();
     auto spu = std::make_unique<SPUThread>();
@@ -1074,6 +1073,8 @@ const u8* task_image(u32 elf) {
 
 void run_task(u32 tid, Task t) {
     set_thread_name("spu task");
+    static thread_local bool placed = false;
+    if (!placed) { placed = true; place_thread(PLACE_WORKER); }
     auto spu = take_task_context(t.elf);
     {
         std::lock_guard lk(g_live_m);

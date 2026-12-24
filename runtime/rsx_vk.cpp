@@ -1069,6 +1069,7 @@ void start_workers() {
     if (const char* e = getenv("F1CE_COMPILE_THREADS")) n = std::clamp(atoi(e), 1, 32);
     LOG_I("rsx: %d pipeline threads", n);
     for (int i = 0; i < n; i++) std::thread([] {
+        place_thread(PLACE_WORKER);
         lower_thread_priority(10);
         for (;;) {
             std::function<void()> job;

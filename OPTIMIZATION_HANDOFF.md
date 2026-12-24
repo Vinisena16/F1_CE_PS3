@@ -4,7 +4,8 @@ For the next Claude Code session, which writes and tests the code on branch `opt
 2e72c0b). **State 2026-12-23: P0, P1, P2 and step 1 of P3 are written and measured on the PC (see "Done" in each item),
 committed; Deck test 1 is done (section 7): GPU cycles -40%, heavy rain +8% fps, now CPU-bound. P4 is written, measured and
 checked on the PC, and so are P5 and P6. Deck test 2 (P4 + P5) is done (section 7): SPU work -40%, dry 50.6 -> 55.2 fps, heavy rain
-42.2 -> 44.9. P7 is next, then Deck test 3 (P6 + P7).** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
+42.2 -> 44.9. Deck test 4 (P6 + P7, replaces test 3) is done (section 7): P6 +5% fps,
+P7 +1 to +2%. Dry 59 fps, heavy rain 49.5.** Part 1 is the open work, P0-P14. Part 2 is the record of phases 1 and 2 (W1-W15,
 2026-12-20/21): read it only where part 1 points to it.
 
 The plan itself was made without changing game code. The steps P1-P6 were written as scratch builds outside the source tree and
@@ -48,7 +49,7 @@ P8-P11 as well (estimate: another 5-6 ms of CPU per PC frame, 8-9 on the Deck) a
 | P4 | SPU scheduler without the thundering herd, job grabs in batches | CPU -7.4 ms per frame | medium / medium |
 | P5 | covered geometry pieces straight from guest memory | CPU -9.5 ms per frame on top of P4 | large / medium |
 | P6 | write tracking instead of hashing vertex, index and texture data | render thread -1.5 ms, CPU -2.6 ms | medium / medium |
-| P7 | thread placement on Linux and 4-core Windows | render thread -15% | small / needs the Deck |
+| P7 | thread placement on Linux and 4-core Windows | render thread -15% on main's code, **none after P4-P6** | small / needs the Deck |
 | P8 | w0 and audio jobs without the job manager | est. -2.5 to -3 ms | large / medium |
 | P9 | skinned pieces straight from guest memory | est. -1.5 ms | large / medium |
 | P10 | cheaper SPURS task start (was W14) | est. -0.3 to -0.6 ms, shorter race-start hitch | medium / medium |
@@ -762,6 +763,47 @@ above `place_thread`). Variant to compare: main on that core's second logical pr
 set (`F1CE_CPUS`, a user's `taskset`). Same for Windows with 8 logical processors. `F1CE_PIN=0` turns it off.
 **Verify.** Deck, three alternating pairs: render thread ms, p99, W.
 
+**Written (2026-12-24): off by default outside 12+ CPU Windows, because it no longer gains on the PC.** `runtime/thread_place.cpp`
+reads the real cores (Windows: `GetLogicalProcessorInformationEx`; Linux: sysfs), inside the process's own mask, and picks the last
+of the fast cores. `F1CE_PIN`: 0 off; 5 one core free of SPU workers, tasks and pipeline threads, renderer free; 3 the same with
+the renderer bound to both processors of that core; 4 also every other thread off it; 2 main shares the core; 1 main has its own.
+Log lines `threads:` (the plan, and how often the renderer is on its core at the flip).
+
+PC (5600G), P6 + P7 build, 60 fps held, means of 2 alternating runs, ms per frame:
+
+| | render thread | main | all threads | p99 ms |
+|---|---|---|---|---|
+| 8 CPUs dry: off (4 runs) | **8.2** | 5.3 | **44.5** | 17.6 |
+| renderer free (5) | 8.8 | 5.8 | 47.6 | 17.6 |
+| main shares the core (2) | 8.8 | 5.9 | 46.8 | 17.4 |
+| renderer bound (3) | 8.7 | 5.9 | 46.6 | 17.4 |
+| bound, all others off (4) | 8.9 | 6.1 | 47.2 | 17.4 |
+| 8 CPUs heavy rain: off / 3 / 4 | 10.3 / 10.3 / 10.7 | 6.2 / 6.7 / 6.6 | 55.8 / 56.2 / 57.6 | 17.7 / 17.6 / 17.8 |
+| 12 CPUs dry: off / default / 3 | 7.6 / 7.9 / 7.9 | 5.0 / 5.1 / 5.3 | 42.0 / 42.1 / 41.8 | 17.5 / 17.5 / 17.5 |
+
+- The -15% was measured on main's code. Likely reason it is gone (not proven): P4-P6 took ~40% of the SPU work away, so the
+  renderer's core has little competition, and the workers squeezed onto three cores now cost more.
+- With the renderer left free it was on the free core in only 20-45% of the frames, in spite of the ideal processor.
+- The placement Windows has had with 12+ CPUs shows no gain here either (0.3 ms the wrong way, close to the noise). Left on as it
+  was; removing it is a decision of its own. What did change there: tasks and pipeline threads keep off the core too, and on a
+  processor with two kinds of core a fast one is taken (before: the last two logical processors, slow ones). Not tested on such a processor.
+- These PC runs are not CPU-bound, the Deck is: that is why Deck test 4 still asks. It said +1-2% for `F1CE_PIN=5`.
+- **Decision (user, 2026-12-24):** keep it, not tied to the Deck, because other machines with few cores may gain too. Defaults unchanged
+  (on with 12+ CPUs on Windows, else `F1CE_PIN=5`); a wider default needs a measurement on another 4-core machine.
+
+Checks: masks in every mode on Linux (WSL, `out/phase3_exe/place_test/`), also under `taskset` and for child threads.
+Game runs with 8 CPUs, no stall lines, no frame over 300 ms: dry 30 fps mode (default), heavy rain 30 fps mode and pause toggle at
+60 fps (both with `F1CE_PIN=3`). A first start of a new exe name spends over a minute building Vulkan pipelines (P6 the same).
+
+**The OpenGL start-up crash seen once here is explained and fixed (2026-12-24), it was not P7.** The game's frame end (0x4EEE18) waits for
+the RSX's reference for at most 4 s, then goes on. Our throttle held main inside that wait, so after a stall of more than ~8 s the
+game gave up twice and rewrote the list the RSX was about to run: "unmapped IO offset". Now the sleep in that wait returns only
+when the reference has arrived (at most 15 s; `lv2.cpp`, `F1CE_REF_WAIT_LIMIT=1` = as before; f1ce_online: 0x4AA2F4, builds, not
+run). `F1CE_RSX_STALL_TEST=1` + `out/phase3_exe/stall_test.py`: old way 228 of the list's first 256 words rewritten before they ran, on
+OpenGL and Vulkan; new way the game has not begun to write. The crash itself was not provoked. 7 runs each at 4 CPUs: same speed; two of
+the new ones had a burst of 80-300 ms frames while SPU workers stood still together (the PC, not the wait: none in the 8 runs after).
+Not run: the builds without AVX2 (not rebuilt), online play (compiles).
+
 ### P8. w0 and the audio jobs without the job manager
 
 **Why.** After P4-P6 the SPU workers need ~23 ms per PC frame: geometry 37%, w0's jobs 18%, **the job manager 15%**,
@@ -845,7 +887,9 @@ In order of what a player notices:
 1. P0, P2, P3 step 1, P1 (written 2026-12-23) -> **Deck test 1** (`out/deck_bench_p3t1/`, `sh run_all.sh`; old and new
    way by switches in one AppImage; `tools/deck_cycles.py` reads the results): GPU ms, Mcycles, W; heavy rain.
 2. P4, P5 (written 2026-12-23) -> **Deck test 2** (`out/deck_bench_p3t2/`, `sh run_all.sh`): fps, p99, SPU ms.
-3. P6 (written 2026-12-23), P7 -> **Deck test 3**: all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
+3. P6 (written 2026-12-23) -> **Deck test 3** (`out/deck_bench_p3t3/`, `sh run_all.sh`, `F1CE_WRITE_WATCH=0` against 1; its
+   first two runs are check mode). P7 (written 2026-12-24) -> **Deck test 4** (`out/deck_bench_p3t4/`, `sh run_all.sh`, ~75 minutes: `F1CE_PIN` 0 / 5 / 3,
+   and it replaces test 3: check mode and `F1CE_WRITE_WATCH=0` runs are in it): all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
    and ask the user whether to go on.
 4. P3 step 2, P8, P9, P10, P11 in the order the Deck profile suggests (heavy rain needs them most), then P12-P14.
 
@@ -909,6 +953,23 @@ P6 is not in it.
   dry 4 -> 0, heavy rain 42 -> 12 (both runs together). The frame of 200-240 ms at the race start is in all 13 runs, old and new (P12).
 - 30 fps mode averages 29.8, not 30.0, old and new alike: a frame now and then misses its tick although the render
   thread is idle for 9-13 ms. That is pacing, not speed; not looked into yet.
+
+**Deck test 4, results (2026-12-24).** `out/deck_bench_p3t4/` (`results/`), same settings and place, means of 2 alternating runs; 22 runs,
+no errors. P6 check mode: 6.1 million answers, 0 wrong.
+
+| | dry: without P6 | with P6 | + P7 free (`F1CE_PIN=5`) | + P7 bound (3) | rain: without P6 | with P6 | + P7 free | + P7 bound |
+|---|---|---|---|---|---|---|---|---|
+| fps | 55.9 | 58.6 | **59.0** | 59.0 | 46.1 | 48.4 | **49.5** | 49.1 |
+| p90 / p99 ms | 24.1 / 28.9 | 21.2 / 25.2 | 20.1 / **24.0** | 20.5 / 24.8 | 29.7 / 35.3 | 28.3 / 33.1 | 27.5 / **32.1** | 28.3 / 33.0 |
+| render thread ms | 15.5 | 14.5 | 14.3 | 14.4 | 19.1 | 17.8 | 17.6 | 17.5 |
+| CPU ms, all threads | 70.3 | 71.5 | 71.7 | 72.4 | 93.5 | 94.9 | 95.8 | 94.5 |
+| W | 14.4 | 13.8 | 13.5 | 13.3 | 15.1 | 15.1 | 15.0 | 15.0 |
+
+- P6 works as on the PC: the render thread saves 1.0-1.3 ms, `mprotect` is cheap enough.
+- P7 is a small gain: both "free" runs beat both "off" runs in fps and p99, dry and rain, but by 1-2% and always run after them.
+  The render thread's own time hardly moves (0.2 ms); the 15% of the plan are not there.
+- Heavy rain in 30 fps mode: 29.7-29.8 fps in all three (no P6 / P6 / P6 + bound), p99 35.8-36.2 ms, 8.7-9.1 W.
+- Against "Done means": dry 59.0 of 59.5 fps, p99 24.0 of 21 ms, 13.5 of 14 W; heavy rain 49.5 of 55 fps. Rain needs P8-P11 / P13.
 
 **Missing baselines.** (Heavy rain in 60 fps mode: done, the "old" columns above.) The Deck was never measured in 30 fps
 mode on main's code. The AppImage of the W12 test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only

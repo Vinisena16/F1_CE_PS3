@@ -56,6 +56,7 @@ endif()
 set(RUNTIME_SOURCES
   runtime/core.cpp
   runtime/write_watch.cpp
+  runtime/thread_place.cpp
   runtime/loader.cpp
   runtime/self_decrypt.cpp
   runtime/lv2.cpp

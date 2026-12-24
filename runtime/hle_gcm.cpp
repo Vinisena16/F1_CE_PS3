@@ -24,7 +24,6 @@ bool shake_filter_on();   // hle_physics.cpp
 void log_thread_cpu();    // core.cpp
 u64 g_rsx_idle_us = 0;   // profiling: time the FIFO reader waited for the PPU (read by rsx_gl.cpp)
 
-void place_thread(int kind);      // core.cpp
 void profile_register_thread();   // core.cpp (host profiler)
 
 extern u32 g_ticks_per_frame_ea;
@@ -285,6 +284,7 @@ void pace_ticks() {
 void log_cpu_use() {
     static u64 window = time_usec(), last_cpu = process_cpu_usec(), flips = 0;
     flips++;
+    place_sample();
     u64 now = time_usec();
     if (now - window < 5000000) return;
     u64 cpu = process_cpu_usec();
@@ -1267,7 +1267,7 @@ void rsx_parse() {
 // the parser runs here and calls the renderer directly, as before)
 void rsx_thread() {
     set_thread_name("rsx");
-    place_thread(0);
+    place_thread(PLACE_RENDERER);
     if (getenv("F1CE_HOST_PROFILE_RSX")) profile_register_thread();
     g_rq_on = !(getenv("F1CE_FIFO_THREAD") && atoi(getenv("F1CE_FIFO_THREAD")) == 0);
     LOG_I("rsx: FIFO parsing %s", g_rq_on ? "on its own thread (render queue)" : "on the RSX thread");

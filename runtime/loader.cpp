@@ -166,6 +166,7 @@ bool spawn_sibling(const char* stem, const std::string& game, const std::vector<
     std::vector<char*> cargv;
     for (std::string& a : argv) cargv.push_back(a.data());
     cargv.push_back(nullptr);
+    place_undo_inherited();   // (the new process would keep this thread's processors as its own)
     pid_t pid;
     return posix_spawn(&pid, argv[0].c_str(), nullptr, nullptr, cargv.data(), environ) == 0;
 #endif
