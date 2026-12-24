@@ -52,9 +52,9 @@ P8-P11 as well (estimate: another 5-6 ms of CPU per PC frame, 8-9 on the Deck) a
 | P7 | thread placement on Linux and 4-core Windows | render thread -15% on main's code, **none after P4-P6** | small / needs the Deck |
 | P8 | w0 and audio jobs without the job manager | est. -2.5 to -3 ms | large / medium |
 | P9 | skinned pieces straight from guest memory | est. -1.5 ms | large / medium |
-| P10 | cheaper SPURS task start (was W14) | est. -0.3 to -0.6 ms, shorter race-start hitch | medium / medium |
+| P10 | cheaper SPURS task start (**done 2026-12-24**) | 36-43 -> 11 us per start, race-start frame -7%, **on the Deck -17%** | medium / medium |
 | P11 | cache-friendly lookups in `draw()` (**done 2026-12-24**) | -0.7 to -0.9 ms on the render thread at 8 CPUs, +6% fps in heavy rain at 4 CPUs | medium / low |
-| P12 | the remaining slow frames | p99, race start | see there |
+| P12 | the remaining slow frames (**log thread, rarer cache saves done 2026-12-24**) | p99 | see there |
 | P13 | leaner Vulkan frame (**done 2026-12-24**; huge pages not done) | -0.6 to -0.7 ms on the render thread at 8 CPUs, +4% fps in heavy rain at 4 CPUs; Deck with P11: heavy rain +13% fps | medium / low |
 | P14 | later or optional | see there | optional |
 
@@ -827,13 +827,23 @@ the existing run-twice harness (`F1CE_GEOM_NJ=2`).
 
 ### P10. SPURS task start (was W14)
 
-`run_task()` (`hle_spurs.cpp:921`) compares the whole 256 KB local store with the task's image before each run: 512 KB
-of memory traffic, measured now at **42-60 us** (not the 18-21 us of W14), 540-770 starts per second; the race start
-runs ~900 TerrainCollider tasks in two frames. Keep per ELF a map of the 128-byte lines that were ever found changed. At
-a start restore those, and compare one eighth of the rest in turn; a changed line found there joins the map and is
-logged. First run with the full compare at every start and count lines outside the map: only when that stays 0 after the
-first 100 starts, over several tracks, may the partial compare become the default. Expected -0.3 to -0.6 ms per frame
-and ~10 ms of the race-start hitch (estimate).
+**Written 2026-12-24** (`load_task_image()`, `hle_spurs.cpp`; `F1CE_TASK_LOAD=0` = as before). Nearly all tasks of a race are
+the TerrainCollider (ELF 0x10082500; 0x100C3580 starts only now and then): code 03000-1358f, data and bss 13600-2188f, then its heap up to ~3997f, stack at the
+end. A start now restores the writable segments plus every line once found changed outside them (stack, kernel area), looks
+at one eighth of the rest in turn, and leaves the heap alone: no segment covers it, a console never clears it either.
+- Reload 36-43 -> ~11 us per start at the race start.
+- Race-start frame: P13 build against this one, 4 CPUs, heavy rain, 2 pairs: 126 / 132 -> 119 / 120 ms. Same exe with
+  `F1CE_TASK_LOAD=0` against 1, 2 pairs: 4 CPUs 128 -> 110 ms, 8 CPUs 89 -> 82 ms (single frames scatter by ~10 ms).
+- Average fps at 4 CPUs in heavy rain unchanged within the noise (58.3 -> 58.7).
+- Checks at 30 fps: `F1CE_TASK_LOAD=2` over 25,000 starts at Monaco in heavy rain (no line outside the list after the first 100 starts);
+  `=4` fills the heap with garbage before every start: Silverstone in heavy rain, all 22 cars cover the same distance as before
+  (mean 1392 m, before 1388-1392 m, 30 s after the start). The time of the start lights varies by itself (27-29 s).
+
+**What the race-start frame is made of** (4 CPUs, ~115 ms, ~800 tasks in ~265 batches): main waits ~67 ms for the tasks, their run time
+is spread evenly over the generated code (no hot spot; DMA copies 12%); ~47 ms are main's own physics.
+**Tried, no gain:** idle task threads and main polling instead of sleeping during such a burst (4 CPUs: 110 -> 154 ms, 8 CPUs:
+no gain); floating-point registers as locals in recomp.py (W6: generated and running, main's part of the frame 46.5 -> 47.4 ms).
+A clearly shorter frame needs a hand-written TerrainCollider or fewer settling ticks, which is the game's own logic.
 
 ### P11. Lookups in `draw()`
 
@@ -876,13 +886,12 @@ programs (~6%, waiting for guest memory; the parse thread could prefetch it), in
 In order of what a player notices:
 1. **Race start:** one frame of ~125 ms at 4 CPUs (Deck 235-243 ms today) and one of ~50 ms. Parts: the TerrainCollider
    burst (P10) and main's own physics (~40%, fns 0x115A24, 0x11D66C, 0x11C150). W6 (floating-point registers as locals)
-   and W7 (no `g_base` reload) in part 2 aim at exactly this code; they do not raise the average.
+   and W7 (no `g_base` reload) in part 2 aim at exactly this code; W6 was tried on
+   2026-12-24 and gave nothing (P10).
 2. **Pipelines built during play:** P1's `variants.bin`.
-3. **Work on the render thread that belongs elsewhere:** `log_msg()` (`core.cpp:62`) writes its line on the calling
-   thread. A disk hiccup there is a slow frame. Queue the lines and write them from one low-priority thread; flush on a
-   fault and at exit. The whole pipeline cache file is written again every 600 frames after a new pipeline (`flip()`,
-   `rsx_vk.cpp:3556`): once a minute at most, and at exit, is enough. It only ever grows: 57 MB for the user, 22 MB on
-   the Deck, 415 MB in `dbg/perf_cache`.
+3. **Work on the render thread that belongs elsewhere (written 2026-12-24):** log lines go to a queue and a thread of their
+   own writes them (errors at once, warnings within ~10 ms, others within ~250 ms; `F1CE_LOG_SYNC=1` = every line at once). The
+   pipeline cache file is written at most once a minute during play. No effect measured: the PC's disk never hiccuped.
 4. **Loading and grid frames** of 70-90 ms: not during play, leave them.
 
 ### P13. Leaner Vulkan frame
@@ -948,7 +957,8 @@ The ideas as first listed, apart from the clears not done:
    and it replaces test 3: check mode and `F1CE_WRITE_WATCH=0` runs are in it): all of it, dry and heavy rain, 60 and 30 fps mode. Compare with "Done means" in section 4
    and ask the user whether to go on.
 4. P11, P13 (done 2026-12-24) -> **Deck test 5** (`out/deck_bench_p3t5/`): the goals of section 4 are met, heavy rain just so.
-5. Open: P10 and P12 (race start), P8, P9, P3 step 2 (more headroom in heavy rain), P14.
+5. P10, P12 (done 2026-12-24) -> **Deck test 6** (`out/deck_bench_p3t6/`, ~35 minutes): the race-start frame.
+6. Open: P8, P9, P3 step 2 (more headroom in heavy rain), P14.
 
 One AppImage per test (`linux/build_from_windows.sh`, `COMPAT=0` leaves the no-AVX2 build out) with the switches for the
 A/B, as in `out/deck_bench_w12w11/DECK_BENCH_COMMANDS.txt`; warm-up run first, new shader text means a new shader cache.
@@ -1049,6 +1059,19 @@ means of 2 alternating runs; 16 runs, no errors. Check run in heavy rain: 418 mi
 - What limits heavy rain now: the APU sits at its 15 W limit, the GPU is busy 85-88% and the render thread idles 1.6 ms a frame.
   All three are close together, so less CPU work in any thread (P8, P9) should help through the power budget; not proven.
 
+**Deck test 6, results (2026-12-24).** `out/deck_bench_p3t6/` (`results/`), P13 build ("old") against P10 + P12, alternating; 10 runs, no errors.
+
+| | dry, 3 runs each: old | P10 + P12 | heavy rain, 1 run each: old | P10 + P12 |
+|---|---|---|---|---|
+| race-start frame ms | 226.7 / 223.4 / 225.9 | **185.2 / 185.6 / 190.1** | 234.6 | **188.5** |
+| fps / p99 ms | 59.9 / 19.2 | 59.9 / 19.0 | 55.6 / 26.8 | 55.7 / 26.7 |
+| W | 11.2 | 10.9 | 15.2 | 15.1 |
+
+- The start frame is 17-20% shorter; the PC had shown 7%. Of the ~187 ms main still waits ~108 ms for ~858 tasks.
+- Averages are unchanged, as expected.
+- New: in a race a task waits **210-310 us** for its thread on the Deck (PC 15-18 us), three batches a frame on main's path. Main is not
+  the limit there now (9 ms of 16.7), so this costs little today; cause (idle states, scheduler, clock) not looked into.
+
 **Missing baselines.** (Heavy rain in 60 fps mode: done, the "old" columns above.) The Deck was never measured in 30 fps
 mode on main's code. The AppImage of the W12 test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only
 warms up the rain shaders):
@@ -1094,7 +1117,7 @@ frame (P0).
 | W3 reports without blocking the render thread | not done; after W1 and W2 few waits are left |
 | W4 OpenGL pacing | not done |
 | W5 ABI-aware calls in the recompiler | done, 12a59ae |
-| W6 FPRs as locals, W7 no `g_base` reload | not done; only for the race-start frame, see P12 |
+| W6 FPRs as locals, W7 no `g_base` reload | W6 tried 2026-12-24: no gain (P10), not kept; W7 not done |
 | W8 attachment layouts for the MSAA images, W13 `usbd` polling | done, 2c6b2f7; W8's optional resolve split is P2 |
 | W9 image layouts, W10 narrow barriers | no gain, reverted |
 | W11 hardware sRGB | measured, declined by the user |

@@ -1,0 +1,3 @@
+# scripts that run on Linux keep LF when Git writes them on Windows
+*.sh text eol=lf
+linux/AppRun text eol=lf

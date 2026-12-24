@@ -361,10 +361,12 @@ are kept on a Deck too.
 | `F1CE_VK_LOAD_CLEAR=0` | Vulkan: clears always as commands inside the pass, not as the pass's load operation |
 | `F1CE_VK_QUERY_COPY=0/1/2` | Vulkan: occlusion counts and GPU timestamps never / always copied to CPU-cached memory by the GPU (not set: copied where the first direct reads are slow); `2`: copied and compared with the direct read (`query copy check:` lines) |
 | `F1CE_ZPASS_SPANS=1` | Vulkan: every occlusion report keeps its own list of queries, as before phase 3 step P13; `2`: also compared with the running totals (`report check:` lines) |
+| `F1CE_TASK_LOAD=0` | SPURS tasks: the whole local store is compared at every start, as before phase 3 step P10; `2`: the same, with a report of the lines tasks change; `3`: the task heap is cleared too; `4`: the heap is filled with garbage (check) |
 | `F1CE_GPU_STAMPS=1` | Vulkan: GPU timestamps at every pass in all frames (default: one frame in 13), for exact `perf gpu passes` lines |
 | `F1CE_REF_WAIT_LIMIT=1` | the game's own 4 s limit on its wait for the RSX at the end of a frame, as before 2026-12-24 (a renderer that stalled for over 8 s then had its command list rewritten: FIFO fault). `F1CE_RSX_STALL_TEST=1` stalls the RSX for 10 s at the first frame and logs how many words of the list were rewritten (must be 0) |
 | `F1CE_CACHE_DIR=<dir>` | shader cache folder instead of `shader_cache/` next to the executable (set by the Linux launcher: the AppImage is read-only) |
 | `F1CE_NO_LOG=1` | no `f1ce_recomp.log` (launcher: "No log file"); info lines are dropped before formatting, warnings and errors still go to the console |
+| `F1CE_LOG_SYNC=1` | every log line is written at once by the thread that logs it, not by the log thread (for a hang or a hard crash) |
 | `F1CE_PM_NATIVE=0` | runs the job manager policy module's functions as SPU code instead of their native versions (`runtime/spu_pm.cpp`) |
 | `F1CE_GEOM_QUEUE_X=<1-6>` | room of the frame job queues w0 / w1 / w2, times the game's (default 4; the w0 job descriptor pool gets 16x; 1 = the game's own buffers, which car LOD 0 overflowed in a full field and when leaving the director replay: freezes, `runtime/hle_geom.cpp`) |
 | `F1CE_GFX_MAIN_EXTRA_MB=<0-160>` | more room for the game's mapped-main surface heap (default 128 on top of its 70 MB; `runtime/hle_gfxmem.cpp`). Full heaps hung or crashed the second race load of season packs with big car textures |

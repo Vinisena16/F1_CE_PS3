@@ -329,6 +329,7 @@ void vblank_display_seen(u64 t, float hz) {
     g_disp_period_us.store(hz >= 59 && hz <= 61 ? (u32)(p + 0.5) : 0, std::memory_order_relaxed);
     g_disp_seen_us.store(t, std::memory_order_release);
 }
+u32 spurs_task_delta(double& run, double& load, double& wait);   // hle_spurs.cpp
 namespace {
 // frame pacing over 5 s: median / 99th percentile / worst flip interval ("1% low" = 1000 / p99), and for each frame over
 // 45 ms what the renderer thread spent it on (semaphore waits = waiting for the game, flip = present + GPU)
@@ -344,10 +345,12 @@ void log_frame_pacing(u64 flip_us) {
     if (last) {
         const u32 d = (u32)(now - last);
         iv.push_back(d);
+        double t_run, t_load, t_wait;
+        const u32 tasks = spurs_task_delta(t_run, t_load, t_wait);
         if (d > 45000 && slow_logged < 400) {
             slow_logged++;
-            LOG_I("pacing: slow frame %.1f ms at %.2f s | renderer: semaphore waits %.1f ms, flip %.1f ms, this flip %.1f ms, %u draws",
-                  d / 1e3, now / 1e6, dsem / 1e3, dfl / 1e3, flip_us / 1e3, (u32)rsx::g_last_frame_draws);
+            LOG_I("pacing: slow frame %.1f ms at %.2f s | renderer: semaphore waits %.1f ms, flip %.1f ms, this flip %.1f ms, %u draws | %u SPURS tasks: run %.1f ms, load %.1f, main waited %.1f",
+                  d / 1e3, now / 1e6, dsem / 1e3, dfl / 1e3, flip_us / 1e3, (u32)rsx::g_last_frame_draws, tasks, t_run, t_load, t_wait);
             // a stall (frames of a few hundred ms with the SPUs idle, 2026-11-25): the SPURS state while it lasts
             static int stall_dumps = 0;
             if (d > 300000 && stall_dumps < 6) {

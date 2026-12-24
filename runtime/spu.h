@@ -99,6 +99,7 @@ struct SPUThread {
 
     // diagnostics: log LS accesses below trace_ls_limit (budgeted) and every MFC command
     u32 trace_ls_limit = 0, trace_budget = 0;
+    u32 task_loads = 0;   // SPURS tasks this context has started (load_task_image, hle_spurs.cpp)
     // debug (F1CE_LS_WRITERS=<ls addr>): last writer of each quadword in [addr, addr + 0x800): pc (store) or
     // 0xD0000000 | ea >> 4 (DMA get), and the value of the last store
     u32 lsw_base = 0;

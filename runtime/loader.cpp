@@ -135,6 +135,7 @@ bool spawn_sibling(const char* stem, const std::string& game, const std::vector<
     std::vector<std::string> argv{PATH_STR(exe), game};
     for (const std::string& a : guest_args) argv.insert(argv.end(), {"--guest-arg", a});
     LOG_I("starting %s", argv[0].c_str());
+    log_flush();
     std::fflush(nullptr);
 #ifdef _WIN32
     // CommandLineToArgvW quoting: backslashes double only before a quote
@@ -244,5 +245,6 @@ int main(int argc, char** argv) {
     for (const std::string& a : guest_args) LOG_I("guest argument: %s", a.c_str());
     run_main_thread(p.entry_opd, p.stack_size, p.prio, guest_args);
     LOG_I("main thread returned");
+    log_flush();
     return 0;
 }

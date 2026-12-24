@@ -59,7 +59,8 @@ extern "C" int __llvm_profile_write_file(void);
 #ifdef F1CE_PGO_GEN
     __llvm_profile_write_file();   // PGO training build: _Exit skips the profile runtime's atexit writer
 #endif
-    std::fflush(nullptr);   // the log file is buffered
+    log_flush();
+    std::fflush(nullptr);
     std::_Exit(code);
 }
 HLE_FUNC(sys_process_exit) {

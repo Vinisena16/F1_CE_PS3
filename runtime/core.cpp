@@ -57,8 +57,40 @@ bool g_log_trace = false;
 thread_local PPUThread* t_self = nullptr;
 
 // ------------------------------------------------------------------ logging
-static std::mutex g_log_mutex;
+static std::mutex g_log_mutex;       // the queue and the console
+static std::mutex g_log_file_mutex;  // the file (taken before g_log_mutex)
 static FILE* g_log_file = nullptr;
+static std::string& log_queue() {   // lines not in the file yet (never destroyed: threads log until the end)
+    static std::string& q = *new std::string;
+    return q;
+}
+static std::atomic<bool> g_log_wake{false};
+
+void set_thread_name(const char* name);
+// Writes what is queued (any thread; also from a fault handler, process_exit and before a restart).
+void log_flush() {
+    static std::string& out = *new std::string;   // (keeps its memory)
+    std::lock_guard fl(g_log_file_mutex);
+    {
+        std::lock_guard lk(g_log_mutex);
+        out.swap(log_queue());
+    }
+    if (!g_log_file || out.empty()) return;
+    fwrite(out.data(), 1, out.size(), g_log_file);
+    fflush(g_log_file);
+    out.clear();
+}
+// The file is written by its own thread: the write and the flush once a second were done by whichever thread logged, often
+// the renderer, and a slow disk then was a slow frame. Errors are still written before log_msg returns, warnings within ~10
+// ms, other lines within ~250 ms. F1CE_LOG_SYNC=1: every line at once by its own thread (for a hang or a hard crash).
+static void log_thread() {
+    set_thread_name("log");
+    place_thread(PLACE_ANYWHERE);
+    for (u32 n = 0;; n++) {
+        sleep_usec(10000);
+        if (n % 25 == 0 || g_log_wake.exchange(false)) log_flush();
+    }
+}
 
 void log_msg(LogLevel lv, const char* fmt, ...) {
     if (lv == LogLevel::trace && !g_log_trace) return;
@@ -71,24 +103,31 @@ void log_msg(LogLevel lv, const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     static const char* tags[] = {"T", "I", "W", "E"};
-    std::lock_guard lk(g_log_mutex);
-    if (!g_log_file && !no_log) {
+    static const bool sync = getenv("F1CE_LOG_SYNC") != nullptr;
+    static const bool opened = [] {
+        if (no_log) return false;
         g_log_file = fopen("f1ce_recomp.log", "w");
-        if (g_log_file) setvbuf(g_log_file, nullptr, _IOFBF, 1 << 20);
-    }
+        if (g_log_file && !sync) std::thread(log_thread).detach();
+        return g_log_file != nullptr;
+    }();
     u32 tid = t_self ? t_self->id : 0;
     // The console gets warnings and errors only (F1CE_LOG_CONSOLE=1: everything). Printing every line to a terminal
     // (Git Bash / Windows console) took long enough, under this lock, to stall the renderer and the PPU: slow
     // loading and timing-dependent FIFO faults that did not happen with the output redirected.
     static const bool console_all = getenv("F1CE_LOG_CONSOLE") != nullptr;
-    if (console_all || lv >= LogLevel::warn) fprintf(stderr, "[%s][%08x] %s\n", tags[(int)lv], tid, buf);
-    if (g_log_file) {
-        fprintf(g_log_file, "[%s][%08x] %s\n", tags[(int)lv], tid, buf);
-        // flushed at once for warnings and errors, else at most once a second (a flush per line is slow too)
-        static u64 last_flush = 0;
-        u64 now = time_usec();
-        if (lv >= LogLevel::warn || now - last_flush > 1000000) { fflush(g_log_file); last_flush = now; }
+    {
+        std::lock_guard lk(g_log_mutex);
+        if (console_all || lv >= LogLevel::warn) fprintf(stderr, "[%s][%08x] %s\n", tags[(int)lv], tid, buf);
+        if (!opened) return;
+        char head[24];
+        snprintf(head, sizeof(head), "[%s][%08x] ", tags[(int)lv], tid);
+        std::string& q = log_queue();
+        q += head;
+        q += buf;
+        q += '\n';
     }
+    if (sync || lv >= LogLevel::error) log_flush();
+    else if (lv == LogLevel::warn) g_log_wake = true;
 }
 
 void fatal(const char* fmt, ...) {

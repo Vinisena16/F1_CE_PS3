@@ -57,6 +57,7 @@ enum : s32 {
 // ------------------------------------------------------------------ logging
 enum class LogLevel { trace, info, warn, error };
 void log_msg(LogLevel lv, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void log_flush();   // writes the queued lines to the file (they are written by a thread of their own)
 #define LOG_T(...) log_msg(LogLevel::trace, __VA_ARGS__)
 #define LOG_I(...) log_msg(LogLevel::info, __VA_ARGS__)
 #define LOG_W(...) log_msg(LogLevel::warn, __VA_ARGS__)

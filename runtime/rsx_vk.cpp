@@ -3957,7 +3957,10 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     if (g_frame % 600 == 1) {
         LOG_I("rsx: frame %llu, %llu draws, %zu programs, %zu textures, %zu surfaces, %zu index buffers", (unsigned long long)g_frame,
               (unsigned long long)g_draws, g_programs.size(), g_textures.size(), g_surfaces.size(), g_idx_cache.size());
-        if (g_pcache_dirty) save_pipeline_cache_async();
+        // (at most once a minute: the whole file is fetched and written again, 20-400 MB; the driver and programs.bin know
+        // the pipelines of the last minute as well)
+        static u64 last_save = 0;
+        if (const u64 now = time_usec(); g_pcache_dirty && now - last_save > 60000000) { last_save = now; save_pipeline_cache_async(); }
     }
     evict_index_caches(60);
     if (g_frame % 60 == 0) { evict_raw_regions(); evict_textures(); }

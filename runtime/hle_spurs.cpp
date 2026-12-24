@@ -8,6 +8,7 @@
 #include "kernel.h"
 #include "spu.h"
 
+#include <chrono>
 #include <unordered_map>
 #include <set>
 #include <condition_variable>
@@ -56,7 +57,7 @@ void dump_wkl_arg(const char* why, u32 wid, u64 arg) {
         LOG_I("  wkl %u arg (%s) %08x:%s", wid, why, a + k, h.c_str());
     }
 }
-struct Task { u32 taskset, elf, context, ls_pattern; u64 arg[2]; };
+struct Task { u32 taskset, elf, context, ls_pattern; u64 arg[2]; u64 start_us = 0; };
 std::mutex g_spurs_mutex;
 std::vector<Task> g_tasks;
 
@@ -104,6 +105,19 @@ SPUThread* g_worker_spu[8] = {};   // diagnostics
 thread_local int t_worker = -1;    // this host thread's SPU worker (the fault report)
 std::atomic<u64> g_task_interp{0};  // instructions the SPURS tasks ran in the interpreter (summed when each task ends)
 std::atomic<u64> g_task_runs{0}, g_task_usec{0};   // SPURS task runs and their time (SPURS report)
+std::atomic<u64> g_task_load_ns{0}, g_task_wake_usec{0};   // their local store reloads; from the start call to the thread
+std::atomic<u64> g_flag_wait_usec{0};   // PPU waits for SPURS event flags
+}  // namespace
+// SPURS tasks since the last call, in ms: summed run time and local store reloads, and the PPU's waits for event flags (slow frame line)
+u32 spurs_task_delta(double& run, double& load, double& wait) {
+    static u64 l[4] = {};
+    const u64 v[4] = {g_task_runs.load(), g_task_usec.load(), g_task_load_ns.load(), g_flag_wait_usec.load()};
+    const u32 n = (u32)(v[0] - l[0]);
+    run = (v[1] - l[1]) / 1e3; load = (v[2] - l[2]) / 1e6; wait = (v[3] - l[3]) / 1e3;
+    memcpy(l, v, sizeof(l));
+    return n;
+}
+namespace {
 std::atomic<u64> g_worker_since[8];   // diagnostics: when each SPU worker's current workload run started (0 = none)
 std::atomic<u64> g_worker_busy[8];   // profiling: microseconds each SPU worker spent running workloads   // cellSpursReadyCountStore calls per workload (diagnostics)   // SPU currently running each workload (diagnostics)
 
@@ -709,7 +723,12 @@ void spu_worker(u32 num) {
                     {   // SPURS tasks (a host thread each)
                         static u64 last_runs = 0, last_us = 0;
                         const u64 runs = g_task_runs.load(), us = g_task_usec.load();
-                        LOG_I("SPURS tasks: %.0f runs/s, %.2f cores", (runs - last_runs) / 5.0, (us - last_us) / 5e6);
+                        static u64 load0 = 0, wake0 = 0;
+                        const u64 load1 = g_task_load_ns.load(), wake1 = g_task_wake_usec.load(), load = load1 - load0, wake = wake1 - wake0;
+                        load0 = load1; wake0 = wake1;
+                        const double n = std::max<double>(1, runs - last_runs);
+                        LOG_I("SPURS tasks: %.0f runs/s, %.2f cores | us per task: wake %.1f, local store %.1f, run %.1f", (runs - last_runs) / 5.0,
+                              (us - last_us) / 5e6, wake / n, load / 1e3 / n, (us - last_us) / n);
                         static u64 last_skips = 0;
                         const u64 skips = g_pm_skips.load();
                         LOG_I("job queue skips: %.0f/s, longest run %u", (skips - last_skips) / 5.0, g_pm_skip_run_max.exchange(0));
@@ -1050,11 +1069,20 @@ void dump_flag_stall(u32 f, u16 mask, u32 mode) {
 // A task's local store at its start: zeroed + its PT_LOAD segments (SPU ELF: entry at 0x18, program headers at 0x1C, count
 // at 0x2C). Built once per ELF (they never change): rebuilding it for every run cost ~15 us of the ~25 us each task
 // spent before its first instruction, and the race start runs ~900 TerrainCollider tasks back to back.
-const u8* task_image(u32 elf) {
+struct TaskImage {
+    std::unique_ptr<u8[]> ls;
+    // Local store lines a start always restores (load_task_image): the writable segments, and every line outside them that
+    // was once found changed after a run (stack, buffers).
+    std::atomic<u64> lines[32] = {};
+    u64 heap[32] = {};   // lines between the last segment and the stack: the task's heap, left as it is
+    std::atomic<u32> starts{0};
+};
+TaskImage& task_image(u32 elf) {
     static std::mutex m;
-    static std::unordered_map<u32, std::unique_ptr<u8[]>> images;
+    static std::unordered_map<u32, TaskImage> images;   // (references stay valid)
     std::lock_guard lk(m);
-    std::unique_ptr<u8[]>& img = images[elf];
+    TaskImage& ti = images[elf];
+    std::unique_ptr<u8[]>& img = ti.ls;
     if (!img) {
         img = std::make_unique<u8[]>(0x40000);
         memset(img.get(), 0, 0x40000);
@@ -1064,11 +1092,77 @@ const u8* task_image(u32 elf) {
             if (ld32(ph) != 1) continue;
             const u32 off = ld32(ph + 4), vaddr = ld32(ph + 8), filesz = ld32(ph + 16);
             memcpy(img.get() + vaddr, gmem(elf + off), filesz);
+            const u32 memsz = ld32(ph + 20);
+            if ((ld32(ph + 24) & 2) && memsz)   // PF_W
+                for (u32 l = vaddr >> 7; l <= (vaddr + memsz - 1) >> 7 && l < 2048; l++) ti.lines[l >> 6] |= 1ull << (l & 63);
         }
+        u32 end = 0;
+        for (u32 i = 0; i < phnum; i++) {
+            const u32 ph = elf + phoff + i * 32;
+            if (ld32(ph) == 1) end = std::max(end, ld32(ph + 8) + ld32(ph + 20));
+        }
+        for (u32 l = (end + 127) >> 7; l < 0x3F000 >> 7; l++) ti.heap[l >> 6] |= 1ull << (l & 63);
         // F1CE_STUCK_TEST=1 (debug): TerrainCollider gives up after 2 pops instead of 100000, so it reaches its STUCK message
         if (getenv("F1CE_STUCK_TEST") && elf == 0x10082500) { u32 w = __builtin_bswap32(0x42000151); memcpy(img.get() + 0xE288, &w, 4); }
     }
-    return img.get();
+    return ti;
+}
+
+// Puts a pooled context's local store back to the ELF's image. Comparing all 2048 lines at every start read 512 KB (42-60
+// us, ~900 times in the two frames of a race start). Now: always the lines of TaskImage::lines, and one eighth of the
+// others in turn; a line found changed there joins the list. The heap (TaskImage::heap) keeps the last run's data: no segment
+// covers it, so a console never clears it between tasks either. F1CE_TASK_LOAD=0: all lines every time; 2: all, counting
+// what 1 would miss; 3: as 1, the heap too; 4: as 1, with the heap full of garbage (a task that reads it before writing shows).
+bool restore_line(SPUThread& s, const u8* img, u32 l) {
+    const u8 *a = s.ls + l * 128, *b = img + l * 128;
+    u64 d = 0;
+    for (u32 i = 0; i < 16; i++) { u64 x, y; memcpy(&x, a + i * 8, 8); memcpy(&y, b + i * 8, 8); d |= x ^ y; }
+    if (!d) return false;
+    s.write_ls(l * 128, b, 128);
+    return true;
+}
+void load_task_image(SPUThread& s, u32 elf) {
+    static const int mode = getenv("F1CE_TASK_LOAD") ? atoi(getenv("F1CE_TASK_LOAD")) : 1;
+    TaskImage& ti = task_image(elf);
+    const u8* img = ti.ls.get();
+    const u32 turn = s.task_loads++, start = ti.starts.fetch_add(1, std::memory_order_relaxed);
+    if (mode == 0) {
+        for (u32 l = 0; l < 2048; l++)
+            if (memcmp(s.ls + l * 128, img + l * 128, 128)) s.write_ls(l * 128, img + l * 128, 128);
+        return;
+    }
+    if (mode == 4) {
+        u8 junk[128];
+        memset(junk, 0xFE, sizeof(junk));   // (as floats: -1.7e38)
+        for (u32 l = 0; l < 2048; l++) if (ti.heap[l >> 6] >> (l & 63) & 1) s.write_ls(l * 128, junk, 128);
+    }
+    const bool all = turn == 0 || start < 100 || mode == 2;
+    for (u32 w = 0; w < 32; w++) {
+        const u64 skip = mode == 1 || mode == 4 ? ti.heap[w] : 0, known = ti.lines[w].load(std::memory_order_relaxed);
+        for (u64 m = known; m; m &= m - 1) restore_line(s, img, w * 64 + __builtin_ctzll(m));
+        if (!all && (w & 7) != (turn & 7)) continue;
+        u64 found = 0;
+        for (u64 m = ~(known | skip); m; m &= m - 1)
+            if (restore_line(s, img, w * 64 + __builtin_ctzll(m)) && turn) found |= m & -m;
+        if (!found) continue;
+        ti.lines[w].fetch_or(found, std::memory_order_relaxed);
+        if (start < 100) continue;
+        static std::atomic<int> logged{0};
+        if (logged++ < 40)
+            LOG_I("SPURS task elf %08x: start %u found changed local store lines %016llx at %05x (now restored at every start)", elf, start,
+                  (unsigned long long)found, w * 64 * 128);
+    }
+    if (mode == 2 && start % 5000 == 0) {
+        u32 n = 0;
+        std::string r;   // ranges
+        for (u32 l = 0, from = 0; l <= 2048; l++) {
+            const auto on = [&](u32 k) { return k < 2048 && (ti.lines[k >> 6].load() >> (k & 63) & 1); };
+            n += on(l);
+            if (on(l) && (!l || !on(l - 1))) from = l;
+            if (l && !on(l) && on(l - 1)) { char b[24]; snprintf(b, sizeof(b), " %05x-%05x", from * 128, l * 128 - 1); r += b; }
+        }
+        LOG_I("task load check: elf %08x, %u starts, %u of 2048 lines restored every time:%s", elf, start, n, r.c_str());
+    }
 }
 
 void run_task(u32 tid, Task t) {
@@ -1089,11 +1183,14 @@ void run_task(u32 tid, Task t) {
     spu->report_ie = true;
     spu->id = 8 + tid;
     spu->name = "task" + std::to_string(tid);
-    // fresh image: the lines that differ from the ELF's (task_image)
-    const u8* img = task_image(t.elf);
     const u32 entry = ld32(t.elf + 0x18);
-    for (u32 a = 0; a < 0x40000; a += 128)
-        if (memcmp(spu->ls + a, img + a, 128)) spu->write_ls(a, img + a, 128);
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (t.start_us) g_task_wake_usec.fetch_add(time_usec() - t.start_us, std::memory_order_relaxed);
+        load_task_image(*spu, t.elf);
+        g_task_load_ns.fetch_add((u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                                 std::memory_order_relaxed);
+    }
     u64 spurs = __builtin_bswap64(ld64(t.taskset + 0x60));
     memcpy(spu->ls + 0x1C0, &spurs, 8);
     spu->ls32(0x1CC, 0);
@@ -1205,6 +1302,7 @@ HLE_FUNC(cellSpursCreateTask) {
     if (ARG(6)) { t.arg[0] = ld64((u32)ARG(6)); t.arg[1] = ld64((u32)ARG(6) + 8); }
     u32 tid = (u32)g_tasks.size();
     g_tasks.push_back(t);
+    t.start_us = time_usec();
     st32((u32)ARG(1), tid);
     start_task(tid, t);
     RET(CELL_OK);
@@ -1282,7 +1380,12 @@ static s32 flag_wait(u32 f, u32 mask_ptr, u32 mode, bool block) {
         else line_block(lw, f);
     }
 }
-HLE_FUNC(cellSpursEventFlagWait) { RET(flag_wait((u32)ARG(0), (u32)ARG(1), (u32)ARG(2), true)); }
+HLE_FUNC(cellSpursEventFlagWait) {
+    const u64 t0 = time_usec();
+    const s32 r = flag_wait((u32)ARG(0), (u32)ARG(1), (u32)ARG(2), true);
+    g_flag_wait_usec.fetch_add(time_usec() - t0, std::memory_order_relaxed);
+    RET(r);
+}
 HLE_FUNC(cellSpursEventFlagTryWait) { RET(flag_wait((u32)ARG(0), (u32)ARG(1), (u32)ARG(2), false)); }
 HLE_FUNC(cellSpursEventFlagGetClearMode) { st32((u32)ARG(1), ld8((u32)ARG(0) + 0x0F)); RET(CELL_OK); }
 HLE_FUNC(cellSpursEventFlagGetDirection) { st32((u32)ARG(1), ld8((u32)ARG(0) + 0x0E)); RET(CELL_OK); }
@@ -1305,7 +1408,7 @@ s32 queue_op(u32 q, u32 data, bool blocking, bool pop_side) {
         std::lock_guard lk(m);
         auto& o = ops[q];
         (pop_side ? o.second : o.first)++;
-        if (++total % 500 == 1) {
+        if (++total % 20000 == 1) {
             std::string r;
             for (auto& [k, v] : ops) { char b[64]; snprintf(b, sizeof(b), " %08x:push%llu/pop%llu", k, (unsigned long long)v.first, (unsigned long long)v.second); r += b; }
             LOG_I("SPURS queues (PPU side):%s", r.c_str());
