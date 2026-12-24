@@ -24,7 +24,6 @@
       "game_path": "game/path",
       "new": {
         "options/preset": "original",
-        "options/F1CE_RENDERER": "vulkan",
         "options/F1CE_SHADOW_RES": "1",
         "options/F1CE_CUBE_RES": "1",
         "options/F1CE_FULLSCREEN": "1"
@@ -59,8 +58,8 @@
       "id": "renderer", "label": "Renderer", "group": "Display",
       "help": "Vulkan or OpenGL. Try the other one if the game doesn't start or looks wrong.",
       "choices": [
-        { "label": "Vulkan", "set": { "options/F1CE_RENDERER": "vulkan" } },
-        { "label": "OpenGL", "set": { "options/F1CE_RENDERER": "" } }
+        { "label": "Vulkan", "set": { "options/F1CE_RENDERER": "" } },
+        { "label": "OpenGL", "set": { "options/F1CE_RENDERER": "opengl" } }
       ],
       "defaults": { "options/F1CE_RENDERER": "" }
     },

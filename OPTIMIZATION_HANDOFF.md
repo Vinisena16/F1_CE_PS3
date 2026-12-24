@@ -64,7 +64,8 @@ P8-P11 as well (estimate: another 5-6 ms of CPU per PC frame, 8-9 on the Deck) a
 - Correctness and gameplay checks in the original 30 fps mode (`F1CE_60FPS` unset). Benchmarks may use 60 fps mode.
   Every performance change also gets a heavy-rain run (`F1CE_QR_WEATHER=heavyrain`).
 - Never change the shadow update rate, only the cost per shadow pass ([[f1ce-shadow-frequency]]).
-- Do not change the default renderer. No Deck MSAA preset for now. Hardware sRGB (W11) was declined (tone change).
+- The default renderer is Vulkan everywhere since 2026-12-24 (user's decision; `F1CE_RENDERER=opengl` for the other one, and the
+  game falls back to it by itself on a GPU that cannot run Vulkan 1.3: `vk::usable`). No Deck MSAA preset for now. Hardware sRGB (W11) was declined (tone change).
 - Test runs hidden and muted (`F1CE_HIDDEN=1`, `SDL_AUDIO_DRIVER=dummy`; the scripts do it). Window captures only, never
   full-screen screenshots, never global keystrokes. Do not ask the user to drive test sessions: script the scenes. Stop
   only programs you started yourself; the user may be playing.
@@ -334,8 +335,8 @@ itself (the classic race grid stood in; the Time Trial of a season car ran witho
 Deck. OpenGL ran one race: its shader text is unchanged (1972 of 1980 programs came from the existing binary cache).
 
 **Found on the way, not changed (main has it too):** OpenGL's programs have their own entries in `programs.bin`, and there
-are gaps. A heavy rain race at Silverstone with the shipped file compiled 190 programs inside one 24 s frame. OpenGL is
-still the default on Windows, so a few scripted OpenGL runs to fill the file would be worth it before a release.
+are gaps. A heavy rain race at Silverstone with the shipped file compiled 190 programs inside one 24 s frame. OpenGL was
+still the default on Windows then, so a few scripted OpenGL runs to fill the file would be worth it before a release.
 
 ### P2. Vulkan: resolve only what was drawn since the last resolve
 

@@ -1075,7 +1075,7 @@ G.specs = {
    title = {en = "RENDERER", fr = "MOTEUR DE RENDU", es = "RENDERIZADOR", fi = "RENDEROIJA", pt = "RENDERIZADOR"},
    help = {en = "Vulkan or OpenGL.", de = "Vulkan oder OpenGL.", fr = "Vulkan ou OpenGL.", it = "Vulkan o OpenGL.",
            es = "Vulkan u OpenGL.", fi = "Vulkan tai OpenGL.", pt = "Vulkan ou OpenGL."},
-   choices = {{"OPENGL", "DEFAULT"}, {"VULKAN", "vulkan"}}},
+   choices = {{"VULKAN", "DEFAULT"}, {"OPENGL", "opengl"}}},
   {key = "ADVANCED", page = "main", link = true,
    title = {en = "ADVANCED SETTINGS", de = "ERWEITERTE EINSTELLUNGEN", fr = "PARAMETRES AVANCES",
             it = "IMPOSTAZIONI AVANZATE", es = "AJUSTES AVANZADOS", fi = "LISAASETUKSET", pt = "AJUSTES AVANCADOS"},

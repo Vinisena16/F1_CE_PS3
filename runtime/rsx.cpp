@@ -1,4 +1,5 @@
-// Picks the renderer: OpenGL unless F1CE_RENDERER=vulkan (or vk). Decided once at start-up, like the window type.
+// Picks the renderer: Vulkan, or OpenGL with F1CE_RENDERER=opengl and, when nothing is chosen, on a GPU that cannot run
+// the Vulkan one. Decided once at start-up, like the window type.
 #include "rsx.h"
 #include "kernel.h"
 
@@ -64,12 +65,17 @@ bool defer_report_copy(u32 sea, u32 dea, u32 len, u32 lines, s32 pitch_in, s32 p
 
 namespace gl { void init(); void method(u32, u32); void flip(u32, u32, u32, u32); bool report(u32, u32); std::string mem_report(); void zpass_service(); }
 #ifdef F1CE_VULKAN
-namespace vk { void init(); void method(u32, u32); void flip(u32, u32, u32, u32); bool report(u32, u32); std::string mem_report(); void zpass_service(); }
+namespace vk { void init(); void method(u32, u32); void flip(u32, u32, u32, u32); bool report(u32, u32); std::string mem_report(); void zpass_service(); bool usable(std::string& why); }
 
 bool use_vulkan() {
     static const bool v = [] {
         const char* e = getenv("F1CE_RENDERER");
-        return e && (!strcmp(e, "vulkan") || !strcmp(e, "vk"));
+        if (e && (!strcmp(e, "opengl") || !strcmp(e, "gl"))) return false;
+        if (e && (!strcmp(e, "vulkan") || !strcmp(e, "vk"))) return true;   // (asked for: an error says what is wrong)
+        std::string why;
+        if (vk::usable(why)) return true;
+        LOG_W("rsx: Vulkan cannot be used (%s): OpenGL instead", why.c_str());
+        return false;
     }();
     return v;
 }

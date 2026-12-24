@@ -63,7 +63,7 @@ struct Field {   // free text; empty leaves the variable unset
 };
 
 Combo g_combos[] = {
-    {L"Renderer", L"F1CE_RENDERER", {{L"OpenGL", nullptr}, {L"Vulkan", L"vulkan"}}, 0, VIDEO},
+    {L"Renderer", L"F1CE_RENDERER", {{L"Vulkan", nullptr}, {L"OpenGL", L"opengl"}}, 0, VIDEO},
     // the GPUs found at start (add_gpus)
     {L"GPU", L"F1CE_GPU", {{L"Automatic (high performance)", nullptr}}, 0, VIDEO},
     {L"Internal resolution", L"F1CE_SCALE",

@@ -32,7 +32,7 @@ executable reads your own `PS3_GAME` folder at runtime.
 | `runtime/hle_gcm.cpp` | RSX FIFO front end (jumps/calls, semaphores, labels, reports, flips) |
 | `runtime/hle_gfxmem.cpp` | the game's graphics memory: its mapped-main surface heap made bigger, textures and buffers moved between the VRAM and main heaps when one runs short |
 | `runtime/rsx_gl.cpp` | OpenGL 4.4 renderer: RSX vertex/fragment programs → GLSL, textures, blending |
-| `runtime/rsx_vk.cpp`, `rsx_vk_spirv.cpp` | Vulkan renderer (`F1CE_RENDERER=vulkan`) |
+| `runtime/rsx_vk.cpp`, `rsx_vk_spirv.cpp` | Vulkan renderer (the default; `F1CE_RENDERER=opengl` for the other one) |
 | `runtime/rsx_common.cpp`, `rsx_draw_shared.inl` | shared by both renderers: registers, microcode translators, hashes, index lists, vertex regions, render-target bookkeeping |
 | `runtime/hle_geom.cpp`, `geom_*.cpp` | the game's per-frame geometry SPU jobs (static, skinned) run natively on the host (`F1CE_GEOM_HLE`, on by default) |
 | `runtime/hle_physics.cpp`, `hle_handling.cpp`, `hle_replay.cpp` | 60 fps ticks and the shake filter, handling fixes, replay / ghost re-simulation and Advanced Replay Mode |
@@ -518,7 +518,8 @@ Steps 1-7 and 9 are done; 8 and 10 are in progress, 11 is deferred.
    30 fps cap, matching OpenGL by eye; played by hand with `F1CE_60FPS=1`, FXAA and Monaco with no crashes or glitches reported;
    never run with validation layers. It is built with
    `cmake -DF1CE_VULKAN=ON` (needs `third_party/glslang`, tag vulkan-sdk-1.4.350.1) and selected with
-   `F1CE_RENDERER=vulkan`; OpenGL stays the default. Shared with OpenGL: `rsx_common.{h,cpp}` (registers, microcode
+   `F1CE_RENDERER=vulkan`; Vulkan is the default since 2026-12-24 (OpenGL when the GPU
+   cannot run it). Shared with OpenGL: `rsx_common.{h,cpp}` (registers, microcode
    translators, hashes, block heap, program database) and `rsx_draw_shared.inl` (index lists, raw vertex regions).*
 
 6. **Launcher.** *Done 2026-10-31: `build-win/f1ce_launcher.exe` (`launcher/`).* A Windows `.exe` to set the options that are environment variables today (`F1CE_SCALE`,

@@ -88,7 +88,8 @@ void gl_drawable_size(int* w, int* h);
 // refresh rate of the display the window is on (Hz), 0 if unknown
 float display_refresh_hz();
 // Vulkan path: waits for the window and loads the Vulkan library. Returns vkGetInstanceProcAddr, or null if unavailable.
-void* vk_begin();
+void* vk_library();   // vkGetInstanceProcAddr, or null without a Vulkan library
+void* vk_begin();     // the same, once the window is there
 const char* const* vk_instance_extensions(u32* count);   // what the window system needs
 void* vk_create_surface(void* instance);                  // VkSurfaceKHR of the window, null on failure
 // Saves a frame (host ARGB, top-down) for F1CE_DUMP_FRAMES debugging; dump_frame_due() counts a frame and says whether

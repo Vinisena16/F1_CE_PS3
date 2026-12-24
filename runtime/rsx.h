@@ -45,7 +45,7 @@ void note_display(u32 offset);         // a flipped buffer
 bool hud_draw(u32 offset, bool blend, bool depth_test);          // interface draw, kept 16:9
 void hud_rect(u32 pw, u32 ph, float* x, float* y, float* w, float* h);   // where it goes in a pw x ph target
 void hud_window_rect(u32 ww, u32 wh, float* x, float* y, float* w, float* h);   // where it is in a ww x wh window
-bool use_vulkan();    // F1CE_RENDERER=vulkan: the Vulkan renderer instead of OpenGL (rsx.cpp)
+bool use_vulkan();    // the Vulkan renderer (default) rather than OpenGL: F1CE_RENDERER, else what the GPU can do (rsx.cpp)
 extern u32 R[0x10000 / 4];
 extern bool g_plain_on;          // the renderer filled g_plain (it may stay off)
 extern bool g_plain[0x800];      // methods below 0x2000 that only store their value in R, for the front end's shortcut

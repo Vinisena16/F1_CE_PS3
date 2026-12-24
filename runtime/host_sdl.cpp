@@ -612,7 +612,9 @@ float display_refresh_hz() {
 void* vk_begin() {
     std::unique_lock lk(g_win_mutex);
     g_win_cv.wait(lk, [] { return g_window || g_window_failed; });
-    if (!g_window) return nullptr;
+    return g_window ? vk_library() : nullptr;
+}
+void* vk_library() {
     if (!SDL_Vulkan_LoadLibrary(nullptr)) { LOG_E("Vulkan library: %s", SDL_GetError()); return nullptr; }
     return (void*)SDL_Vulkan_GetVkGetInstanceProcAddr();
 }

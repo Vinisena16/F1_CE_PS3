@@ -105,7 +105,7 @@ VkFormat g_depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
 bool g_list_restart = false;   // primitive restart on list topologies
 
 [[noreturn]] void fatal(const char* what) {
-    LOG_E("rsx: Vulkan: %s (unset F1CE_RENDERER to use OpenGL)", what);
+    LOG_E("rsx: Vulkan: %s (F1CE_RENDERER=opengl uses OpenGL)", what);
     char msg[512];
     snprintf(msg, sizeof(msg),
              "The Vulkan renderer stopped: %s.\n\n"
@@ -3095,6 +3095,77 @@ void overlay_pass(u32 index) {
 }
 
 // ------------------------------------------------------------------ set-up
+// what the renderer looks at of a GPU's features
+struct GpuFeatures {
+    VkPhysicalDevicePresentWaitFeaturesKHR pwf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    VkPhysicalDevicePresentIdFeaturesKHR pidf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    std::vector<VkExtensionProperties> exts;
+
+    explicit GpuFeatures(VkPhysicalDevice d) {
+        pidf.pNext = &pwf; eds3.pNext = &pidf; plr.pNext = &eds3; f13.pNext = &plr; f12.pNext = &f13; f2.pNext = &f12;
+        vkGetPhysicalDeviceFeatures2(d, &f2);
+        u32 n = 0;
+        vkEnumerateDeviceExtensionProperties(d, nullptr, &n, nullptr);
+        exts.resize(n);
+        vkEnumerateDeviceExtensionProperties(d, nullptr, &n, exts.data());
+    }
+    GpuFeatures(const GpuFeatures&) = delete;   // (the structures point at each other)
+    bool ext(const char* x) const { for (auto& e : exts) if (!strcmp(e.extensionName, x)) return true; return false; }
+    // the first thing the renderer needs and this GPU does not have, or nullptr
+    const char* missing() const {
+#define NEED(v) if (!(v)) return #v;
+        NEED(f13.dynamicRendering) NEED(f13.synchronization2) NEED(f12.timelineSemaphore) NEED(f12.scalarBlockLayout)
+        NEED(f12.runtimeDescriptorArray) NEED(f12.descriptorBindingPartiallyBound) NEED(f12.descriptorBindingSampledImageUpdateAfterBind)
+        NEED(f12.descriptorBindingUpdateUnusedWhilePending) NEED(f2.features.textureCompressionBC) NEED(f2.features.shaderSampledImageArrayDynamicIndexing)
+        NEED(eds3.extendedDynamicState3ColorBlendEnable) NEED(eds3.extendedDynamicState3ColorBlendEquation) NEED(eds3.extendedDynamicState3ColorWriteMask)
+        NEED(eds3.extendedDynamicState3AlphaToCoverageEnable) NEED(eds3.extendedDynamicState3RasterizationSamples)
+#undef NEED
+        for (const char* x : NEED_EXTS) if (!ext(x)) return x;
+        return nullptr;
+    }
+    static constexpr const char* NEED_EXTS[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+                                                VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+};
+
+// The GPU to run on: F1CE_GPU=vvvv:dddd (PCI vendor:device, hex; the launcher's GPU choice) first, then a discrete GPU with
+// Vulkan 1.3, else the first with it. Null: none has it.
+VkPhysicalDevice pick_gpu(VkInstance inst, VkPhysicalDeviceProperties& props) {
+    u32 n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, nullptr);
+    std::vector<VkPhysicalDevice> devs(n);
+    vkEnumeratePhysicalDevices(inst, &n, devs.data());
+    unsigned want_vendor = 0, want_device = 0;
+    const char* want = getenv("F1CE_GPU");
+    if (want && sscanf(want, "%x:%x", &want_vendor, &want_device) != 2) want_vendor = want_device = 0;
+    VkPhysicalDevice pick = 0;
+    int best = -1;
+    bool want_listed = false;
+    for (VkPhysicalDevice d : devs) {
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(d, &pr);
+        LOG_I("rsx: GPU %04x:%04x %s, Vulkan %u.%u", pr.vendorID, pr.deviceID, pr.deviceName,
+              VK_API_VERSION_MAJOR(pr.apiVersion), VK_API_VERSION_MINOR(pr.apiVersion));
+        if (pr.vendorID == want_vendor && pr.deviceID == want_device) want_listed = true;
+        if (pr.apiVersion < VK_API_VERSION_1_3) continue;
+        int score = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
+        if (want_vendor && pr.vendorID == want_vendor && pr.deviceID == want_device) score = 3;
+        if (score > best) { best = score; pick = d; props = pr; }
+    }
+    if (!pick) return pick;
+    if (want_vendor && best != 3 && want_listed)
+        LOG_W("rsx: F1CE_GPU=%s: that GPU lacks Vulkan 1.3 (update its driver), using %s", want, props.deviceName);
+    else if (want_vendor && best != 3)   // (NVIDIA Optimus hides its GPU from a game it assigns to the integrated one)
+        LOG_W("rsx: F1CE_GPU=%s: the driver does not list that GPU for Vulkan, using %s; set f1ce.exe to it in the "
+              "NVIDIA Control Panel (Manage 3D settings > Program settings) or Windows' Graphics settings",
+              want, props.deviceName);
+    return pick;
+}
+
 void create_device() {
     auto get = (PFN_vkGetInstanceProcAddr)host::vk_begin();
     if (!get) fatal("no Vulkan library or window");
@@ -3118,35 +3189,9 @@ void create_device() {
 #undef X
     g_surface = (VkSurfaceKHR)host::vk_create_surface(g_inst);
     if (!g_surface) fatal("no window surface");
-    u32 n = 0;
-    vkEnumeratePhysicalDevices(g_inst, &n, nullptr);
-    std::vector<VkPhysicalDevice> devs(n);
-    vkEnumeratePhysicalDevices(g_inst, &n, devs.data());
-    // F1CE_GPU=vvvv:dddd (PCI vendor:device, hex; the launcher's GPU choice) first, then a discrete GPU with Vulkan 1.3,
-    // else the first with it
-    unsigned want_vendor = 0, want_device = 0;
-    const char* want = getenv("F1CE_GPU");
-    if (want && sscanf(want, "%x:%x", &want_vendor, &want_device) != 2) want_vendor = want_device = 0;
-    int best = -1;
-    bool want_listed = false;
-    for (VkPhysicalDevice d : devs) {
-        VkPhysicalDeviceProperties pr;
-        vkGetPhysicalDeviceProperties(d, &pr);
-        LOG_I("rsx: GPU %04x:%04x %s, Vulkan %u.%u", pr.vendorID, pr.deviceID, pr.deviceName,
-              VK_API_VERSION_MAJOR(pr.apiVersion), VK_API_VERSION_MINOR(pr.apiVersion));
-        if (pr.vendorID == want_vendor && pr.deviceID == want_device) want_listed = true;
-        if (pr.apiVersion < VK_API_VERSION_1_3) continue;
-        int score = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
-        if (want_vendor && pr.vendorID == want_vendor && pr.deviceID == want_device) score = 3;
-        if (score > best) { best = score; g_phys = d; g_props = pr; }
-    }
+    g_phys = pick_gpu(g_inst, g_props);
     if (!g_phys) fatal("no GPU with Vulkan 1.3");
-    if (want_vendor && best != 3 && want_listed)
-        LOG_W("rsx: F1CE_GPU=%s: that GPU lacks Vulkan 1.3 (update its driver), using %s", want, g_props.deviceName);
-    else if (want_vendor && best != 3)   // (NVIDIA Optimus hides its GPU from a game it assigns to the integrated one)
-        LOG_W("rsx: F1CE_GPU=%s: the driver does not list that GPU for Vulkan, using %s; set f1ce.exe to it in the "
-              "NVIDIA Control Panel (Manage 3D settings > Program settings) or Windows' Graphics settings",
-              want, g_props.deviceName);
+    u32 n = 0;
     vkGetPhysicalDeviceMemoryProperties(g_phys, &g_memprops);
     vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &n, nullptr);
     std::vector<VkQueueFamilyProperties> qf(n);
@@ -3160,40 +3205,16 @@ void create_device() {
     if (!found) fatal("no queue that draws and presents");
     g_ts_ok = qf[g_qfam].timestampValidBits >= 64 && g_props.limits.timestampPeriod > 0;
 
-    // features
-    VkPhysicalDevicePresentWaitFeaturesKHR pwf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
-    VkPhysicalDevicePresentIdFeaturesKHR pidf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
-    pidf.pNext = &pwf;
-    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
-    eds3.pNext = &pidf;
-    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT plr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
-    plr.pNext = &eds3;
-    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    f13.pNext = &plr;
-    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    f12.pNext = &f13;
-    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    f2.pNext = &f12;
-    vkGetPhysicalDeviceFeatures2(g_phys, &f2);
-#define NEED(v) if (!(v)) fatal("the GPU lacks " #v);
-    NEED(f13.dynamicRendering) NEED(f13.synchronization2) NEED(f12.timelineSemaphore) NEED(f12.scalarBlockLayout)
-    NEED(f12.runtimeDescriptorArray) NEED(f12.descriptorBindingPartiallyBound) NEED(f12.descriptorBindingSampledImageUpdateAfterBind)
-    NEED(f12.descriptorBindingUpdateUnusedWhilePending) NEED(f2.features.textureCompressionBC) NEED(f2.features.shaderSampledImageArrayDynamicIndexing)
-    NEED(eds3.extendedDynamicState3ColorBlendEnable) NEED(eds3.extendedDynamicState3ColorBlendEquation) NEED(eds3.extendedDynamicState3ColorWriteMask)
-    NEED(eds3.extendedDynamicState3AlphaToCoverageEnable) NEED(eds3.extendedDynamicState3RasterizationSamples)
-#undef NEED
-    u32 nx = 0;
-    vkEnumerateDeviceExtensionProperties(g_phys, nullptr, &nx, nullptr);
-    std::vector<VkExtensionProperties> xp(nx);
-    vkEnumerateDeviceExtensionProperties(g_phys, nullptr, &nx, xp.data());
-    auto ext = [&](const char* x) { for (auto& e : xp) if (!strcmp(e.extensionName, x)) return true; return false; };
-    std::vector<const char*> dev_exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
-    for (const char* x : dev_exts) if (!ext(x)) { char b[128]; snprintf(b, sizeof(b), "the GPU lacks %s", x); fatal(b); }
-    g_list_restart = ext(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME) && plr.primitiveTopologyListRestart;
+    const GpuFeatures gf(g_phys);
+    if (const char* m = gf.missing()) { char b[160]; snprintf(b, sizeof(b), "the GPU lacks %s", m); fatal(b); }
+    const auto& f2 = gf.f2;
+    auto ext = [&](const char* x) { return gf.ext(x); };
+    std::vector<const char*> dev_exts(std::begin(GpuFeatures::NEED_EXTS), std::end(GpuFeatures::NEED_EXTS));
+    g_list_restart = ext(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME) && gf.plr.primitiveTopologyListRestart;
     if (g_list_restart) dev_exts.push_back(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
     // present wait: when each frame reached the screen, for the emulated vblank's phase lock (F1CE_PRESENT_WAIT=0: off)
     g_present_wait = !(getenv("F1CE_PRESENT_WAIT") && atoi(getenv("F1CE_PRESENT_WAIT")) == 0) && ext(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
-                     ext(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && pidf.presentId && pwf.presentWait;
+                     ext(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && gf.pidf.presentId && gf.pwf.presentWait;
     if (g_present_wait) { dev_exts.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME); dev_exts.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME); }
 
     // what is enabled: only the features used
@@ -3475,6 +3496,35 @@ void vk_init_once() {
 // Called on the PPU thread before the RSX thread starts: a cold start builds pipelines for ~20 s, and with the RSX
 // thread stuck in that the PPU outlasted its 15 s throttle and overran the FIFO on the first frame.
 void init() { vk_init_once(); }
+
+// Can this machine run the renderer? Asked once at start-up when no renderer was chosen, before there is a window. why: what is missing.
+bool usable(std::string& why) {
+    auto get = (PFN_vkGetInstanceProcAddr)host::vk_library();
+    if (!get) return why = "no Vulkan library", false;
+    vkCreateInstance = (PFN_vkCreateInstance)get(nullptr, "vkCreateInstance");
+    if (!vkCreateInstance || !get(nullptr, "vkEnumerateInstanceVersion")) return why = "Vulkan 1.0 library", false;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "f1ce";
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    VkInstance inst = 0;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return why = "no Vulkan driver", false;
+    // (create_device loads them again for its own instance)
+#define X(name) name = (PFN_##name)get(inst, #name);
+    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceFeatures2) X(vkEnumerateDeviceExtensionProperties)
+#undef X
+    if (!vkEnumeratePhysicalDevices || !vkGetPhysicalDeviceProperties || !vkGetPhysicalDeviceFeatures2 || !vkEnumerateDeviceExtensionProperties) {
+        why = "Vulkan 1.0 driver";
+    } else {
+        VkPhysicalDeviceProperties props;
+        const VkPhysicalDevice d = pick_gpu(inst, props);
+        if (!d) why = "no GPU with Vulkan 1.3";
+        else if (const char* m = GpuFeatures(d).missing()) why = std::string(props.deviceName) + " lacks " + m;
+    }
+    if (auto destroy = (PFN_vkDestroyInstance)get(inst, "vkDestroyInstance")) destroy(inst, nullptr);
+    return why.empty();
+}
 
 void method_2d(u32 sub, u32 mm, u32 arg) {
     if (method_2d_inline(sub, mm, arg)) return;

@@ -11,7 +11,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 set(F1CE_HOST SDL CACHE STRING "Host backend: SDL (window/audio/input) or NULL (headless)")
-option(F1CE_VULKAN "Vulkan renderer next to OpenGL, F1CE_RENDERER=vulkan selects it (needs third_party/glslang)" OFF)
+option(F1CE_VULKAN "Vulkan renderer next to OpenGL, the default when built in, F1CE_RENDERER=opengl selects the other (needs third_party/glslang)" OFF)
 option(F1CE_TRACE_PC "Track the guest PC of memory accesses and F1CE_WATCH_LINE stores (debugging, slower)" OFF)
 if(F1CE_TRACE_PC)
   add_compile_definitions(F1CE_TRACE_PC)

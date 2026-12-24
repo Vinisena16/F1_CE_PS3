@@ -282,6 +282,7 @@ bool ingame_setting(const std::string& name, bool& value_out, std::string& text)
     if (get) {
         const Value& cur = value(key);
         text = cur && !cur->empty() ? *cur : o->def;
+        if (key == "F1CE_RENDERER" && text != "opengl") text = o->def;   // ("vulkan", from before it was the default)
         return value_out = true, true;
     }
     const Value nv = v == o->def ? Value() : Value(v);

@@ -379,9 +379,9 @@ std::vector<Option> make_options() {
                        0,
                        "Sets anti-aliasing, shadows, reflections, textures, car detail, motion blur and heat haze at "
                        "once. Changing one of them makes it Custom (kept for the next time Custom is picked)."));
-    v.push_back(choice(VIDEO, "Renderer", "F1CE_RENDERER", {{"OpenGL", nullptr}, {"Vulkan", "vulkan"}}, 0,
-                       "Vulkan or OpenGL. Vulkan can pick any GPU; OpenGL runs on Windows' high-performance or "
-                       "power-saving GPU."));
+    v.push_back(choice(VIDEO, "Renderer", "F1CE_RENDERER", {{"Vulkan", nullptr}, {"OpenGL", "opengl"}}, 0,
+                       "Vulkan is faster and can pick any GPU. OpenGL runs on Windows' high-performance or power-saving GPU; "
+                       "the game also uses it by itself on a GPU without Vulkan 1.3."));
     v.push_back(choice(VIDEO, "GPU", "F1CE_GPU", {{"Automatic (high performance)", nullptr}}, 0,
                        "The graphics card the game runs on."));
     v.push_back(choice(VIDEO, "Internal resolution", "F1CE_SCALE",

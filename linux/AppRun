@@ -129,7 +129,7 @@ pick_game() {
 # One option per line: NAME|labels...|values... (as many values as labels, in the same order; the first is the
 # game's default, "-" = option unset). Options with Steam Deck defaults store every choice explicitly (opengl, 1, 0
 # mean the same as unset), else the Deck default would come back.
-OPTIONS='F1CE_RENDERER|OpenGL|Vulkan|opengl|vulkan
+OPTIONS='F1CE_RENDERER|Vulkan|OpenGL|vulkan|opengl
 F1CE_SCALE|1280x720 (16:9, original)|1280x800 (16:10, Steam Deck)|1920x1080 (16:9)|2560x1440 (16:9)|3840x2160 (16:9)|904x565 (16:10, light)|1|1280x800|1.5|2|3|904x565
 F1CE_FULLSCREEN|Window|Full screen|0|1
 F1CE_VSYNC|On|Off|Adaptive|-|0|-1
