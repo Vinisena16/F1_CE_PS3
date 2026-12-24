@@ -594,6 +594,10 @@ void* gl_create_shared_context(bool share) {
 bool gl_make_current(void* ctx) { return SDL_GL_MakeCurrent(g_window, (SDL_GLContext)ctx); }
 void gl_swap() { if (g_window) SDL_GL_SwapWindow(g_window); }
 void gl_set_vsync(int v) {
+    // F1CE_HIDDEN test runs: the AMD driver holds a never shown window's swap with vsync for ~30 ms (24 fps in 30 fps mode, a
+    // shown window is fine)
+    static const bool hidden = getenv("F1CE_HIDDEN") && atoi(getenv("F1CE_HIDDEN")) != 0;
+    if (hidden) v = 0;
     if (!SDL_GL_SetSwapInterval(v)) {
         LOG_W("swap interval %d: %s", v, SDL_GetError());
         if (v < 0 && !SDL_GL_SetSwapInterval(1)) LOG_W("swap interval 1: %s", SDL_GetError());

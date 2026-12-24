@@ -922,7 +922,8 @@ The PPU's wait for reports in heavy rain fell from ~0.35 to ~0.03 ms per flip. C
 and 1 million counts, none wrong. On the Deck, together with P11 (**Deck test 5**, section 7): heavy rain 48.9 -> 55.4 fps, dry 58.4 -> 59.8.
 
 Left: queue submission, acquire and present take ~0.5 ms a frame on the PC's render thread; a submission thread could take
-them. OpenGL runs at 30 fps mode sometimes hold only 24 fps, waiting in the buffer swap (P11 build too; cause unknown).
+them. OpenGL test runs in 30 fps mode held only 24 fps (main too): vsync swaps of a hidden window
+wait ~30 ms in the AMD driver. With vsync off they hold 30.0, a shown window does with vsync too; hidden runs now turn it off.
 
 The ideas as first listed, apart from the clears not done:
 
@@ -1071,6 +1072,11 @@ means of 2 alternating runs; 16 runs, no errors. Check run in heavy rain: 418 mi
 - Averages are unchanged, as expected.
 - New: in a race a task waits **210-310 us** for its thread on the Deck (PC 15-18 us), three batches a frame on main's path. Main is not
   the limit there now (9 ms of 16.7), so this costs little today; cause (idle states, scheduler, clock) not looked into.
+
+**Before the merge into main (2026-12-24), on the PC.** All builds rebuilt (Windows and Linux, with and without AVX2, game and multiplayer).
+30 fps runs without errors: OpenGL and, without AVX2, Vulkan in heavy rain (138 M draw answers, 1.35 M counts, 880,000 reports checked,
+none wrong) and OpenGL. Multiplayer: two copies on this PC host and join a LAN game and race at Bahrain, both builds. The Linux
+programs were only started, not played; the Deck has run the same code up to P12.
 
 **Missing baselines.** (Heavy rain in 60 fps mode: done, the "old" columns above.) The Deck was never measured in 30 fps
 mode on main's code. The AppImage of the W12 test has main's performance code, so the user can do this any time (~10 minutes for all six; the first run only
