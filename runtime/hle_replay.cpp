@@ -390,9 +390,25 @@ bool replay_tv_world_hook(PPUContext& c) {
 
 namespace {
 
-void handle_input(const Replay& r) {
+void read_director_buttons(u16& d1, u16& d2) {
     const host::PadState p = host::pad_state();
-    const u16 d1 = p.digital1, d2 = p.digital2;
+    d1 = p.digital1;
+    d2 = p.digital2;
+    const host::WheelInput w = host::wheel_input();
+    if (!w.connected) return;
+    if (w.buttons & host::WBTN_START)      d1 |= D1_START;
+    if (w.buttons & host::WBTN_L2)         d2 |= D2_L2;
+    if (w.buttons & host::WBTN_R2)         d2 |= D2_R2;
+    if (w.buttons & host::WBTN_SHIFT_DOWN) d2 |= D2_L1;
+    if (w.buttons & host::WBTN_SHIFT_UP)   d2 |= D2_R1;
+    if (w.buttons & host::WBTN_TRIANGLE)   d2 |= D2_TRIANGLE;
+    if (w.buttons & host::WBTN_CIRCLE)     d2 |= D2_CIRCLE;
+    if (w.buttons & host::WBTN_SQUARE)     d2 |= D2_SQUARE;
+}
+
+void handle_input(const Replay& r) {
+    u16 d1 = 0, d2 = 0;
+    read_director_buttons(d1, d2);
     auto pressed1 = [&](u16 b) { return (d1 & b) && !(g.prev1 & b); };
     auto pressed2 = [&](u16 b) { return (d2 & b) && !(g.prev2 & b); };
     bool any = false;
@@ -566,8 +582,7 @@ void replay_ticks_probe(PPUContext& c) {
         g.active = true;
         g.session = r.session;
         g.world = r.world;
-        g.prev1 = host::pad_state().digital1;
-        g.prev2 = host::pad_state().digital2;
+        read_director_buttons(g.prev1, g.prev2);
         show_bar();
         LOG_I("replay: director on (length %.1f s)", ld32(r.obj + 0x18) / 60.0f);
         log_world(r);
@@ -708,4 +723,11 @@ void replay_pad_filter(host::PadState& s) {
     // pressures: [5] circle, [7] square, [8] L1, [9] R1, [10] L2, [11] R2
     s.pressure[5] = 0;
     for (int i = 7; i < 12; i++) s.pressure[i] = 0;
+}
+
+// hle_usbd.cpp: same filter for the steering wheel's G25 USB report while a replay plays
+void replay_wheel_filter(u32& buttons) {
+    if (!replay_director_on() || !alive()) return;
+    buttons &= ~(host::WBTN_L2 | host::WBTN_R2 | host::WBTN_SHIFT_DOWN | host::WBTN_SHIFT_UP |
+                 host::WBTN_CIRCLE | host::WBTN_SQUARE);
 }

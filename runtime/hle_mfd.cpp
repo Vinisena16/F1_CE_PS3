@@ -907,13 +907,36 @@ void mfd_key_abs() {
     g_kb_abs_toggle.fetch_add(1);
 }
 
+namespace {
+std::atomic<bool> g_mfd_wheel_dpad_active{false};
+
+u8 wheel_dpad_bits(const host::WheelInput& w) {
+    if (!w.connected) return 0;
+    u8 d = 0;
+    if (w.buttons & host::WBTN_UP)    d |= 0x10u;
+    if (w.buttons & host::WBTN_RIGHT) d |= 0x20u;
+    if (w.buttons & host::WBTN_DOWN)  d |= 0x40u;
+    if (w.buttons & host::WBTN_LEFT)  d |= 0x80u;
+    return d;
+}
+}  // namespace
+
+bool mfd_wheel_dpad_active() { return g_mfd_wheel_dpad_active.load(std::memory_order_relaxed); }
+
 // Called from hle_misc.cpp inside cellPadGetData on every pad poll
 void mfd_pad_filter(host::PadState& s) {
     const MfdMode mode = mfd_mode();
-    if (mode == MfdMode::off && !hle_tyre_rule_enabled()) return;
+    if (mode == MfdMode::off && !hle_tyre_rule_enabled()) {
+        g_mfd_wheel_dpad_active.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    const host::WheelInput w = host::wheel_input();
+    const u8 combined_dpad = (u8)((s.gp_dpad & 0xF0u) | wheel_dpad_bits(w));
 
     const u64 now = time_usec();
-    if (s.digital1 & 0x08u) g_mfd.pause_guard_until_us = now + 300000ull;
+    if ((s.digital1 & 0x08u) || (w.connected && (w.buttons & host::WBTN_START)))
+        g_mfd.pause_guard_until_us = now + 300000ull;
 
     const u32 tl = mem::readable(kTrackLogicPtr, 4) ? ld32(kTrackLogicPtr) : 0;
     const u32 tick = mem::readable(kSessionTickAddr, 4) ? ld32(kSessionTickAddr) : 0;
@@ -923,6 +946,7 @@ void mfd_pad_filter(host::PadState& s) {
 
     if (g_mfd_pending_restore) {
         if (!tl || !car || !phys || !g_ctl_driving.load()) {
+            g_mfd_wheel_dpad_active.store(false, std::memory_order_relaxed);
             g_mfd.track_logic = tl;
             g_mfd.human_car = car;
             g_mfd.last_tick = tick;
@@ -951,9 +975,10 @@ void mfd_pad_filter(host::PadState& s) {
             g_mfd.track_logic = tl;
             g_mfd.human_car = car;
         }
+        g_mfd_wheel_dpad_active.store(false, std::memory_order_relaxed);
         g_mfd.last_tick = tick;
         g_mfd.last_tick_us = 0;
-        g_mfd.dpad_armed = ((s.gp_dpad & 0xF0u) == 0);
+        g_mfd.dpad_armed = (combined_dpad == 0);
         g_mfd.dpad_hold_dir = 0;
         g_mfd.dpad_hold_since_us = 0;
         g_mfd.dpad_zero_since_us = 0;
@@ -1122,7 +1147,8 @@ void mfd_pad_filter(host::PadState& s) {
                                 !overlay::input_captured();
 
     if (!active_driving) {
-        g_mfd.dpad_armed = ((s.gp_dpad & 0xF0u) == 0);
+        g_mfd_wheel_dpad_active.store(false, std::memory_order_relaxed);
+        g_mfd.dpad_armed = (combined_dpad == 0);
         g_mfd.dpad_hold_dir = 0;
         g_mfd.dpad_hold_since_us = 0;
         g_mfd.dpad_zero_since_us = 0;
@@ -1155,7 +1181,8 @@ void mfd_pad_filter(host::PadState& s) {
     //      - Single clean direction must be held steady for 25 ms with no diagonal before firing.
     //      - Any diagonal or completed trigger disarms until ALL 4 directions stay released (0) for 45 ms.
     if (mode == MfdMode::menu || mode == MfdMode::quick) {
-        const u8 gp = (u8)(s.gp_dpad & 0xF0u);
+        g_mfd_wheel_dpad_active.store(true, std::memory_order_relaxed);
+        const u8 gp = combined_dpad;
         u8 fired = 0;
 
         if (gp == 0) {
