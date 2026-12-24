@@ -72,7 +72,8 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x4F6128: "geom_ring_alloc_hook",   # hle_geom.cpp: the geometry jobs' output ring (its allocation only)
          0x1BFC14: "points_hook",   # mods.cpp: championship points for a finishing position (season pack)
          0x52D504: "gfx_pool_setup_hook", 0x4EEADC: "gfx_main_alloc_hook",   # hle_gfxmem.cpp: graphics memory
-         0x4EEC20: "gfx_local_alloc_hook"}
+         0x4EEC20: "gfx_local_alloc_hook",
+         0x154624: "replay_tv_world_hook"}   # hle_replay.cpp: TV/replay world capture + keep camera on pitting car
 # debug probes: runtime code called with the context before the instruction at that address
 PROBES = {0x1187EC: "probe_1187ec", 0x11B05C: "probe_11b05c",   # hle_physics.cpp
           0x43EBA8: "exposure_probe",   # hle_exposure.cpp: the scene luminance's target, before its adaptation
