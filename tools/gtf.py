@@ -19,9 +19,11 @@ taking the channel remap from like.gtf when given. Embedded copies (textures ins
 0x80; the header's size field is the data size rounded up to 128 bytes.
 """
 import array
+import functools
 import struct
 import sys
 import zlib
+from operator import mul
 
 LN = 0x20
 FORMATS = {0x86: ('DXT1', 8), 0x87: ('DXT3', 16), 0x88: ('DXT5', 16), 0x85: ('A8R8G8B8', 4)}
@@ -82,19 +84,34 @@ def morton_index(x, y, w, h):
     return i
 
 
+@functools.lru_cache(maxsize=32)
+def _morton(w, h):
+    """morton_index split in its x and y parts: ([part of each x], [part of each y])."""
+    return [morton_index(x, 0, w, h) for x in range(w)], [morton_index(0, y, w, h) for y in range(h)]
+
+
 def argb_level(src: bytes, w, h, swizzled, to_dds: bool):
     """A8R8G8B8 level, GTF byte order (A R G B, Z-order if swizzled) <-> DDS (B G R A, linear rows)."""
-    out = bytearray(len(src))
+    px = array.array('I', src)
+    px.byteswap()                       # A R G B <-> B G R A
+    if not swizzled:
+        return px.tobytes()
+    out = array.array('I', bytes(len(src)))
+    xs, ys = _morton(w, h)
     for y in range(h):
-        for x in range(w):
-            g = (morton_index(x, y, w, h) if swizzled else y * w + x) * 4
-            d = (y * w + x) * 4
-            if to_dds:
-                a, r, gg, b = src[g:g + 4]
-                out[d:d + 4] = bytes((b, gg, r, a))
-            else:
-                b, gg, r, a = src[d:d + 4]
-                out[g:g + 4] = bytes((a, r, gg, b))
+        o, m = y * w, ys[y]
+        if to_dds:
+            out[o:o + w] = array.array('I', [px[m + x] for x in xs])
+        else:
+            for x, c in zip(xs, px[o:o + w]):
+                out[m + x] = c
+    return out.tobytes()
+
+
+def _swap_red_blue(px: bytes) -> bytes:
+    """R G B A <-> B G R A."""
+    out = bytearray(px)
+    out[0::4], out[2::4] = px[2::4], px[0::4]
     return bytes(out)
 
 
@@ -236,10 +253,7 @@ def decode_level(t: Gtf, level=0, face=0) -> tuple:
     lvl = src[p:p + n]
     out = bytearray(w * h * 4)
     if t.kind == 'A8R8G8B8':
-        bgra = argb_level(lvl, w, h, not t.linear, True)
-        for i in range(0, len(bgra), 4):
-            out[i:i + 4] = bytes((bgra[i + 2], bgra[i + 1], bgra[i], bgra[i + 3]))
-        return w, h, bytes(out)
+        return w, h, _swap_red_blue(argb_level(lvl, w, h, not t.linear, True))
     bpb = FORMATS[t.base][1]
     q = 0
     for by in range(0, h, 4):
@@ -268,6 +282,37 @@ def decode_level(t: Gtf, level=0, face=0) -> tuple:
     return w, h, bytes(out)
 
 
+def clear_block(t: Gtf):
+    """(x, y) of the first fully transparent 4x4 block of the full-size level, None when there is none. DXT textures
+    are read block by block, without decoding the picture."""
+    if t.kind == 'A8R8G8B8':
+        w, h, px = decode_level(t)
+        a = px[3::4]
+        return next(((x, y) for y in range(0, h - 3, 4) for x in range(0, w - 3, 4)
+                     if not any(any(a[j * w + x:j * w + x + 4]) for j in range(y, y + 4))), None)
+    src, bpb, bw = t.data(), FORMATS[t.base][1], (t.w + 3) // 4
+    seen = {}
+    for by in range(t.h // 4):
+        for bx in range(t.w // 4):
+            q = (by * bw + bx) * bpb
+            blk = src[q:q + 8]
+            clear = seen.get(blk)
+            if clear is None:
+                if t.kind == 'DXT1':
+                    clear = blk[4:] == b'\xff\xff\xff\xff' and blk[:2][::-1] <= blk[2:4][::-1]
+                elif t.kind == 'DXT3':
+                    clear = blk == bytes(8)
+                else:
+                    a0, a1, bits = blk[0], blk[1], int.from_bytes(blk[2:], 'little')
+                    pal = [a0, a1] + ([((7 - k) * a0 + k * a1) // 7 for k in range(1, 7)] if a0 > a1 else
+                                      [((5 - k) * a0 + k * a1) // 5 for k in range(1, 5)] + [0, 255])
+                    clear = not any(pal[(bits >> (3 * i)) & 7] for i in range(16))
+                seen[blk] = clear
+            if clear:
+                return 4 * bx, 4 * by
+    return None
+
+
 def flip_rows(w, h, rgba: bytes) -> bytes:
     """Upside down (the game's textures are stored bottom row first)."""
     return b''.join(rgba[y * w * 4:(y + 1) * w * 4] for y in range(h - 1, -1, -1))
@@ -280,6 +325,41 @@ def write_png(path, w, h, rgba: bytes):
         return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
     open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) +
                            chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b''))
+
+
+def _average(row, up):
+    """One channel of a PNG row stored with the Average filter; up: the channel in the row above."""
+    a, out = 0, bytearray()
+    for v, b in zip(row, up):
+        a = (v + ((a + b) >> 1)) & 255
+        out.append(a)
+    return out
+
+
+def _paeth(row, up):
+    """_average for the Paeth filter."""
+    if up.count(up[0]) == len(up) and not any(row):
+        return up               # (an opaque picture's alpha)
+    a = c = 0
+    out = bytearray()
+    for v, b in zip(row, up):
+        if b == c:              # the left pixel is the nearest guess
+            a = (v + a) & 255
+        elif a == c:            # the one above
+            a = (v + b) & 255
+        else:
+            pa, pb = b - c, a - c
+            pc = pa + pb
+            if pa < 0:
+                pa = -pa
+            if pb < 0:
+                pb = -pb
+            if pc < 0:
+                pc = -pc
+            a = (v + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        c = b
+        out.append(a)
+    return out
 
 
 def read_png(path) -> tuple:
@@ -329,16 +409,9 @@ def read_png(path) -> tuple:
             row = add(int.from_bytes(row, 'little'), int.from_bytes(prev, 'little')).to_bytes(stride, 'little')
         elif f in (3, 4):
             row = bytearray(row)
+            unfilter = _average if f == 3 else _paeth
             for i in range(ch):
-                row[i] = (row[i] + (prev[i] >> 1 if f == 3 else prev[i])) & 255
-            if f == 3:
-                for i in range(ch, stride):
-                    row[i] = (row[i] + ((row[i - ch] + prev[i]) >> 1)) & 255
-            else:
-                for i in range(ch, stride):
-                    a, b, c = row[i - ch], prev[i], prev[i - ch]
-                    pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
-                    row[i] = (row[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+                row[i::ch] = unfilter(row[i::ch], prev[i::ch])
             row = bytes(row)
         rows.append(row)
         prev = row
@@ -395,11 +468,67 @@ def _to565(c):
         min(31, (c[2] * 31 + 127) // 255)
 
 
-def _encode_colour_block(px, punch):
-    """DXT colour block (8 bytes) for 16 RGBA pixels: endpoints from the pixels' extremes along their main colour
-    axis (power iteration on the covariance), indices by nearest palette colour. punch: DXT1 with transparent
-    pixels (3-colour mode, index 3 = transparent)."""
-    use = [p for p in px if p[3] >= 128] if punch else px
+_R5 = [min(31, (c * 31 + 127) // 255) << 11 for c in range(256)]
+_G6 = [min(63, (c * 63 + 127) // 255) << 5 for c in range(256)]
+_B5 = [min(31, (c * 31 + 127) // 255) for c in range(256)]
+_INDEX_BITS = [1 << (2 * i) for i in range(16)]
+_colour_block = struct.Struct('<HHI').pack
+
+
+def _encode_opaque_block(R, G, B):
+    """DXT colour block (8 bytes) for the reds, greens and blues of 16 pixels: endpoints from the pixels' extremes
+    along their main colour axis (power iteration on the covariance), indices by nearest palette colour."""
+    if min(R) == max(R) and min(G) == max(G) and min(B) == max(B):
+        c = _R5[R[0]] | _G6[G[0]] | _B5[B[0]]
+        return _colour_block(c, c, 0)
+    r, g, b = sum(R), sum(G), sum(B)
+    # the covariance times 16 * 16: whole numbers
+    rr, rg, rb = 16 * sum(map(mul, R, R)) - r * r, 16 * sum(map(mul, R, G)) - r * g, 16 * sum(map(mul, R, B)) - r * b
+    gg, gb, bb = 16 * sum(map(mul, G, G)) - g * g, 16 * sum(map(mul, G, B)) - g * b, 16 * sum(map(mul, B, B)) - b * b
+    x = y = z = 1.0
+    for _ in range(4):
+        x, y, z = rr * x + rg * y + rb * z, rg * x + gg * y + gb * z, rb * x + gb * y + bb * z
+        m = max(abs(x), abs(y), abs(z))
+        if m < 1e-6:
+            # (1, 1, 1) has no part along the colours' axis (magenta against cyan: red and green cancel out): the
+            # covariance column of the channel that varies most
+            x, y, z = (rr, rg, rb) if rr >= gg and rr >= bb else (rg, gg, gb) if gg >= bb else (rb, gb, bb)
+            break
+        x /= m
+        y /= m
+        z /= m
+    along = [r * x + g * y + b * z for r, g, b in zip(R, G, B)]
+    i, j = along.index(max(along)), along.index(min(along))
+    c0, c1 = _R5[R[i]] | _G6[G[i]] | _B5[B[i]], _R5[R[j]] | _G6[G[j]] | _B5[B[j]]
+    if c0 == c1:
+        return _colour_block(c0, c1, 0)
+    if c0 < c1:
+        c0, c1 = c1, c0
+    r0, g0, b0 = _rgb565(c0)
+    r1, g1, b1 = _rgb565(c1)
+    r2, g2, b2 = (2 * r0 + r1) // 3, (2 * g0 + g1) // 3, (2 * b0 + b1) // 3
+    r3, g3, b3 = (r0 + 2 * r1) // 3, (g0 + 2 * g1) // 3, (b0 + 2 * b1) // 3
+    # the palette lies on a line (0, 2, 3, 1): the nearest colour follows from the pixel's place along it, between the
+    # points halfway from one to the next
+    x, y, z = r0 - r1, g0 - g1, b0 - b1
+    to2 = x * (r0 + r2) + y * (g0 + g2) + z * (b0 + b2)
+    to3 = x * (r2 + r3) + y * (g2 + g3) + z * (b2 + b3)
+    to1 = x * (r3 + r1) + y * (g3 + g1) + z * (b3 + b1)
+    x += x
+    y += y
+    z += z
+    bits = 0
+    for r, g, b, bit in zip(R, G, B, _INDEX_BITS):
+        at = x * r + y * g + z * b
+        if at < to2:
+            bits += 2 * bit if at >= to3 else 3 * bit if at >= to1 else bit
+    return _colour_block(c0, c1, bits)
+
+
+def _encode_punch_block(px):
+    """DXT1 colour block for 16 RGBA pixels, some of them transparent (3-colour mode, index 3 = transparent): as
+    _encode_opaque_block, for the visible ones."""
+    use = [p for p in px if p[3] >= 128]
     if not use:
         return struct.pack('<HHI', 0, 0, 0xFFFFFFFF)
     n = len(use)
@@ -419,18 +548,13 @@ def _encode_colour_block(px, punch):
     proj = [sum((p[i] - mean[i]) * axis[i] for i in range(3)) for p in use]
     hi, lo = use[proj.index(max(proj))], use[proj.index(min(proj))]
     c0, c1 = _to565(hi), _to565(lo)
-    if (c0 < c1) != punch:
+    if c0 > c1:
         c0, c1 = c1, c0
-    if c0 == c1 and not punch:
-        return struct.pack('<HHI', c0, c1, 0)
     e0, e1 = _rgb565(c0), _rgb565(c1)
-    if punch:
-        pal = [e0, e1, tuple((a + b) // 2 for a, b in zip(e0, e1))]
-    else:
-        pal = [e0, e1, tuple((2 * a + b) // 3 for a, b in zip(e0, e1)), tuple((a + 2 * b) // 3 for a, b in zip(e0, e1))]
+    pal = [e0, e1, tuple((a + b) // 2 for a, b in zip(e0, e1))]
     bits = 0
     for i, p in enumerate(px):
-        if punch and p[3] < 128:
+        if p[3] < 128:
             k = 3
         else:
             r, g, b = p[0], p[1], p[2]
@@ -452,42 +576,39 @@ def _encode_alpha_block(alphas):
     return bytes((a0, a1)) + bits.to_bytes(6, 'little')
 
 
-def encode_level(w, h, rgba: bytes, kind: str) -> bytes:
-    """One level as DXT1 / DXT3 / DXT5 blocks or A8R8G8B8 (swizzled, GTF byte order)."""
+def _encode_block(key, kind):
+    """The DXT block of 16 RGBA pixels (64 bytes)."""
+    R, G, B, A = key[0::4], key[1::4], key[2::4], key[3::4]
+    if kind == 'DXT1':
+        if min(A) < 128:
+            return _encode_punch_block([tuple(key[i:i + 4]) for i in range(0, 64, 4)])
+        return _encode_opaque_block(R, G, B)
+    if kind == 'DXT3':
+        return sum((a >> 4) << (4 * i) for i, a in enumerate(A)).to_bytes(8, 'little') + _encode_opaque_block(R, G, B)
+    return _encode_alpha_block(A) + _encode_opaque_block(R, G, B)
+
+
+def encode_level(w, h, rgba: bytes, kind: str, linear=False) -> bytes:
+    """One level as DXT1 / DXT3 / DXT5 blocks or A8R8G8B8 (GTF byte order, swizzled unless linear)."""
     if kind == 'A8R8G8B8':
-        bgra = bytearray(len(rgba))
-        for i in range(0, len(rgba), 4):
-            bgra[i:i + 4] = bytes((rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]))
-        return argb_level(bytes(bgra), w, h, True, False)
-    out = bytearray()
+        return argb_level(_swap_red_blue(rgba), w, h, not linear, False)
+    out = []
     memo = {}           # 16 pixels -> their block: flat paint and repeated patterns are encoded once
     s = w * 4
     for by in range(0, h, 4):
-        for bx in range(0, w, 4):
-            o = (by * w + bx) * 4
-            if bx + 4 <= w and by + 4 <= h:
-                key = rgba[o:o + 16] + rgba[o + s:o + s + 16] + rgba[o + 2 * s:o + 2 * s + 16] + \
-                    rgba[o + 3 * s:o + 3 * s + 16]
-            else:
-                key = b''.join(rgba[p:p + 4] for p in ((min(h - 1, by + (i >> 2)) * w + min(w - 1, bx + (i & 3))) * 4
-                                                       for i in range(16)))
+        # (a level smaller than its last blocks repeats its last row and column)
+        rows = [rgba[y * s:(y + 1) * s] for y in (min(h - 1, by + j) for j in range(4))]
+        if w % 4:
+            rows = [r + r[-4:] * (4 - w % 4) for r in rows]
+        r0, r1, r2, r3 = rows
+        for o in range(0, s, 16):
+            e = o + 16
+            key = r0[o:e] + r1[o:e] + r2[o:e] + r3[o:e]
             blk = memo.get(key)
-            if blk is not None:
-                out += blk
-                continue
-            px = [tuple(key[i:i + 4]) for i in range(0, 64, 4)]
-            start = len(out)
-            if kind == 'DXT1':
-                out += _encode_colour_block(px, any(p[3] < 128 for p in px))
-            elif kind == 'DXT3':
-                a = 0
-                for i, p in enumerate(px):
-                    a |= (p[3] >> 4) << (4 * i)
-                out += a.to_bytes(8, 'little') + _encode_colour_block(px, False)
-            else:
-                out += _encode_alpha_block([p[3] for p in px]) + _encode_colour_block(px, False)
-            memo[key] = bytes(out[start:])
-    return bytes(out)
+            if blk is None:
+                blk = memo[key] = _encode_block(key, kind)
+            out.append(blk)
+    return b''.join(out)
 
 
 def gtf_from_rgba(w, h, rgba: bytes, like: Gtf = None, kind=None) -> bytes:
@@ -496,13 +617,15 @@ def gtf_from_rgba(w, h, rgba: bytes, like: Gtf = None, kind=None) -> bytes:
     kind = kind or (like.kind if like else 'DXT5')
     levels = mip_chain(w, h, rgba) if (like is None or like.mips > 1) else [(w, h, rgba)]
     fmt = {'DXT1': 0x86, 'DXT3': 0x87, 'DXT5': 0x88, 'A8R8G8B8': 0x85}[kind]
-    data = b''.join(encode_level(lw, lh, px, kind) for lw, lh, px in levels)
+    # only power of two sizes can be swizzled; the game's own 1280x720 pictures are linear, with a pitch
+    linear = kind == 'A8R8G8B8' and (w & (w - 1) or h & (h - 1)) and len(levels) == 1
+    data = b''.join(encode_level(lw, lh, px, kind, linear) for lw, lh, px in levels)
     size = len(data)
     padded = (size + 127) & ~127
     hdr = bytearray(b'P' * 0x80)
     struct.pack_into('>IIIIII', hdr, 0, 0x00090701, padded, 1, 0, 0x80, size)
-    struct.pack_into('>BBBBIHHHBBII', hdr, 24, fmt, len(levels), 2, 0, like.remap if like else 0xAAE4, w, h, 1, 0, 0,
-                     0, 0)
+    struct.pack_into('>BBBBIHHHBBII', hdr, 24, fmt | (LN if linear else 0), len(levels), 2, 0, like.remap if like else 0xAAE4,
+                     w, h, 1, 0, 0, w * 4 if linear else 0, 0)
     return bytes(hdr) + data + bytes([0xEE]) * (padded - size)
 
 
@@ -511,13 +634,20 @@ def half(w, h, rgba: bytes):
     nw, nh = max(1, w // 2), max(1, h // 2)
     src = array.array('I', rgba)         # one pixel per item
     rows = []
+    # a whole row at a time, as two big numbers with a byte in every 16 bits: room for the sum of four
+    n = 4 * nw
+    low = int.from_bytes(b'\xff\0' * (n // 2), 'little')
+    two = int.from_bytes(b'\2\0' * (n // 2), 'little')
     for y in range(nh):
         y0, y1 = min(h - 1, 2 * y), min(h - 1, 2 * y + 1)
         r0, r1 = src[y0 * w:(y0 + 1) * w], src[y1 * w:(y1 + 1) * w]
         # even / odd columns (a 1 pixel wide level uses its one column twice)
         ev0, ev1 = r0[0:2 * nw:2].tobytes(), r1[0:2 * nw:2].tobytes()
         od0, od1 = (ev0, ev1) if w == 1 else (r0[1:2 * nw:2].tobytes(), r1[1:2 * nw:2].tobytes())
-        rows.append(bytes((a + b + c + d + 2) >> 2 for a, b, c, d in zip(ev0, od0, ev1, od1)))
+        a, b, c, d = (int.from_bytes(r, 'little') for r in (ev0, od0, ev1, od1))
+        even = (a & low) + (b & low) + (c & low) + (d & low) + two
+        odd = (a >> 8 & low) + (b >> 8 & low) + (c >> 8 & low) + (d >> 8 & low) + two
+        rows.append((even >> 2 & low | (odd >> 2 & low) << 8).to_bytes(n, 'little'))
     return nw, nh, b''.join(rows)
 
 

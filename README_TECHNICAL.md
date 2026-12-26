@@ -17,7 +17,7 @@ executable reads your own `PS3_GAME` folder at runtime.
 | `tools/recomp.py` | PPU → C++ translator, jump-table resolver, output in `generated/` |
 | `tools/spu.py` | SPU decoder/disassembler (used to analyse the SPU code) |
 | `tools/frames_to_png.py` | converts frame dumps (`frame_*.argb`) to PNG |
-| `tools/season_pack.py`, `dynamics.py`, `entities.py`, `sg.py`, `gtf.py`, `content_manager.py` | modding: season packs, team performance, entity database, models, textures, the Content Manager (`MODDING_IDEAS.md` in the repo root) |
+| `tools/season_pack.py`, `build_cache.py`, `dynamics.py`, `entities.py`, `sg.py`, `gtf.py`, `content_manager.py` | modding: season packs, team performance, entity database, models, textures, the Content Manager (`MODDING_IDEAS.md` in the repo root) |
 | `ghidra/scripts/ExportDecomp.java` | headless Ghidra export of pseudo-C for every function (`out/decomp/`) |
 | `runtime/core.cpp`, `loader.cpp` | guest memory, threads, dispatch, crash diagnostics, ELF loading |
 | `runtime/self_decrypt.cpp` | decrypts the disc's `USRDIR/EBOOT.BIN` (retail SELF) in memory and checks it is the 01.00 executable; also used by the launchers |

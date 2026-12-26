@@ -56,6 +56,7 @@ Format (big endian, no alignment):
   The scene tree holds Transform and Mesh nodes (Camera and Light in some exported scenes); materials (UberShader),
   their ShaderObjects and the Texture nodes (original path + a complete GTF file) follow the tree.
 """
+import functools
 import json
 import math
 import os
@@ -66,6 +67,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import build_cache  # noqa: E402
 import gtf  # noqa: E402
 
 # vertex attribute name hashes (identified from the data: value ranges and component counts)
@@ -123,6 +125,9 @@ class Node:
         self.mesh = None
 
 
+ATTR_SIZES = {1: 1, 2: 4, 3: 2, 4: 2, 5: 2}      # bytes of one component by vertex attribute type
+
+
 class Mesh:
     """Decoded geometry of one Mesh node: per-vertex attribute lists and the triangle list, all batches joined
     (self.batches = (first vertex, vertex count, first triangle, triangle count) per batch)."""
@@ -142,34 +147,60 @@ class Mesh:
             layout.append((ATTR_NAMES.get(h, f'attr_{h:08x}'), sel, stride, ty, off))
         self.layout = layout
         self.skinned = any(sel & 0xF0 != 0xF0 for _, sel, *_ in layout)
-        self.attrs = {name: [] for name, *_ in layout}
-        self.tris, self.batches = [], []
+        # the vertices and triangles are only read from the image when something asks for them (attrs, tris): a car is
+        # parsed many times for its materials alone; their places are checked here
+        self.batches, self._places = [], []
         self.nverts = self.ntris = 0
         nbatches = struct.unpack_from('>H', img, 0x2A)[0]
         for b in range(nbatches):
             bh = rd(rd(0x30) + 4 * b)
             nstreams, _, nv, nt = struct.unpack_from('>HHHH', img, bh)
             streams = [rd(rd(bh + 0xC) + 8 * i) for i in range(nstreams)]
-            for name, sel, stride, ty, off in layout:
-                # 0xF0 | n = stream n; skinned meshes mark the attributes the skinning transforms (1 position,
-                # 2 normal, 3 ...) instead, all interleaved in stream 0
-                stream = streams[sel & 15] if sel & 0xF0 == 0xF0 else streams[0]
-                vals = self._read(stream, stride, ty >> 4, ty & 15, off, nv)
-                if vals is None:
-                    self.attrs[name] = None
-                elif self.attrs[name] is not None:
-                    self.attrs[name] += vals
-            idx = struct.unpack_from(f'>{3 * nt}H', img, rd(bh + 0x10))
-            base = self.nverts
-            self.tris += [(idx[i] + base, idx[i + 1] + base, idx[i + 2] + base) for i in range(0, len(idx), 3)]
-            self.batches.append((base, nv, self.ntris, nt))
+            # 0xF0 | n = stream n; skinned meshes mark the attributes the skinning transforms (1 position, 2 normal,
+            # 3 ...) instead, all interleaved in stream 0
+            starts = [streams[sel & 15] if sel & 0xF0 == 0xF0 else streams[0] for _, sel, *_ in layout]
+            for start, (_, _, stride, ty, off) in zip(starts, layout):
+                size = (ty >> 4) * ATTR_SIZES.get(ty & 15, 0)
+                if nv and size and start + (nv - 1) * stride + off + size > len(img):
+                    raise IndexError('vertices past the end of the mesh')
+            tris_at = rd(bh + 0x10)
+            if tris_at + 6 * nt > len(img):
+                raise IndexError('triangles past the end of the mesh')
+            self._places.append((starts, tris_at))
+            self.batches.append((self.nverts, nv, self.ntris, nt))
             self.nverts += nv
             self.ntris += nt
+
+    @functools.cached_property
+    def attrs(self):
+        """{attribute name: [value tuple per vertex]}, None for a type that is not decoded."""
+        out = {name: [] for name, *_ in self.layout}
+        for (starts, _), (_, nv, _, _) in zip(self._places, self.batches):
+            for start, (name, _, stride, ty, off) in zip(starts, self.layout):
+                vals = self._read(start, stride, ty >> 4, ty & 15, off, nv)
+                if vals is None:
+                    out[name] = None
+                elif out[name] is not None:
+                    out[name] += vals
+        return out
+
+    @functools.cached_property
+    def tris(self):
+        out = []
+        for (_, at), (base, _, _, nt) in zip(self._places, self.batches):
+            idx = struct.unpack_from(f'>{3 * nt}H', self.image, at)
+            if base:
+                idx = [i + base for i in idx]
+            out += zip(idx[0::3], idx[1::3], idx[2::3])
+        return out
 
     def _read(self, base, stride, count, ty, off, n):
         code = {2: 'f', 3: 'e', 1: 'B', 4: 'h', 5: 'H'}.get(ty)
         if code is None:
             return None
+        rest = stride - off - count * ATTR_SIZES[ty]
+        if rest >= 0 and n and base + n * stride <= len(self.image):
+            return list(struct.iter_unpack(f'>{off}x{count}{code}{rest}x', self.image[base:base + n * stride]))
         return [struct.unpack_from(f'>{count}{code}', self.image, base + v * stride + off) for v in range(n)]
 
 
@@ -197,6 +228,7 @@ class SceneGraph:
         self.resources_at = r.p
         self.materials = self._find_materials()
         self.textures = self._find_textures()
+        self.clear_uvs = {}         # clear_uv's answers
 
     def _transform_body(self, r, kind, offset):
         name = r.string()
@@ -311,6 +343,12 @@ class SceneGraph:
         yield node, world, depth, path
         for c in node.children:
             yield from self.walk(c, world, depth + 1, path + (node.name,) if depth else path)
+
+
+@functools.lru_cache(maxsize=4)
+def parsed(data: bytes):
+    """SceneGraph(data), shared by the steps that ask for the same bytes one after the other: only to look at."""
+    return SceneGraph(data)
 
 
 def mat_mul(a, b):
@@ -886,7 +924,7 @@ def material_donor(sg, alpha):
     materials an unskinned mesh uses (it gives the vertex format). None when the model has none (some classic
     cars)."""
     used = {n.mesh.material for n, _, _, _ in sg.walk()
-            if n.mesh and not n.mesh.skinned and 'position' in n.mesh.attrs}
+            if n.mesh and not n.mesh.skinned and any(name == 'position' for name, *_ in n.mesh.layout)}
     if alpha:
         cands = [m for m in sg.materials if set(m.samplers) == {'BaseColour', 'Opacity'} and
                  m.samplers['BaseColour'] == m.samplers['Opacity'] and m.name in used]
@@ -908,12 +946,12 @@ def add_material(data: bytes, name, alpha, tex_name, tex_path, new_gtf: bytes, d
     material_donor's. extra = {sampler slot: (texture name, path, GTF bytes)} for the donor's other slots
     (BaseColour2, Reflectivity, SpecularIntensity; the slots it lacks are not used). A model without the material
     takes it and its shader objects from `donor` (the race model, for the garage model)."""
-    sg = SceneGraph(data)
+    sg = parsed(data)
     if any(m.name == name for m in sg.materials):
         raise ValueError(f'{name}: this model already has a material of that name')
     lay = resource_layout(sg)
     extra = extra or {}
-    dsg = SceneGraph(donor) if donor else None
+    dsg = parsed(donor) if donor else None
     src = dm = None
     if not alpha and {'BaseColour2', 'Reflectivity'} <= set(extra):
         for cand in (sg, dsg):
@@ -1263,17 +1301,46 @@ def obj_materials(text, base_dir=None):
 
 
 ALPHA_OPAQUE = 200      # a picture whose alpha never goes below this is opaque (stray 229-254 pixels of an image editor)
-_material_textures = {}     # (sha1 of the image or colour, size, alpha, upright) -> GTF bytes (one encoding per build)
+CACHE = build_cache.Cache()     # the encoded pictures of new materials (season_pack.py build: kept in the pack)
 TEXTURE_CEILING = 2048      # no picture of a season pack is bigger (gtf.shrink halves PNGs, a .dds loses its top mips)
 MAX_TEXTURE = TEXTURE_CEILING   # new materials' pictures are halved down to this size (pack.ini max_texture_size)
 
 
+def _cached_texture(make):
+    """make(info) -> GTF bytes, stored in CACHE under what the picture is made of."""
+    def get(info):
+        key = texture_key(make.__name__, info)
+        data = CACHE.get(key)
+        if data is None:
+            data = make(info)
+            CACHE.put(key, data)
+        return data
+    return get
+
+
+def texture_key(kind, info):
+    """The CACHE key of a texture of a material (kind: a MATERIAL_TEXTURES name): everything it is made from."""
+    return CACHE.key(kind, MAX_TEXTURE, info.get('upright', False),
+                     *(info.get(k) for k in _TEXTURE_INPUTS[kind]))
+
+
+_TEXTURE_INPUTS = {'_colour_texture': ('png', 'color', 'alpha'),
+                   'specular_texture': ('spec_png', 'spec_from_alpha', 'spec_level'),
+                   'reflection_texture': ('spec_png', 'spec_from_alpha', 'spec_level', 'refl_png')}
+
+
 def material_texture(info):
-    """(GTF bytes, alpha) of a material from gltf_materials / obj_materials: its image (any size; DXT5 when it has
+    """(GTF bytes, alpha) of a material from gltf_materials / obj_materials: _colour_texture."""
+    data = _colour_texture(info)
+    return data, gtf.Gtf(data).kind == 'DXT5'
+
+
+@_cached_texture
+def _colour_texture(info):
+    """GTF bytes of a material from gltf_materials / obj_materials: its image (any size; DXT5 when it has
     alpha (a pixel below ALPHA_OPAQUE), DXT1 otherwise), else an 8x8 texture of its colour. Stored upside down as the
     game's textures, except for an OBJ ('upright'): its game UVs (1 - v) already address an upright image, as the exported OBJs address the
     upside-down DDS copies (2026-12-05: Renault R27 livery PNGs were drawn flipped)."""
-    import hashlib
     if info['png']:
         w, h, px = gtf.read_image(info['png'])
     else:
@@ -1285,13 +1352,12 @@ def material_texture(info):
         px = bytearray(px)
         px[3::4] = b'\xff' * (w * h)
         px = bytes(px)
-    upright = info.get('upright', False)
-    key = (hashlib.sha1(px).hexdigest(), w, h, alpha, upright, MAX_TEXTURE)
-    if key not in _material_textures:
-        w, h, px = gtf.shrink(w, h, px, MAX_TEXTURE)
-        _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px),
-                                                    kind='DXT5' if alpha else 'DXT1')
-    return _material_textures[key], alpha
+    return _stored_texture(info, w, h, px, 'DXT5' if alpha else 'DXT1')
+
+
+def _stored_texture(info, w, h, px, kind):
+    w, h, px = gtf.shrink(w, h, px, MAX_TEXTURE)
+    return gtf.gtf_from_rgba(w, h, px if info.get('upright', False) else gtf.flip_rows(w, h, px), kind=kind)
 
 
 def missing_specular_maps(obj_text, base_dir):
@@ -1320,10 +1386,10 @@ def _flat_8x8(w, h, px):
     return w, h, px
 
 
+@_cached_texture
 def specular_texture(info):
     """GTF bytes (DXT1) of a material's specular map: its image ('spec_png'; with 'spec_from_alpha' the alpha
     channel as grey), else an 8x8 texture of its grey level; stored the way material_texture stores the colour."""
-    import hashlib
     if info.get('spec_png'):
         w, h, px = gtf.read_image(info['spec_png'])
         if info.get('spec_from_alpha'):
@@ -1335,19 +1401,14 @@ def specular_texture(info):
     else:
         w = h = 8
         px = bytes((info.get('spec_level', 128),) * 3 + (255,)) * 64
-    upright = info.get('upright', False)
-    key = ('spec', hashlib.sha1(px).hexdigest(), w, h, upright, MAX_TEXTURE)
-    if key not in _material_textures:
-        w, h, px = gtf.shrink(w, h, px, MAX_TEXTURE)
-        _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px), kind='DXT1')
-    return _material_textures[key]
+    return _stored_texture(info, w, h, px, 'DXT1')
 
 
+@_cached_texture
 def reflection_texture(info):
     """GTF bytes (DXT5) of a material's reflection map (the paint's Reflectivity slot): colour = its specular map
     (specular_texture's picture), alpha = where it reflects the scene: <picture>_reflection.png (greyscale, white =
     reflective) when there is one ('refl_png'), else the specular map's grey (the shiny parts reflect)."""
-    import hashlib
     if info.get('spec_png'):
         w, h, px = gtf.read_image(info['spec_png'])
         if info.get('spec_from_alpha'):
@@ -1367,19 +1428,24 @@ def reflection_texture(info):
     else:
         px[3::4] = px[0::4]
     w, h, px = _flat_8x8(w, h, bytes(px))
-    upright = info.get('upright', False)
-    key = ('refl', hashlib.sha1(px).hexdigest(), w, h, upright, MAX_TEXTURE)
-    if key not in _material_textures:
-        w, h, px = gtf.shrink(w, h, px, MAX_TEXTURE)
-        _material_textures[key] = gtf.gtf_from_rgba(w, h, px if upright else gtf.flip_rows(w, h, px), kind='DXT5')
-    return _material_textures[key]
+    return _stored_texture(info, w, h, px, 'DXT5')
 
 
+MATERIAL_TEXTURES = {'_colour_texture': _colour_texture, 'specular_texture': specular_texture,
+                     'reflection_texture': reflection_texture}
+
+
+def new_material_names(text, defs, have):
+    """The materials of defs that add_new_materials may have to make for a model with the materials `have` (safe
+    names): those an OBJ's faces name (text None: a glTF, all of them)."""
+    used = None if text is None else {re.sub(r'\.\d{3}$', '', n) for n in re.findall(r'^usemtl\s+(.+?)\s*$', text, re.M)}
+    return [n for n in defs if safe(n) not in have and (used is None or n in used)]
+
+
+@functools.lru_cache(maxsize=None)
 def empty_decals():
     """An 8x8 fully transparent decal sheet (a new material on the paint's shaders has no decals)."""
-    if 'decals' not in _material_textures:
-        _material_textures['decals'] = gtf.gtf_from_rgba(8, 8, bytes(4 * 64), kind='DXT5')
-    return _material_textures['decals']
+    return gtf.gtf_from_rgba(8, 8, bytes(4 * 64), kind='DXT5')
 
 
 def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None) -> bytes:
@@ -1388,7 +1454,7 @@ def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None
     textures/<name>.gtf; opaque ones on the car's reflective paint shaders with their reflection map
     textures/<name>_r.gtf, reflection_texture, else their specular map textures/<name>_s.gtf, specular_texture).
     defs = gltf_materials / obj_materials."""
-    have = {safe(m.name) for m in SceneGraph(data).materials}
+    have = {safe(m.name) for m in parsed(data).materials}
     for name in sorted({mt for obj in objects.values() for mt in obj[5] if mt}):
         key = safe(name)
         if key in have or name not in defs:
@@ -1409,7 +1475,7 @@ def add_new_materials(data: bytes, objects, defs, log=print, donor: bytes = None
         w, h = gtf.Gtf(tex).w, gtf.Gtf(tex).h
         what = (f'specular {Path(info["spec_file"]).name}' if info.get('spec_file') else
                 'specular map' if info.get('spec_png') else f'flat specular {info.get("spec_level", 128)}')
-        slots = set(next(m for m in SceneGraph(data).materials if m.name == key).samplers)
+        slots = set(next(m for m in parsed(data).materials if m.name == key).samplers)
         what += (', reflects' + (f' ({Path(info["refl_file"]).name})' if info.get('refl_file') else '')
                  if 'Reflectivity' in slots else '')
         log(f'material {name}: new material ({w}x{h} texture{", with alpha" if alpha else ""}, {what})')
@@ -1835,11 +1901,11 @@ def simple_car_parts(data: bytes, objects, lod, ref: bytes = None, log=print):
     added (a new Transform faults the game). ref: as import_meshes."""
     if not lod:
         return None
-    nodes = node_paths(SceneGraph(ref if ref is not None else data))
+    nodes = node_paths(parsed(ref if ref is not None else data))
     root = f'carparts.{lod}'
     if root not in nodes:
         return None
-    by_path, _ = mesh_paths(SceneGraph(data))
+    by_path, _ = mesh_paths(parsed(data))
     # bare names count in this detail level only: the car's other files may use the same object names, and their parts
     # are in the model by now (2026-12-26, RB3: the lod1 and lod2 files replaced the new lod0)
     own = {p.rsplit('.', 1)[1] for p in by_path if p.startswith(f'{root}.')}
@@ -1891,7 +1957,7 @@ def import_obj(data: bytes, obj_text: str, log=print, ref: bytes = None, only=No
     defs = obj_materials(obj_text, base_dir)
     # the game's materials only: one made for another detail level's file (lod1's livery, used by lod2 as well) has its
     # picture stored upright, its UVs are turned as everywhere else (2026-12-26: the lod2 liveries were upside down)
-    own = {safe(m.name) for m in SceneGraph(data).materials if m.samplers.get('BaseColour') != f'{safe(m.name)}_tex'}
+    own = {safe(m.name) for m in parsed(data).materials if m.samplers.get('BaseColour') != f'{safe(m.name)}_tex'}
     objects = obj_meshes(obj_text, {n for n, d in defs.items() if safe(n) in own and d.get('ref_upright')})
     renamed = simple_car_parts(data, objects, simple, ref, log)
     if renamed is not None:
@@ -1951,15 +2017,13 @@ def clear_uv(sg, material):
     tex = next((t for t in sg.textures if mat and t.name == mat.samplers.get('BaseColour2')), None)
     if tex is None or tex.gtf is None:
         return None
-    try:
-        w, h, px = gtf.decode_level(tex.gtf)
-    except (KeyError, ValueError, IndexError):
-        return None
-    for y in range(0, h - 3, 4):
-        for x in range(0, w - 3, 4):
-            if all(px[4 * ((y + j) * w + x + i) + 3] == 0 for j in range(4) for i in range(4)):
-                return ((x + 2) / w, (y + 2) / h)      # game v runs down the stored rows
-    return None
+    if tex.name not in sg.clear_uvs:        # (asked for every part of the car)
+        try:
+            spot = gtf.clear_block(tex.gtf)
+        except IndexError:
+            spot = None
+        sg.clear_uvs[tex.name] = spot and ((spot[0] + 2) / tex.gtf.w, (spot[1] + 2) / tex.gtf.h)
+    return sg.clear_uvs[tex.name]           # game v runs down the stored rows
 
 
 def new_fill(sg, tmpl):
@@ -2030,7 +2094,7 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
     sg = SceneGraph(data)
     by_path, by_name = mesh_paths(sg)
     nodes = node_paths(sg)
-    tree = SceneGraph(ref) if ref is not None else sg      # the model the file was exported from
+    tree = parsed(ref) if ref is not None else sg      # the model the file was exported from
     tree_nodes = node_paths(tree) if ref is not None else nodes
     path_of = {id(n): p for p, (n, _) in nodes.items()}
     templates = {}      # safe material name -> the biggest unskinned mesh node of this model with that material
@@ -2105,7 +2169,8 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
         unchanged = attrs.pop('_unchanged')
         batches = [(encode_streams(m, attrs, vids), local) for vids, local in split_batches(m, tris)]
         image = build_image(m.image, batches)
-        Mesh(m.material, m.header, m.bounds, image)       # must decode
+        new = Mesh(m.material, m.header, m.bounds, image)       # must decode
+        assert len(new.tris) == new.ntris and new.attrs
         pos = attrs['position']
         mn = [min(p[i] for p in pos) for i in range(3)]
         mx = [max(p[i] for p in pos) for i in range(3)]

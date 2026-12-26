@@ -165,6 +165,11 @@ same name used as it is, i.e. upside down; any size, encoded in the original's f
   PATCHES/patches.txt, PATCHES/*.gtf                      the garage sheets with the edited parts and where each
                                                           copy is in the track scenes (GARAGE_PARTS below)
 Files built earlier that no longer differ are removed, so reverting an edit restores the original.
+Menu pictures (stand-alone textures without mipmaps: team logos, driver portraits, flags) are built uncompressed
+(A8R8G8B8), up to 1024x1024 pixels: DXT breaks up small logos (MENU_UNCOMPRESSED).
+Pictures and models are built side by side on every core; what they gave is kept in <pack>/.build_cache under the
+checksum of everything it was made from (build_cache.py), so the next build only makes what changed. The folder can be
+deleted at any time and is not part of an exported .zip.
 Model files at their template places that template.json does not list (a pack made without --models, the models
 copied in from another pack) are always imported: an unedited export changes nothing.
 Parts deleted from an edited model file stay as they were in the game, unless pack.ini has [build]
@@ -180,17 +185,23 @@ Season packs made before the specular maps were named get the roles and the _ref
 """
 import concurrent.futures
 import configparser
+import contextlib
 import functools
 import hashlib
 import json
 import math
+import multiprocessing
+import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import audio  # noqa: E402
+import build_cache  # noqa: E402
 import car_lods  # noqa: E402
 import dynamics  # noqa: E402
 import entities  # noqa: E402
@@ -564,13 +575,205 @@ def merged_pixels(pack, rel, mrel, mask_changed):
     return w, h, bytes(px)
 
 
+# Menu pictures (files of their own, without mipmaps: team logos, driver portraits, flags, ...) are drawn about 1:1 on
+# the screen, where the 4x4 blocks of DXT show: at most 4 colours of one line each, so a small logo with red, yellow
+# and black next to each other breaks up (2026-12-26: Ferrari 2007 with its bar code, the BMW drivers). They are stored
+# uncompressed, as the game stores its own menu frames, up to this many pixels (4 bytes each instead of 1).
+MENU_UNCOMPRESSED = 1024 * 1024
+
+
 def encode_texture(job):
-    """GTF bytes of one changed pack texture in the format of the original `like` (a process pool job)."""
-    pack, rel, mrel, mask_changed, src, like, limit = job
+    """GTF bytes of one changed pack texture in the format of the original `like`, menu: uncompressed."""
+    pack, rel, mrel, mask_changed, src, like, limit, menu = job
     if src.suffix == '.png':
         w, h, px = gtf.shrink(*merged_pixels(pack, rel, mrel, mask_changed), limit)
-        return gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, px), like)
+        kind = 'A8R8G8B8' if menu and w * h <= MENU_UNCOMPRESSED else None
+        return gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, px), like, kind)
     return sg.texture_from_file(src, like, flip=True, limit=limit)
+
+
+@contextlib.contextmanager
+def working_on(rel):
+    """The jobs run side by side: an error names the pack file it comes from."""
+    try:
+        yield
+    except Exception as e:
+        raise RuntimeError(f'{rel}: {type(e).__name__}: {e}') from e
+
+
+def encode_cached(job):
+    """encode_texture through the pack's build cache (a process pool job)."""
+    cache, key, encode = job
+    data = cache.get(key)
+    if data is None:
+        with working_on(encode[1]):
+            data = encode_texture(encode)
+        cache.put(key, data)
+    return data
+
+
+@functools.lru_cache(maxsize=1)
+def _worker_game(usrdir, folder, version):
+    return Game(usrdir, build_cache.Cache(folder, version))
+
+
+def worker_game(usrdir, cache):
+    """The Game of a pool process, kept for its next jobs."""
+    return _worker_game(usrdir, cache.folder, cache.version)
+
+
+def model_source(pack, rel):
+    """(text of an OBJ / bytes of a .glb, its material definitions)."""
+    f = pack / rel
+    if rel.endswith('.glb'):
+        src = f.read_bytes()
+        return src, sg.gltf_materials(src, f.parent)
+    src = f.read_text(encoding='utf-8', errors='replace')
+    return src, sg.obj_materials(src, f.parent)
+
+
+def scan_model(job):
+    """Pool job before import_model, for the edited files of one game model: writes the flat specular maps their new
+    materials lack and works out what the import depends on. Returns (cache key of the import, its result when the
+    cache has it, log lines, [(cache key, pack file, texture kind, material)] of the pictures to encode first)."""
+    cache, limit, usrdir, pack, rels, archive, path, remove = job
+    sg.CACHE, sg.MAX_TEXTURE = cache, limit
+    game, log, parts, wanted = worker_game(usrdir, cache), [], [archive, path, limit, remove], []
+    sources = [(archive, path)]
+    if path.endswith('/CarParts.sg'):
+        sources += garage_models(game, path.split('/')[1])
+    parts += [game.stored(a, p) for a, p in sources]
+    for rel in rels:
+        with working_on(rel):
+            src, defs = model_source(pack, rel)
+            if rel.endswith('.obj'):
+                # a flat specular map to paint for each new material texture of the pack that has none
+                made = sg.missing_specular_maps(src, (pack / rel).parent)
+                for png, w, h, level in made:
+                    gtf.write_png(png, w, h, bytes((level, level, level, 255)) * (w * h))
+                    log.append(f'  {png.relative_to(pack).as_posix()}: made (flat specular map of {png.stem[:-2]}, '
+                               f'paint it)')
+                if made:
+                    defs = sg.obj_materials(src, (pack / rel).parent)
+                parts += [rel, src]
+            else:
+                parts += [rel, src, *sg._gltf_doc(src, (pack / rel).parent)[1]]
+            for name, info in defs.items():
+                parts.append(name)
+                parts += [x for k in sorted(info) for x in (k, info[k].name if isinstance(info[k], Path) else info[k])]
+            wanted.append((rel, src if rel.endswith('.obj') else None, defs))
+    key = cache.key('model', *parts)
+    stored = cache.get(key)
+    have = {sg.safe(m.name) for m in game.scene(archive, path).materials} if stored is None else set()
+    textures = []
+    for rel, text, defs in wanted:
+        for name in sg.new_material_names(text, defs, have):
+            for kind in sg.MATERIAL_TEXTURES:
+                k = sg.texture_key(kind, defs[name])
+                if not cache.has(k):            # (also marks them as still in use)
+                    textures.append((k, rel, kind, name))
+            have.add(sg.safe(name))
+    if stored is not None:
+        return key, unpack_result(stored), log, []
+    return key, None, log, textures
+
+
+def encode_material(job):
+    """Pool job: one picture of a new material (scan_model), left in the cache for import_model."""
+    cache, limit, pack, rel, kind, name = job
+    sg.CACHE, sg.MAX_TEXTURE = cache, limit
+    with working_on(f'{rel}, material {name}'):
+        sg.MATERIAL_TEXTURES[kind](model_source(pack, rel)[1][name])
+
+
+def pack_result(models, log):
+    """import_model's result as bytes (not a pickle: a pack may come from anywhere)."""
+    head = json.dumps({'models': [[*k, len(d)] for k, d in models.items()], 'log': log}).encode()
+    return struct.pack('<I', len(head)) + head + b''.join(models.values())
+
+
+def unpack_result(data):
+    n, = struct.unpack_from('<I', data)
+    head, p, models = json.loads(data[4:4 + n]), 4 + n, {}
+    for archive, path, size in head['models']:
+        models[archive, path] = data[p:p + size]
+        p += size
+    return models, head['log']
+
+
+def import_model(job):
+    """Pool job: the edited OBJ / glTF files of one game model (a car's detail levels, one after the other) put into
+    it, and a car's close-up parts into its garage models too: ({(archive, wad path): .sg bytes}, log lines)."""
+    (cache, limit, usrdir, pack, rels, archive, path, remove), key = job
+    sg.CACHE, sg.MAX_TEXTURE = cache, limit
+    game, models, log = worker_game(usrdir, cache), {}, []
+    for rel in rels:
+        with working_on(rel):
+            log.append(f'{rel}: imported')
+            src, _ = model_source(pack, rel)
+            reader = sg.import_gltf if rel.endswith('.glb') else sg.import_obj
+            load = functools.partial(reader, base_dir=(pack / rel).parent)
+            race, names = models.get((archive, path)) or game.get(archive, path), []
+            # a car file can be a simplified model (sg.simple_car_parts): a whole new car of its detail level
+            lod = next(iter(model_scope(rel))) if Path(rel).parts[0] == 'CARS' else None
+            models[archive, path] = load(race, src, log=lambda m: log.append('  ' + m), changed=names,
+                                         remove_missing=model_scope(rel) if remove else None, simple=lod)
+            lod0 = {n for n in names if 'lod0' in n.split('.')}
+            if path.endswith('/CarParts.sg') and lod0:
+                # the garage model has the same lod0 parts: the same edits, placed by the race model's transforms
+                for fe_archive, fe_path in garage_models(game, path.split('/')[1]):
+                    fe = load(models.get((fe_archive, fe_path)) or game.get(fe_archive, fe_path), src,
+                              log=lambda m: log.append(f'  {fe_path}: ' + m), ref=race, only=lod0,
+                              remove_missing=True if remove else None)
+                    if fe != game.get(fe_archive, fe_path):
+                        models[fe_archive, fe_path] = fe
+    cache.put(key, pack_result(models, log))
+    return models, log
+
+
+def import_models(pool, jobs, pictures):
+    """Runs the imports of [(group, scan_model job)] on the pool, each once the pictures of its new materials are
+    encoded (a picture is encoded once, whichever cars share it), and waits for them and for the futures `pictures`.
+    Returns {(group, archive, wad path): .sg bytes}."""
+    out, step, textures, waiting, finished = {}, {f: ('picture',) for f in pictures}, {}, {}, 0
+
+    def submit(what, fn, job, *info):
+        f = pool.submit(fn, job)
+        step[f] = (what, *info)
+        return f
+
+    def finish(group, job, models, log):
+        print('\n'.join(log))
+        out.update({(group, *k): d for k, d in models.items()})
+    for group, job in jobs:
+        submit('scan', scan_model, job, group, job)
+    while step:
+        for f in concurrent.futures.wait(step, return_when=concurrent.futures.FIRST_COMPLETED).done:
+            what, *info = step.pop(f)
+            finished += 1
+            if what == 'scan':
+                group, job = info
+                key, stored, log, wanted = f.result()
+                if log:
+                    print('\n'.join(log))
+                if stored:
+                    finish(group, job, *stored)
+                    continue
+                cache, limit, _, pack = job[:4]
+                for k, rel, kind, name in wanted:
+                    if k not in textures:
+                        textures[k] = submit('texture', encode_material, (cache, limit, pack, rel, kind, name))
+                waiting[key] = (group, job, [textures[k] for k, *_ in wanted])
+            elif what == 'import':
+                finish(*info, *f.result())
+            else:
+                f.result()
+            for key, (group, job, needs) in list(waiting.items()):
+                if all(n.done() for n in needs):
+                    del waiting[key]
+                    submit('import', import_model, (job, key), group, job)
+        progress(finished, finished + len(step) + len(waiting), 'textures and models')
+    return out
 
 
 def read_entities(path):
@@ -835,38 +1038,73 @@ USED_IN_TEXT = {'race': 'in game (races, time trials)', 'garage': 'garage / menu
                 'podium': 'podium'}
 
 
+def _leave_with_parent():
+    """Pool process start: ends the process when the one that started it is gone (the Content Manager's Cancel kills
+    only that one; the workers would wait for their next job for ever)."""
+    parent = multiprocessing.parent_process()
+    threading.Thread(target=lambda: (parent.join(), os._exit(1)), daemon=True).start()
+
+
+def process_pool():
+    return concurrent.futures.ProcessPoolExecutor(initializer=_leave_with_parent)
+
+
 class Game:
-    def __init__(self, usrdir):
-        self.usrdir = Path(usrdir)
+    def __init__(self, usrdir, cache=None):
+        """cache: a build_cache.Cache that keeps the unpacked entries (LZSS in Python, ~0.5 s a car model)."""
+        self.usrdir, self.cache = Path(usrdir), cache or build_cache.Cache()
         self.wads = {a: wad.Wad(self.usrdir / a) for a in ARCHIVES}
         names = [n.strip() for n in open(Path(__file__).with_name('wad_names.txt'), encoding='latin1') if n.strip()]
         self.names = list({wad.name_hash(n): n for n in reversed(names)}.values())   # one spelling per hash
         self.unpacked = {}      # (archive, path) -> data unpacked by preload, taken by scene()
 
     def preload(self, items, what):
-        """Unpacks the compressed entries of [(archive, path)] on every core, for scene() (the figures are ~190 MB of
-        LZSS: half a minute on one core)."""
+        """Unpacks the compressed entries of [(archive, path)] on every core, for scene() and get() (the figures are
+        ~190 MB of LZSS: half a minute on one core)."""
         jobs = []
         for archive, path in dict.fromkeys(items):
             e = self.wads[archive].by_hash.get(wad.name_hash(path))
             if e is not None and e[2] != e[3] and (archive, path) not in self.unpacked:
-                jobs.append((archive, path, e))
+                if self.cache.folder is None or not self.cache.has(self.entry_key(archive, path)):
+                    jobs.append((archive, path, e))
         if not jobs:
             return
-        with concurrent.futures.ProcessPoolExecutor() as pool:
+        with process_pool() as pool:
             for i, data in enumerate(pool.map(unpack_entry, [(self.wads[a].path, e) for a, _, e in jobs])):
                 self.unpacked[jobs[i][:2]] = data
+                if self.cache.folder is not None:
+                    self.cache.put(self.entry_key(*jobs[i][:2]), data)
                 progress(i + 1, len(jobs), what)
 
     def get(self, archive, path):
         # the car models are read once per texture: keep them unpacked (LZSS in Python, ~0.5 s each)
         if path.lower().endswith('.sg'):
             return self.scene(archive, path).data if self.scene(archive, path) else None
-        return self.wads[archive].get(path)
+        return self.unpack(archive, path)
+
+    def unpack(self, archive, path):
+        """The bytes of an archive entry (None: there is none), from preload or the cache when they have it."""
+        data = self.unpacked.pop((archive, path), None)
+        if data is not None:
+            return data
+        e = self.wads[archive].by_hash.get(wad.name_hash(path))
+        if e is None or e[2] == e[3] or self.cache.folder is None:
+            return self.wads[archive].get(path)
+        return unpack_cached((self.cache, self.entry_key(archive, path), (self.wads[archive].path, e)))
+
+    def entry_key(self, archive, path):
+        return self.cache.key('entry', self.stored(archive, path))
+
+    def stored(self, archive, path):
+        """The bytes of an archive entry as they are in the archive (packed or not): enough to tell it apart."""
+        _, offset, _, stored = self.wads[archive].by_hash[wad.name_hash(path)]
+        with open(self.wads[archive].path, 'rb') as f:
+            f.seek(offset)
+            return f.read(stored)
 
     @functools.lru_cache(maxsize=None)
     def scene(self, archive, path):
-        data = self.unpacked.pop((archive, path), None) or self.wads[archive].get(path)
+        data = self.unpack(archive, path)
         try:
             return sg.SceneGraph(data) if data is not None else None
         except ValueError as e:      # the other mesh storage kind (some classic drivers' heads), not decoded
@@ -888,7 +1126,8 @@ def unpack_entry(job):
     path, (_, offset, size, stored) = job
     with open(path, 'rb') as f:
         f.seek(offset)
-        return wad.lzss_decode(f.read(stored), size)
+        data = f.read(stored)
+    return data if stored == size else wad.lzss_decode(data, size)
 
 
 def garage_models(game, model):
@@ -1193,7 +1432,7 @@ def write_images(pack, sources, game, manifest):
         jobs.append((raw, str(pack / rel)))
     log(f'Decoding {len(jobs)} textures to PNG')
     # decoding is pure Python: one process per core
-    with concurrent.futures.ProcessPoolExecutor() as pool:
+    with process_pool() as pool:
         for i, _ in enumerate(pool.map(write_upright_png, jobs, chunksize=4)):
             if i % 10 == 0 or i + 1 == len(jobs):
                 progress(i + 1, len(jobs), f'writing PNG {Path(jobs[i][1]).relative_to(pack).as_posix()}')
@@ -1708,7 +1947,7 @@ def build_garage(game, pack, manifest, outputs):
                 jobs.setdefault(key, (sheet, (raw, sheet, edited[sheet])))
                 places.append((scene, i, key))
     print(f'encoding {len(jobs)} garage sheet copies...')
-    with concurrent.futures.ProcessPoolExecutor() as pool:
+    with process_pool() as pool:
         encoded = dict(zip(jobs, pool.map(compose_sheet, [j for _, j in jobs.values()])))
     lines = ['# garage sheets pasted into the track scenes (season_pack.py build): scene, offset of the embedded GTF, '
              'file in PATCHES/']
@@ -1821,8 +2060,10 @@ def finish_template(pack, manifest):
 def cmd_build(usrdir, pack, only=None):
     """only: build just these pack folders (CARS/Renault, DRIVERS/jbutton, WHEELS, DATABASE, ...): the files built
     earlier from the other folders stay as they are."""
-    game = Game(usrdir)
+    started = time.time()
     pack = Path(pack)
+    cache = build_cache.Cache(pack / build_cache.FOLDER, build_cache.tools_digest())
+    game = Game(usrdir, cache)
     manifest = json.loads((pack / 'template.json').read_text())
     if only:
         # the garage sheets (PATCHES) are made from the CREW folders
@@ -1878,6 +2119,11 @@ def cmd_build(usrdir, pack, only=None):
     sg.MAX_TEXTURE = car_limit if 0 < car_limit < sg.TEXTURE_CEILING else sg.TEXTURE_CEILING
     print(f'car textures: at most {sg.MAX_TEXTURE}x{sg.MAX_TEXTURE}' +
           (' (pack.ini max_texture_size)' if sg.MAX_TEXTURE < sg.TEXTURE_CEILING else ''))
+    # the originals of the changed pictures, unpacked together
+    game.preload([(archive, path) for rel, info in manifest['files'].items() if selected(rel) and info.get('targets')
+                  and ((pack / rel).with_suffix('.dds').exists() or
+                       (pack / rel).exists() and sha1(pack / rel) != info['sha1'])
+                  for archive, path, _ in info['targets']], 'reading the game files')
     for rel, info in manifest['files'].items():
         if (info.get('alpha_of') or info.get('new_mask') or info.get('garage') or info.get('map_icon') or
                 (sheet_out and rel == MAP_ICON_SHEET[2]) or not selected(rel)):
@@ -1909,8 +2155,11 @@ def cmd_build(usrdir, pack, only=None):
             else:
                 like = sg.find_texture(game.scene(archive, path), key).gtf
             # what the encoding takes from the original: one job per format (race and garage copies share one)
-            fmt = (rel, like.kind, like.mips > 1, like.remap)
-            jobs.setdefault(fmt, (pack, rel, mrel, mask_changed, src, like, limit))
+            menu = key is None and like.mips <= 1 and not like.cube
+            fmt = (rel, like.kind, like.mips > 1, like.remap, menu)
+            if fmt not in jobs:
+                key_of = cache.key('picture', src.suffix, sha1(src), mask_changed and sha1(pack / mrel), limit, *fmt[1:])
+                jobs[fmt] = (cache, key_of, (pack, rel, mrel, mask_changed, src, like, limit, menu))
             placed.append((fmt, group, archive, path, key))
         print(f'{rel}: changed' + (f' (alpha from {Path(mrel).name})' if mask_changed else '') + size)
     new_masks = {}          # pack path -> (new_mask info, encode_new_mask job) of the edited masks of liveries
@@ -1921,13 +2170,6 @@ def cmd_build(usrdir, pack, only=None):
             like = next(t for t in race.textures if t.name == sg.reflection_donor(race).samplers['Reflectivity']).gtf
             new_masks[rel] = (m, (pack, rel, like))
             print(f'{rel}: changed (the livery material {m["material"]} gets this reflection map)')
-    # the textures are encoded in other processes while the models are imported here
-    pool = concurrent.futures.ProcessPoolExecutor() if jobs or new_masks else None
-    encoded = {fmt: pool.submit(encode_texture, job) for fmt, job in jobs.items()}
-    encoded_masks = {rel: pool.submit(encode_new_mask, job) for rel, (_, job) in new_masks.items()}
-    if jobs:
-        print(f'encoding {len(jobs)} texture(s)...')
-    imported = {}           # (group, archive, wad path) -> model with the edited OBJ / glTF geometry
     models = dict(manifest.get('models', {}))
     models.update({rel: {'sha1': None, 'target': t} for rel, t in untracked_models(pack, manifest).items()})
     models = {rel: info for rel, info in models.items() if selected(rel)}
@@ -1941,40 +2183,32 @@ def cmd_build(usrdir, pack, only=None):
     remove = pack_option(pack, 'build', 'remove_deleted_parts', '0').strip() == '1'
     if remove and models:
         print('deleted parts: removed in game (pack.ini remove_deleted_parts=1)')
+    edited = {}             # (group, archive, wad path) -> [edited OBJ / glTF files]
     for rel, info in sorted(models.items(), key=lambda kv: not kv[0].endswith('.glb')):
         if not (pack / rel).exists() or sha1(pack / rel) == info['sha1']:
             continue
-        group, (archive, path) = group_of(rel), info['target']
         if rel.rsplit('.', 1)[0] in done:
             print(f'{rel}: ignored, the .glb of this model is used')
             continue
         done.add(rel.rsplit('.', 1)[0])
+        edited.setdefault((group_of(rel), *info['target']), []).append(rel)
         print(f'{rel}: ' + ('changed' if info['sha1'] else 'not in template.json (pack made without 3D models): '
                             'imported'))
-        if rel.endswith('.glb'):
-            src = (pack / rel).read_bytes()
-            load = lambda data, **kw: sg.import_gltf(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
-        else:
-            src = (pack / rel).read_text(encoding='utf-8', errors='replace')
-            # a flat specular map to paint for each new material texture of the pack that has none
-            for png, w, h, level in sg.missing_specular_maps(src, (pack / rel).parent):
-                gtf.write_png(png, w, h, bytes((level, level, level, 255)) * (w * h))
-                print(f'  {png.relative_to(pack).as_posix()}: made (flat specular map of {png.stem[:-2]}, paint it)')
-            load = lambda data, **kw: sg.import_obj(data, src, base_dir=(pack / rel).parent, **kw)  # noqa: E731
-        race, names = imported.get((group, archive, path)) or game.get(archive, path), []
-        # a car file can be a simplified model (sg.simple_car_parts): a whole new car of its detail level
-        lod = next(iter(model_scope(rel))) if Path(rel).parts[0] == 'CARS' else None
-        imported[(group, archive, path)] = load(race, log=lambda m: print('  ' + m), changed=names,
-                                                remove_missing=model_scope(rel) if remove else None, simple=lod)
-        lod0 = {n for n in names if 'lod0' in n.split('.')}
-        if path.endswith('/CarParts.sg') and lod0:
-            # the garage model has the same lod0 parts: the same edits, placed by the race model's transforms
-            for fe_archive, fe_path in garage_models(game, path.split('/')[1]):
-                fe = load(imported.get((group, fe_archive, fe_path)) or game.get(fe_archive, fe_path),
-                          log=lambda m: print(f'  {fe_path}: ' + m), ref=race, only=lod0,
-                          remove_missing=True if remove else None)
-                if fe != game.get(fe_archive, fe_path):
-                    imported[(group, fe_archive, fe_path)] = fe
+    # the pictures are encoded and the models imported side by side in other processes; what did not change since the
+    # last build comes from the pack's build cache
+    pool = process_pool() if jobs or new_masks or edited else None
+    try:
+        encoded = {fmt: pool.submit(encode_cached, job) for fmt, job in jobs.items()}
+        encoded_masks = {rel: pool.submit(encode_new_mask, job) for rel, (_, job) in new_masks.items()}
+        if jobs:
+            print(f'encoding {len(jobs)} texture(s)...')
+        # (group, archive, wad path) -> model with the edited geometry
+        imported = import_models(pool, [(group, (cache, sg.MAX_TEXTURE, usrdir, pack, rels, archive, path, remove))
+                                        for (group, archive, path), rels in edited.items()],
+                                 [*encoded.values(), *encoded_masks.values()]) if pool else {}
+    finally:
+        if pool:
+            pool.shutdown(cancel_futures=True)
     for fmt, group, archive, path, key in placed:
         data = encoded[fmt].result()
         if key is None:
@@ -1987,8 +2221,6 @@ def cmd_build(usrdir, pack, only=None):
         for archive, path in m['models']:
             mask_adds.setdefault((group_of(rel), archive, path), []).append(
                 (m['material'], m['texture'], m['path'], data, race))
-    if pool:
-        pool.shutdown()
     for key in sorted(set(sg_changes) | set(imported) | set(mask_adds)):
         group, archive, path = key
         data = imported.get(key) or game.get(archive, path)
@@ -2024,7 +2256,7 @@ def cmd_build(usrdir, pack, only=None):
         if n:
             outputs['DATABASE/offline.wad/entities.bin'] = built_bin
             print(f'DATABASE/entities.json: {n} change(s)')
-            build_driver_figures(game, edits, outputs)
+            build_driver_figures(game, edits, outputs, cache)
     db = pack / 'DATABASE' / 'dynamics.json'
     if database and db.exists() and sha1(db) != manifest.get('dynamics'):
         dyn = dynamics.parse(game.get('offline.wad', 'dynamics.bin'))
@@ -2049,15 +2281,28 @@ def cmd_build(usrdir, pack, only=None):
                                                 (pack / rel).exists()})
     manifest['generated'] = generated
     (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
-    print(f'{pack}: {len(outputs)} game file(s)')
+    if not only:
+        cache.prune(started)
+    print(f'{pack}: {len(outputs)} game file(s) in {time.time() - started:.0f} s')
     return 0
 
 
-def build_driver_figures(game, ents, outputs):
+def unpack_cached(job):
+    """unpack_entry through the pack's build cache (a process pool job)."""
+    cache, key, entry = job
+    data = cache.get(key)
+    if data is None:
+        data = unpack_entry(entry)
+        cache.put(key, data)
+    return data
+
+
+def build_driver_figures(game, ents, outputs, cache):
     """Garage and podium figure files for every driver whose abbreviation the pack changed to one the game has no
     figure for: a copy of the driver's files (with the pack's edited figure textures) under the new name (the game
     opens them by name hash, so case does not matter)."""
     original = {d['id']: d for d in entities.export(entities.parse(game.get('offline.wad', 'entities.bin')))['drivers']}
+    copies = {}         # output -> unpack_cached job (LZSS in Python: half a second each)
     for d in ents.get('drivers', []):
         old, new = (original.get(d.get('id')) or {}).get('abbreviation'), d.get('abbreviation')
         if not old or not new or new.lower() == old.lower():
@@ -2067,8 +2312,18 @@ def build_driver_figures(game, ents, outputs):
                 if game.where(dst):
                     continue
                 edited = [data for rel, data in outputs.items() if rel.endswith(f'/{archive}/{src}')]
-                outputs[f'DATABASE/{archive}/{dst}'] = edited[0] if edited else game.wads[archive].get(src)
+                copies.pop(out := f'DATABASE/{archive}/{dst}', None)
+                if edited:
+                    outputs[out] = edited[0]
+                else:
+                    copies[out] = (cache, game.entry_key(archive, src),
+                                   (game.wads[archive].path, game.wads[archive].by_hash[wad.name_hash(src)]))
         print(f'{d["id"]}: abbreviation {old} -> {new}, garage and podium figures copied to the new name')
+    if all(cache.has(key) for _, key, _ in copies.values()):
+        outputs.update({out: unpack_cached(job) for out, job in copies.items()})
+    else:
+        with process_pool() as pool:
+            outputs.update(zip(copies, pool.map(unpack_cached, copies.values())))
 
 
 def build_tyre_makers(game, pack, generated, outputs):
