@@ -220,16 +220,6 @@ def fill_defaults(ents, original, log):
         log.append("Quick Race grid: the game's groups and pace 50 filled in (saved with the next Save)")
 
 
-def engine_cars(ents):
-    """The cars whose engine sound a team can have: [{id, number}] (cars sharing a number: ids joined by ' / ')."""
-    by_number = {}
-    for t in ents.get('teams', []):
-        n = season_pack.engine_number(ents, t.get('id'))
-        if n is not None:
-            by_number.setdefault(n, []).append(t['id'])
-    return [{'id': ids[0], 'label': ' / '.join(ids), 'number': n} for n, ids in sorted(by_number.items())]
-
-
 @functools.lru_cache(maxsize=2)
 def game_driver_positions(usr):
     return season_pack.game_driver_positions(season_pack.Game(usr)) if usr else {}
@@ -331,7 +321,8 @@ def cmd_open(a):
         'crew_teams': [t for t in list(season_pack.TEAMS)[:11] + ['Shared'] if (pack / 'CREW' / t).is_dir()],
         'points_header': season_pack.POINTS_TXT.rsplit('\n', 2)[0],
         'driver_positions': driver_positions, 'driver_positions_game': game_pos,
-        'engines': load_json(pack / audio.ENGINES_JSON) or {}, 'engine_cars': engine_cars(ents or original or {}),
+        'engines': audio.engine_choices(load_json(pack / audio.ENGINES_JSON)),
+        'engine_own': {t: audio.engine_sets(t) for t in audio.TEAM_SOUNDS},
         'tracks_meta': track_merge.load_tracks_state(pack).get('tracks') or {}, 'stray_entities': stray_entities,
         'stock_tracks': (original or {}).get('tracks') or [],
         'log': log,

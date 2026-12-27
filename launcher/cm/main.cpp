@@ -212,7 +212,7 @@ void loaded(const Reply& r, int index) {
     if (const Json* v = res.get("driver_positions")) s.driver_pos = *v;
     if (const Json* v = res.get("driver_positions_game")) s.driver_pos_game = *v;
     if (const Json* v = res.get("engines")) s.engines = *v;
-    if (const Json* v = res.get("engine_cars")) s.engine_cars = *v;
+    if (const Json* v = res.get("engine_own")) s.engine_own = *v;
     if (const Json* v = res.get("tracks_meta")) s.tracks_meta = *v;
     if (const Json* v = res.get("stock_tracks")) s.stock_tracks = *v;
     s.stray_entities = strings_of(res.get("stray_entities"));

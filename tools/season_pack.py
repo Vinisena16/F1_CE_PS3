@@ -131,8 +131,9 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     the original's name dropped there)
   AUDIO/COMMENTARY/<set>/<id>.mp3   not written by template: commentary clips the pack replaces (0 bytes: silenced),
                                     set = the game's file (gbr06, ts_gbr06, ...); runtime/mods.cpp serves them
-  DATABASE/engines.json             not written by template: {team: the car whose engine sound it has}; build writes
-                                    DATABASE/engines.txt (engine numbers, read by runtime/lineup.cpp)
+  DATABASE/engines.json             not written by template: {team: {"onboard": set, "outside": set}} (the engine
+                                    recordings, folders of audio/grainengine); build writes DATABASE/engines.txt
+                                    (read by runtime/lineup.cpp)
   template.json                    what each editable file replaces, where the game uses it ("used_in": the race
                                     car in game, the garage / menu car, menus), its original checksum; "teams": the
                                     role of each team's livery and wheel files
@@ -800,31 +801,18 @@ def grid_defaults(ents):
     return n
 
 
-def write_engines(pack, ents):
-    """DATABASE/engines.txt from engines.json ({team: car whose engine sound it has}): "<team> <engine number>" (a 2006
-    team's index in audio.TEAM_SOUNDS, a classic car's driver order - 11), read by runtime/lineup.cpp."""
+def write_engines(pack):
+    """DATABASE/engines.txt from engines.json: "<team> <onboard set> <outside set>" of the teams with another engine
+    sound, read by runtime/lineup.cpp."""
     f, out = Path(pack) / audio.ENGINES_JSON, Path(pack) / 'DATABASE' / 'engines.txt'
-    choices = json.loads(f.read_text(encoding='utf-8')) if f.exists() else {}
-    lines = []
-    for team, src in choices.items():
-        n = engine_number(ents, src)
-        if team in audio.TEAM_SOUNDS and n is not None and n != audio.TEAM_SOUNDS.index(team):
-            lines.append(f'{team} {n}')
-    if lines:
-        out.write_text('# engine sound of each team: its number (DATABASE/engines.json)\n' + '\n'.join(lines) + '\n',
+    choices = audio.engine_choices(json.loads(f.read_text(encoding='utf-8')) if f.exists() else {})
+    if choices:
+        out.write_text('# engine sound of each team: onboard and outside recordings (DATABASE/engines.json)\n' +
+                       ''.join(f'{t} {c["onboard"]} {c["outside"]}\n' for t, c in choices.items()),
                        encoding='utf-8', newline='\n')
-        print(f'DATABASE/engines.txt: {len(lines)} team(s) with another engine sound')
+        print(f'DATABASE/engines.txt: {len(choices)} team(s) with another engine sound')
     elif out.exists():
         out.unlink()
-
-
-def engine_number(ents, car):
-    """The engine number of a car (team id): a 2006 team's sound index, a classic car's driver order - 11."""
-    if car in audio.TEAM_SOUNDS:
-        return audio.TEAM_SOUNDS.index(car)
-    team = next((t for t in ents.get('teams', []) if t.get('id') == car), None)
-    order = next((d.get('order') for d in ents.get('drivers', []) if team and d.get('id') == team.get('driver1')), None)
-    return order - 11 if isinstance(order, int) and order >= 22 else None
 
 
 def write_grid(pack, ents):
@@ -2267,7 +2255,7 @@ def cmd_build(usrdir, pack, only=None):
     db = pack / 'DATABASE' / 'entities.json'
     if database and db.exists():
         write_grid(pack, read_entities(db))
-        write_engines(pack, read_entities(db))
+        write_engines(pack)
     for rel in manifest.get('built', []):
         if (selected(rel) or rel == sheet_out) and rel not in outputs and (pack / rel).exists():
             (pack / rel).unlink()

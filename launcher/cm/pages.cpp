@@ -1549,16 +1549,28 @@ void commentary_page(float x0, float y0, float x1, float y1) {
 }
 
 // ---------------------------------------------------------------- audio: the engine sounds
-// Each 2006 team's cars can have another car's engine sound (DATABASE/engines.json, built into engines.txt for
-// runtime/lineup.cpp); the game's recordings can be listened to here.
+// Each 2006 team's cars can have other engine recordings, onboard and outside (DATABASE/engines.json, built into
+// engines.txt for runtime/lineup.cpp); the game's recordings can be listened to here.
 const char* const ENGINE_SETS[][2] = {
     {"ferrari_onboard", "Ferrari (onboard)"}, {"williams_onboard", "Williams (onboard)"}, {"mclaren_onboard", "McLaren (onboard)"},
     {"renault_onboard", "Renault (onboard)"}, {"honda_onboard", "Honda (onboard)"}, {"toyota_onboard", "Toyota (onboard)"},
     {"torrorosso_onboard", "Toro Rosso (onboard)"}, {"ferrari_external", "Ferrari (outside)"}, {"williams_external", "Williams (outside)"},
     {"mclaren_external", "McLaren (outside)"}, {"renault_external", "Renault (outside)"}, {"honda_external", "Honda (outside)"},
-    {"toyota_external", "Toyota (outside)"}, {"t51_onboard", "Cooper T51"}, {"fw06_onboard", "Williams FW06"},
+    {"toyota_external", "Toyota (outside)"}, {"t51_onboard", "Cooper T51 / Lotus 49C"}, {"fw06_onboard", "Williams FW06 / Lotus 72E"},
     {"fw18_onboard", "Williams FW18"}, {"rs01_onboard", "Renault RS01"}, {"ra272_onboard", "Honda RA272"},
     {"alfa158_onboard", "Alfa Romeo 158"}};
+
+void engine_play_button(Row& row, const char* id, const std::string& set, const std::string& name, const char* tip) {
+    const std::string key = "engine/" + set;
+    const bool on = g_music.playing == key;
+    if (!row(id, on ? "Stop " + name : name, on ? Btn::PRIMARY : Btn::DARK, tip)) return;
+    if (on) return music_stop();
+    Json req = Json::object();
+    req["cmd"] = Json::string("engine_play");
+    req["game"] = Json::string(A.game_dir);
+    req["folder"] = Json::string(set);
+    preview(req, key);
+}
 
 void engines_page(float x0, float y0, float x1, float y1) {
     const float lw = std::clamp((x1 - x0) * 0.22f, 230 * S, 320 * S), gap = 22 * S;
@@ -1566,11 +1578,10 @@ void engines_page(float x0, float y0, float x1, float y1) {
     std::vector<std::string> ids;
     for (const std::string& t : A.season.race_teams) {
         const Json* r = find_row("teams", t);
-        const std::string src = A.season.engines.str(t);
         ids.push_back(t);
-        rows.push_back({r ? team_name(*r) : t, t, !src.empty() && src != t ? "SWAP" : ""});
+        rows.push_back({r ? team_name(*r) : t, t, A.season.engines.get(t) ? "SWAP" : ""});
     }
-    const int sel = left_list(AUDIO, rows, ids, x0, y0, x0 + lw, y1, nullptr, "SWAP: the team has another car's engine sound.");
+    const int sel = left_list(AUDIO, rows, ids, x0, y0, x0 + lw, y1, nullptr, "SWAP: the team has another engine sound.");
     if (!detail_begin("detail", x0 + lw + gap, y0, x1, y1)) return detail_end();
     if (sel < 0) {
         empty_page("No teams");
@@ -1579,58 +1590,61 @@ void engines_page(float x0, float y0, float x1, float y1) {
     const std::string team = ids[sel];
     ImGui::PushID(team.c_str());
     detail_header(com_name("t", team), "The engine sound of the team's cars, onboard and outside. Save, then Build.");
-    std::vector<std::string> items = {"Its own"};
-    std::vector<std::string> cars = {""};
-    int cur = 0;
-    const std::string now = A.season.engines.str(team);
-    for (const Json& c : A.season.engine_cars.a) {
-        const std::string cid = c.str("id");
-        if (cid == team) continue;
-        std::string label;
-        size_t k = 0;
-        const std::string all = c.str("label");
-        while (k <= all.size()) {   // the cars' names as the pack has them
-            size_t e = all.find(" / ", k);
-            if (e == std::string::npos) e = all.size();
-            label += (label.empty() ? "" : " / ") + com_name("t", all.substr(k, e - k));
-            k = e + 3;
-        }
-        items.push_back("Like " + label);
-        cars.push_back(cid);
-        if (cid == now) cur = (int)cars.size() - 1;
+    const Json* own = A.season.engine_own.get(team);
+    const Json* now = A.season.engines.get(team);
+    static const char* const KEYS[2] = {"onboard", "outside"};
+    static const char* const LABELS[2] = {"Heard from inside: the car you drive", "Heard from outside: other cars, TV cameras"};
+    std::string cur[2];
+    for (int k = 0; k < 2; k++) {
+        const std::string mine = own ? own->str(KEYS[k]) : "";
+        cur[k] = now ? now->str(KEYS[k]) : mine;
+        if (cur[k].empty()) cur[k] = mine;
     }
     {
         Grid g = grid_begin(2, 320);
-        grid_cell(g);
-        int c2 = cur;
-        if (field_combo("##engine", "Engine sound", items, c2) && c2 != cur) {
-            if (A.season.engines.type != Json::OBJ) A.season.engines = Json::object();
-            if (cars[(size_t)c2].empty()) A.season.engines.erase(team);
-            else A.season.engines[team] = Json::string(cars[(size_t)c2]);
-            mark_dirty();
+        for (int k = 0; k < 2; k++) {
+            const std::string mine = own ? own->str(KEYS[k]) : "";
+            std::vector<std::string> items;
+            int sel_set = -1;
+            for (const auto& es : ENGINE_SETS) {
+                if (cur[k] == es[0]) sel_set = (int)items.size();
+                items.push_back(std::string(es[1]) + (mine == es[0] ? "  -  the team's own" : ""));
+            }
+            grid_cell(g);
+            int c2 = sel_set;
+            if (field_combo(k ? "##outside" : "##onboard", LABELS[k], items, c2) && c2 != sel_set && c2 >= 0) {
+                cur[k] = ENGINE_SETS[c2][0];
+                if (A.season.engines.type != Json::OBJ) A.season.engines = Json::object();
+                if (own && cur[0] == own->str(KEYS[0]) && cur[1] == own->str(KEYS[1])) A.season.engines.erase(team);
+                else {
+                    Json e = Json::object();
+                    for (int i = 0; i < 2; i++) e[KEYS[i]] = Json::string(cur[i]);
+                    A.season.engines[team] = e;
+                }
+                mark_dirty();
+            }
         }
         grid_end(g);
     }
-    note("The game gives every car an engine number (a 2006 team its own, a classic car its own) that picks the onboard and the "
-         "outside recording; a team can take another car's. Seen in game on the player's car.");
+    {
+        Row row;
+        engine_play_button(row, "play_on", cur[0], "Listen: onboard", "The recording chosen for the car you drive");
+        engine_play_button(row, "play_out", cur[1], "Listen: outside", "The recording chosen for other cars and TV cameras");
+        if (A.season.engines.get(team) && row("own", "Back to its own", Btn::LIGHT, "The team's engine as the game has it")) {
+            A.season.engines.erase(team);
+            mark_dirty();
+        }
+    }
+    note("The inside recording is the car you drive, in every driving camera; the outside one is for the other cars and the "
+         "TV cameras. Any recording can go on either side. The classic cars were recorded onboard only: the game uses that "
+         "recording outside too. Packs built before this version work, but need a new Build for the RS01 and RA272. Not used online.");
     ImGui::Dummy(ImVec2(0, 10 * S));
-    group_title("The game's recordings", "Each set is the grains the game mixes by engine speed, played back to back");
+    group_title("The game's recordings", "Each set is the pieces the game mixes by engine speed, played back to back");
     Row row;
     int n = 0;
     for (const auto& es : ENGINE_SETS) {
-        const std::string key = std::string("engine/") + es[0];
-        const bool on = g_music.playing == key;
         if (n++ % 4 == 0) row = Row{};
-        if (row(es[0], on ? std::string("Stop ") + es[1] : es[1], on ? Btn::PRIMARY : Btn::DARK, "Listen to this recording")) {
-            if (on) music_stop();
-            else {
-                Json req = Json::object();
-                req["cmd"] = Json::string("engine_play");
-                req["game"] = Json::string(A.game_dir);
-                req["folder"] = Json::string(es[0]);
-                preview(req, key);
-            }
-        }
+        engine_play_button(row, es[0], es[0], es[1], "Listen to this recording");
         if (n % 4 == 0) ImGui::Dummy(ImVec2(0, 4 * S));
     }
     ImGui::PopID();

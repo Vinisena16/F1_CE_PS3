@@ -278,14 +278,44 @@ def fix_commentary(pack):
 
 
 # ---------------------------------------------------------------------- engines
-# USRDIR/audio/grainengine/<set>/<name>_ps3.wad: 48 kHz mono 16-bit big-endian PCM, grains (a few engine turns each,
-# recorded at an rpm) back to back; .bin: the grain table (not decoded beyond that). The game loads all sets at boot
-# (bank ids: onboard Ferrari 0, Williams 1, McLaren 2, Renault 3, Honda 4, Toyota 5, Toro Rosso 6, T51 13, FW06 14,
-# FW18 15, RS01 16, RA272 17, Alfa 158 18; external Ferrari 7 .. Toyota 12) and gives each car one by its engine
-# number (0x4C5E60: a 2006 car its team's index in TEAM_SOUNDS, a classic car its driver's order - 11).
-# DATABASE/engines.json = {team: the car whose engine sound it has}; build writes DATABASE/engines.txt
-# ("<team> <engine number>"), read by runtime/lineup.cpp.
+# USRDIR/audio/grainengine/<set>/<name>_ps3.wad + .bin: a set of engine recordings and its table (format and export:
+# tools/engine_sound.py). The game picks a car's two sets by its car id (ENGINE_CARS, from the table 0x5B674 fills).
+# DATABASE/engines.json = {team: {"onboard": set, "outside": set}} (packs from before 2026-12-27: {team: a car}, which
+# never changed the engine: the game does not use the engine number they were built into); build writes
+# DATABASE/engines.txt ("<team> <onboard set> <outside set>"), read by runtime/lineup.cpp.
+ENGINE_CARS = {   # car id: (onboard set, outside set)
+    'Renault2006': ('renault_onboard', 'renault_external'), 'McLaren2006': ('mclaren_onboard', 'mclaren_external'),
+    'Ferrari2006': ('ferrari_onboard', 'ferrari_external'), 'Toyota2006': ('toyota_onboard', 'toyota_external'),
+    'Williams2006': ('williams_onboard', 'williams_external'), 'Honda2006': ('honda_onboard', 'honda_external'),
+    'RedBull2006': ('ferrari_onboard', 'ferrari_external'), 'BMW2006': ('renault_onboard', 'renault_external'),
+    'Midland2006': ('toyota_onboard', 'toyota_external'), 'ToroRosso2006': ('torrorosso_onboard', 'williams_external'),
+    'SuperAguri2006': ('honda_onboard', 'honda_external'),
+    'Lotus49c': ('t51_onboard',) * 2, 'Lotus72e': ('fw06_onboard',) * 2, 'CooperClimax': ('t51_onboard',) * 2,
+    'Alfa158': ('alfa158_onboard',) * 2, 'RenaultRS01': ('rs01_onboard',) * 2, 'HondaRA272': ('ra272_onboard',) * 2,
+    'WilliamsFW06': ('fw06_onboard',) * 2, 'WilliamsFW18': ('fw18_onboard',) * 2}
+ENGINE_SETS = {s for pair in ENGINE_CARS.values() for s in pair}
 ENGINES_JSON = 'DATABASE/engines.json'
+
+
+def engine_sets(car):
+    """{'onboard', 'outside'}: the game's sets of a car (its id, or a 2006 team's), None when not known."""
+    pair = ENGINE_CARS.get(f'{car}2006') or ENGINE_CARS.get(car)
+    return dict(zip(('onboard', 'outside'), pair)) if pair else None
+
+
+def engine_choices(data):
+    """engines.json as {team: {'onboard', 'outside'}}: only 2006 teams whose sets are not the game's own."""
+    out = {}
+    for team, v in (data or {}).items():
+        own = engine_sets(team) if team in TEAM_SOUNDS else None
+        if isinstance(v, str):
+            v = engine_sets(v)
+        if not own or not isinstance(v, dict):
+            continue
+        new = {k: v[k] if v.get(k) in ENGINE_SETS else own[k] for k in own}
+        if new != own:
+            out[team] = new
+    return out
 
 
 def engine_wav(usrdir, folder, out):

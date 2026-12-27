@@ -39,8 +39,13 @@ struct GridValues {
 };
 const GridValues& grid_values();
 
-// DATABASE/engines.txt of the season pack: the engine number (0x4C5E60) of the teams whose engine sound it changes.
-const std::map<std::string, u32>& engine_values();
+// DATABASE/engines.txt of the season pack: the engine recordings of the teams whose engine sound it changes (the names
+// of the sets' folders in audio/grainengine), or in packs built before 2026-12-27 a car's engine number (0x4C5E60).
+struct EngineSound {
+    std::string onboard, outside;
+    int number = -1;
+};
+const std::map<std::string, EngineSound>& engine_values();
 
 // Driver 3-letter abbreviations from the active season pack's entities.bin (Section 0, word 6/8), keyed by id_hash.
 const std::map<u32, std::string>& driver_codes();

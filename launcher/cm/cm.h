@@ -124,7 +124,7 @@ struct PackRef { std::string name, path; bool season; };
 struct Season {
     Json ents, dyn, roles, figures, orig_drivers, orig_teams, rims;
     Json driver_pos, driver_pos_game;   // DATABASE/driver_positions.json (the game's values for the teams it lacks)
-    Json engines, engine_cars;          // DATABASE/engines.json {team: car}; the cars to choose from {id, label, number}
+    Json engines, engine_own;           // DATABASE/engines.json {team: {onboard, outside}} (recording sets); the game's own
     Json tracks_meta;                   // TRACKS/tracks.json: custom tracks installed per slot id
     Json stock_tracks;                  // fallback stock track rows when pack has no DATABASE/entities.json yet
     std::vector<std::string> stray_entities;   // any entities.bin outside DATABASE/ (e.g. MAPS/offline.wad/entities.bin)

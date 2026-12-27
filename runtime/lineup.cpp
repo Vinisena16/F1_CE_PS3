@@ -1,12 +1,16 @@
 // Season packs with another order of teams and drivers (tools/entities.py arrange).
 //
 // The driver records' 'order' (+0x14C) is the slot on the entry list, but the game also uses it as the number of a
-// sound: order / 2 picks the car's engine sound and the team the radio talks about, order the driver's name. In the
-// game's own database those agree (Renault 0-1, McLaren 2-3, ...); once a pack moves teams or drivers they would not.
+// sound: order / 2 picks settings of the car's engine sound and the team the radio talks about, order the driver's
+// name. In the game's own database those agree (Renault 0-1, McLaren 2-3, ...); once a pack moves teams or drivers they would not.
 // The probes below turn an order into the sound numbers of the team and driver that hold it now, found by their
 // database ids. Career mode copies the displaced driver's order into the player's record (0x28E078), so the order,
 // not the record, is what identifies the car. With the original order every number stays as it is.
 #include <array>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "kernel.h"
 #include "mods.h"
@@ -82,9 +86,83 @@ void lineup_speech(PPUContext& c) {
     c.r[0] = sounds().team[order];
 }
 
-// 0x4C71CC in 0x4C7168 (a car's engine sound): r3 = the driver's order, about to be made into the engine number
-// (0x4C5E60: order / 2 below 22, else order - 11). The season pack's DATABASE/engines.txt gives a team another
-// car's engine number (a classic car's: its driver's order - 11, so r3 = number + 11).
+// The engine recordings (audio/grainengine/<set>, grain engines). The game picks a car's by its record's id, from a table
+// filled at boot (0x5B674): {onboard set, outside set, hash of the car id}, 19 rows, ended by -1. All its readers (the
+// loader 0x5B488, a car's sound 0x59B6C, 0x59888) search the table each time, so changing a row changes the engine.
+namespace {
+constexpr u32 ENGINE_TABLE = 0x100C9054, ENGINE_ROWS = 20;
+
+struct EngineSet {
+    const char* name;
+    u32 id;
+    u32 number;   // the engine number of the classic car it belongs to (0 = a 2006 set)
+};
+const EngineSet ENGINE_SETS[] = {
+    {"ferrari_onboard", 0, 0},     {"williams_onboard", 1, 0},   {"mclaren_onboard", 2, 0},   {"renault_onboard", 3, 0},
+    {"honda_onboard", 4, 0},       {"toyota_onboard", 5, 0},     {"torrorosso_onboard", 6, 0}, {"ferrari_external", 7, 0},
+    {"williams_external", 8, 0},   {"mclaren_external", 9, 0},   {"renault_external", 10, 0}, {"honda_external", 11, 0},
+    {"toyota_external", 12, 0},    {"t51_onboard", 13, 16},      {"fw06_onboard", 14, 14},    {"fw18_onboard", 15, 15},
+    {"rs01_onboard", 16, 16},      {"ra272_onboard", 17, 16},    {"alfa158_onboard", 18, 11}};
+
+// the classic cars by engine number - 11 (16: three cars, older packs meant the first)
+const char* const CLASSIC_CARS[] = {"Alfa158", "Lotus49c", "Lotus72e", "WilliamsFW06", "WilliamsFW18", "CooperClimax"};
+
+const EngineSet* engine_set(const std::string& name) {
+    for (const EngineSet& s : ENGINE_SETS)
+        if (name == s.name) return &s;
+    return nullptr;
+}
+
+// the table row of a car id, 0 = none
+u32 engine_row(const std::string& car) {
+    const u32 hash = mods::name_hash(car);
+    for (u32 r = 0, a = ENGINE_TABLE; r < ENGINE_ROWS && (s32)ld32(a) >= 0; r++, a += 12)
+        if (ld32(a + 8) == hash) return a;
+    return 0;
+}
+}  // namespace
+
+// 0x5B488 (a race loads the engine recordings of its cars): the season pack's DATABASE/engines.txt put into the table
+void lineup_engine_sets(PPUContext&) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        struct Row {
+            u32 at, onboard, outside;
+        };
+        std::vector<Row> rows;   // written at the end: older packs' numbers mean the game's own sets of another car
+        for (const auto& [team, e] : mods::engine_values()) {
+            const u32 at = engine_row(team + "2006");
+            Row r{at, 0, 0};
+            bool ok = at != 0;
+            if (e.number >= 0) {
+                const u32 n = (u32)e.number;
+                const std::string car = n < RACE_TEAMS ? std::string(TEAM_IDS[n]) + "2006"
+                                        : n - RACE_TEAMS < std::size(CLASSIC_CARS) ? CLASSIC_CARS[n - RACE_TEAMS] : "";
+                const u32 from = engine_row(car);
+                ok = ok && from;
+                if (ok) r.onboard = ld32(from), r.outside = ld32(from + 4);
+            } else {
+                const EngineSet *on = engine_set(e.onboard), *out = engine_set(e.outside);
+                ok = ok && on && out;
+                if (ok) r.onboard = on->id, r.outside = out->id;
+            }
+            if (!ok) {
+                LOG_W("lineup: engine sound of %s not known (%s %s %d), its own is kept", team.c_str(), e.onboard.c_str(),
+                      e.outside.c_str(), e.number);
+                continue;
+            }
+            LOG_I("lineup: engine sound of %s: %s onboard, %s outside", team.c_str(), ENGINE_SETS[r.onboard].name,
+                  ENGINE_SETS[r.outside].name);
+            rows.push_back(r);
+        }
+        for (const Row& r : rows) st32(r.at, r.onboard), st32(r.at + 4, r.outside);
+    });
+}
+
+// 0x4C71CC in 0x4C7168: r3 = the driver's order, about to be made into the engine number (0x4C5E60: order / 2 below 22,
+// else order - 11). Not the engine itself: ten more samples of the car the camera follows, whose settings the number
+// picks (0x1001EE34: the same for all 2006 teams, others for the classics). A team with a classic car's engine onboard
+// gets that car's.
 void lineup_engine(PPUContext& c) {
     const u32 order = (u32)c.r[3];
     if (order >= RACE_DRIVERS) return;
@@ -92,10 +170,9 @@ void lineup_engine(PPUContext& c) {
     c.r[3] = team * 2;
     const auto& engines = mods::engine_values();
     if (auto it = engines.find(TEAM_IDS[team]); it != engines.end()) {
-        c.r[3] = it->second < RACE_TEAMS ? it->second * 2 : it->second + RACE_TEAMS;
-        static std::array<bool, RACE_DRIVERS> logged{};
-        if (!logged[order]) LOG_I("lineup: car %u (%s) gets engine sound %u", order, TEAM_IDS[team], it->second);
-        logged[order] = true;
+        u32 number = it->second.number >= (int)RACE_TEAMS ? (u32)it->second.number : 0;
+        if (const EngineSet* s = engine_set(it->second.onboard)) number = s->number;
+        if (number) c.r[3] = number + RACE_TEAMS;
     }
 }
 

@@ -634,20 +634,21 @@ const mods::GridValues& mods::grid_values() {
     return v;
 }
 
-// DATABASE/engines.txt (season_pack.py build, from engines.json): "<team id> <engine number>" lines, '#' starts a
-// comment: the engine sound a team's cars use (runtime/lineup.cpp).
-const std::map<std::string, u32>& mods::engine_values() {
-    static const std::map<std::string, u32> v = [] {
-        std::map<std::string, u32> e;
+// DATABASE/engines.txt (season_pack.py build, from engines.json): "<team id> <onboard set> <outside set>" lines, '#'
+// starts a comment: the engine sound a team's cars use (runtime/lineup.cpp). Older packs: "<team id> <engine number>".
+const std::map<std::string, mods::EngineSound>& mods::engine_values() {
+    static const std::map<std::string, EngineSound> v = [] {
+        std::map<std::string, EngineSound> e;
         stdfs::path root = season_pack_root();
         FILE* f = root.empty() ? nullptr : open_read(root / "DATABASE" / "engines.txt");
         if (!f) return e;
         char line[512];
         while (fgets(line, sizeof line, f)) {
             if (char* h = strchr(line, '#')) *h = 0;
-            char id[128];
-            unsigned n;
-            if (sscanf(line, "%127s %u", id, &n) == 2) e[id] = n;
+            char id[128], on[128], out[128];
+            const int n = sscanf(line, "%127s %127s %127s", id, on, out);
+            if (n == 3) e[id] = {on, out, -1};
+            else if (n == 2 && isdigit((unsigned char)on[0])) e[id] = {"", "", atoi(on)};
         }
         fclose(f);
         LOG_I("mods: engine sounds from the season pack: %zu teams", e.size());
