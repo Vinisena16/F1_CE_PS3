@@ -1,7 +1,7 @@
 // The Content Manager (f1ce_content_manager): season packs and player helmet packs, the launcher's look (carbon bands,
 // heavy italic Exo 2, red accents) for a mouse-and-keyboard editor. main.cpp: the window, packs, saving, tasks and
 // dialogs; widgets.cpp: the look and the controls; pages.cpp: the sections; preview.cpp: the driver preview editor;
-// livery.cpp: the player helmet livery editor; model3d.cpp: the 3D models (viewer and editor).
+// livery.cpp: the player helmet livery editor; engine_editor.cpp, engine_set.cpp: the engine sound editor; model3d.cpp: the 3D models (viewer and editor).
 // The Python side (tools/cm_backend.py, tools/season_pack.py): backend.cpp.
 #pragma once
 #include <functional>
@@ -49,6 +49,7 @@ enum class Btn { PRIMARY, DARK, LIGHT, GHOST };
 // a slanted button; w 0: as wide as its label. key: a key cap drawn on it ("F5")
 bool button(const char* id, const std::string& label, Btn style = Btn::LIGHT, float w = 0, const char* key = nullptr,
             bool enabled = true, const char* tip = nullptr);
+void tooltip(const char* tip);   // next to the mouse, now
 void group_title(const std::string& title, const char* tip = nullptr);
 void note(const std::string& t, ImU32 col = HELP);   // a wrapped grey paragraph
 bool input_text(const char* id, std::string& s, float w, const char* hint = nullptr, bool invalid = false,
@@ -184,6 +185,12 @@ void preview_reset();           // another pack
 void livery_page(float x0, float y0, float x1, float y1);   // the helmet livery editor (livery.cpp)
 void livery_reset();            // another pack
 bool livery_unsaved();          // layers edited after the last Save helmet
+// the engine sound editor (engine_editor.cpp, a page of AUDIO)
+bool engine_editor_save(std::string* err);   // the changed engines into the pack
+void engine_editor_stop();      // what it plays (the page was left)
+bool engine_editor_playing();
+void engine_editor_reset();     // another pack
+void engine_editor_quit();
 // the season's rows
 std::vector<Json*> rows_of(int section);
 std::string row_id(const Json& r);

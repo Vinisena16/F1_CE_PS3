@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engine recordings</title>
+<style>
+:root { --bg:#f6f6f4; --card:#fff; --ink:#1b1c1e; --dim:#62666c; --line:#d9dad6; --red:#c8102e; --on:#c8102e; --off:#1f6fb2; --tc:#8a5a00; --shot:#4b7a2b; }
+@media (prefers-color-scheme: dark) { :root { --bg:#141517; --card:#1d1f22; --ink:#ececea; --dim:#a0a4aa; --line:#34373b; --red:#ff5468; --on:#ff5468; --off:#5fb0f0; --tc:#e0a640; --shot:#8cc56a; } }
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 "Segoe UI",system-ui,sans-serif }
+main { max-width:1120px; margin:0 auto; padding:28px 20px 60px }
+h1 { font-size:28px; margin:0 0 4px } h2 { font-size:20px; margin:36px 0 8px } p { margin:6px 0; max-width:75ch }
+.dim { color:var(--dim) } .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; margin-top:12px }
+button { font:inherit; color:var(--ink); background:transparent; border:1px solid var(--line); border-radius:6px; padding:6px 14px; cursor:pointer }
+button:hover { border-color:var(--ink) } button.main { background:var(--red); border-color:var(--red); color:#fff }
+@media (prefers-color-scheme: dark) { button.main { color:#141517 } }
+button:focus-visible, svg [tabindex]:focus-visible { outline:2px solid var(--off); outline-offset:2px }
+.row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:12px }
+canvas { width:100%; height:190px; display:block; cursor:pointer; margin-top:12px }
+.scroll { overflow-x:auto } svg { display:block; min-width:720px; width:100%; height:auto } svg text { fill:var(--dim); font-size:13px }
+svg g.rec { cursor:pointer } svg g.rec.sel text { fill:var(--ink); font-weight:600 }
+table { border-collapse:collapse; width:100%; font-size:15px } td,th { text-align:left; padding:5px 12px 5px 0; border-bottom:1px solid var(--line) }
+td.n, th.n { text-align:right; font-variant-numeric:tabular-nums }
+dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:8px 20px; margin:12px 0 0 } dt { color:var(--dim); font-size:14px } dd { margin:0; font-variant-numeric:tabular-nums }
+label.sl { display:grid; grid-template-columns:170px 1fr 110px; gap:14px; align-items:center; margin-top:10px } input[type=range] { width:100%; accent-color:var(--red) }
+li { max-width:75ch; margin:4px 0 }
+@media (max-width:600px) { label.sl { grid-template-columns:1fr } }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title"></h1>
+<p class="dim" id="sub"></p>
+
+<h2>How the set is built</h2>
+<p>The game has no long engine recording. It has short pieces, each held at one steady engine speed, and mixes them live.
+Each line below is a layer; each peak is a recording, at the revs where it is loudest. Click one to look at it.</p>
+<div class="card scroll"><svg id="map" role="img" aria-label="Recordings by revs and layer"></svg></div>
+
+<h2 id="rname"></h2>
+<p class="dim" id="rnote"></p>
+<div class="card">
+  <div class="row" style="margin-top:0">
+    <button class="main" id="once">Play as recorded</button><button id="game">Play as the game does</button><button id="stop">Stop</button>
+    <button id="zoom">Zoom to 2 blocks</button><button id="prev">Previous</button><button id="next">Next</button>
+  </div>
+  <canvas id="wave"></canvas>
+  <p class="dim" id="wnote"></p>
+  <dl id="facts"></dl>
+</div>
+
+<h2>Try the mix</h2>
+<p>A simplified copy of the game's mixer, using this set's own settings. Gear changes play only their pop here; in the
+game the revs also swing. Distance, echo and the car's other sounds are left out.</p>
+<div class="card">
+  <div class="row" style="margin-top:0"><button class="main" id="engine">Start engine</button><button id="up">Up-shift</button><button id="down">Down-shift</button></div>
+  <label class="sl"><span>Revs</span><input type="range" id="revs" min="18" max="100" step="0.2" value="45"><span id="revsv"></span></label>
+  <label class="sl"><span>Throttle</span><input type="range" id="thr" min="0" max="100" value="100"><span id="thrv"></span></label>
+  <label class="sl" id="tcrow"><span>Traction control</span><input type="range" id="tc" min="0" max="100" value="0"><span id="tcv"></span></label>
+  <p class="dim" id="playing"></p>
+</div>
+
+<h2>Settings stored with the set</h2>
+<p>How the engine reacts. The names are my reading of the game's code, not the developers' own.</p>
+<div class="card scroll"><table id="settings"></table></div>
+
+<h2>What a new recording needs</h2>
+<ul id="needs"></ul>
+</main>
+<script>
+const D = /*DATA*/null;
+const raw = atob("/*PCM*/"), N = raw.length / 2, pcm = new Float32Array(N);
+for (let i = 0; i < N; i++) { let v = raw.charCodeAt(2 * i) | raw.charCodeAt(2 * i + 1) << 8; pcm[i] = (v > 32767 ? v - 65536 : v) / 32768; }
+const $ = id => document.getElementById(id), RATE = 48000, COL = ['--on', '--off', '--tc', '--tc', '--tc'];
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const all = [];
+D.layers.forEach((l, k) => l.forEach(r => all.push(Object.assign(r, { layer: k, col: COL[k], note: D.layer_names[k][2] }))));
+const steady = all.length;
+D.shots.forEach((l, k) => l.forEach(r => all.push(Object.assign(r, { shot: k, col: '--shot', note: D.shot_names[k][2] }))));
+let sel = 0, zoom = false, ac = null, cur = null;
+$('title').textContent = 'Engine set: ' + D.set;
+const secs = all.reduce((a, r) => a + r.length, 0) / RATE;
+$('sub').textContent = `${steady} steady recordings and ${all.length - steady} gear-change sounds, ${secs.toFixed(1)} seconds in all. 48 kHz, mono, 16-bit. The revs are those of the recordings: ${D.rpm.toLocaleString('en')} rpm is where the car shifts up.`;
+
+function drawMap() {
+  const rows = D.layers.map((l, k) => k).filter(k => D.layers[k].length), shots = D.shots.map((l, k) => k).filter(k => D.shots[k].length);
+  const X = p => 170 + p * 860, H = 74, h = rows.length * H + shots.length * 38 + 34; let s = '';
+  for (let p = 0; p <= 10; p += 2) s += `<line x1="${X(p / 10)}" x2="${X(p / 10)}" y1="6" y2="${rows.length * H + 4}" stroke="var(--line)"/><text x="${p == 10 ? 1060 : X(p / 10)}" y="${rows.length * H + 22}" text-anchor="${p == 10 ? 'end' : 'middle'}">${Math.round(p / 10 * D.rpm).toLocaleString('en')}${p == 10 ? ' rpm' : ''}</text>`;
+  rows.forEach((k, i) => {
+    const l = D.layers[k], y = i * H + 62; s += `<text x="0" y="${y - 14}">${D.layer_names[k][1]}</text>`;
+    l.forEach((r, j) => {
+      const a = j ? l[j - 1].place : 0, b = j < l.length - 1 ? l[j + 1].place : 1, id = all.indexOf(r);
+      const pts = `${X(a)},${j ? y : y - 40} ${X(r.place)},${y - 40} ${X(b)},${j < l.length - 1 ? y : y - 40}` + (j ? '' : ` ${X(b)},${y} ${X(0)},${y}`) + (j == l.length - 1 ? ` ${X(1)},${y}` : '');
+      s += `<g class="rec${id == sel ? ' sel' : ''}" data-i="${id}" tabindex="0" role="button" aria-label="${r.name}, ${r.rpm} rpm"><polygon points="${pts}" fill="var(${r.col})" fill-opacity="${id == sel ? .55 : .13}" stroke="var(${r.col})"/><circle cx="${X(r.place)}" cy="${y - 40}" r="6" fill="var(${r.col})"/><text x="${X(r.place)}" y="${y - 50}" text-anchor="middle">${j + 1}</text></g>`;
+    });
+  });
+  shots.forEach((k, i) => {
+    const y = rows.length * H + 54 + i * 38; s += `<text x="0" y="${y}">${D.shot_names[k][1]}</text>`; let x = 170;
+    D.shots[k].forEach((r, j) => { const id = all.indexOf(r), w = r.length / RATE * 300;
+      s += `<g class="rec${id == sel ? ' sel' : ''}" data-i="${id}" tabindex="0" role="button" aria-label="${r.name}"><rect x="${x}" y="${y - 18}" width="${w}" height="26" rx="4" fill="var(--shot)" fill-opacity="${id == sel ? .55 : .13}" stroke="var(--shot)"/><text x="${x + w / 2}" y="${y}" text-anchor="middle">${j + 1}</text></g>`; x += w + 8; });
+  });
+  const m = $('map'); m.setAttribute('viewBox', `0 0 1060 ${h}`); m.innerHTML = s;
+  m.querySelectorAll('.rec').forEach(g => { g.onclick = () => pick(+g.dataset.i); g.onkeydown = e => { if (e.key == 'Enter' || e.key == ' ') { e.preventDefault(); pick(+g.dataset.i); } }; });
+}
+function drawWave(head) {
+  const c = $('wave'), dpr = devicePixelRatio || 1, W = c.width = c.clientWidth * dpr, H = c.height = c.clientHeight * dpr, g = c.getContext('2d'), r = all[sel];
+  const len = zoom && r.blocks ? 2 * r.samples : r.length, mid = H / 2; g.clearRect(0, 0, W, H);
+  if (r.blocks) { g.font = `${12 * dpr}px "Segoe UI",sans-serif`;
+    for (let b = 0; b * r.samples < len; b++) { const x = b * r.samples / len * W; g.fillStyle = css('--line'); if (b % 2) { g.globalAlpha = .35; g.fillRect(x, 0, r.samples / len * W, H); g.globalAlpha = 1; } g.fillRect(x, 0, dpr, H); g.fillStyle = css('--dim'); g.fillText(b + 1, x + 5 * dpr, 13 * dpr); } }
+  g.fillStyle = css(r.col); let peak = .01; for (let i = 0; i < r.length; i++) peak = Math.max(peak, Math.abs(pcm[r.start + i]));
+  for (let x = 0; x < W; x++) { let a = Math.floor(x * len / W), b = Math.max(a + 1, Math.floor((x + 1) * len / W)), lo = 1, hi = -1; for (let i = a; i <= b && i < r.length; i++) { const v = pcm[r.start + i]; if (v < lo) lo = v; if (v > hi) hi = v; } g.fillRect(x, mid - hi / peak * mid * .82, 1, Math.max(dpr, (hi - lo) / peak * mid * .82)); }
+  if (head != null && head < len) { g.fillStyle = css('--ink'); g.fillRect(head / len * W, 0, 2 * dpr, H); }
+}
+function pick(i) {
+  sel = (i + all.length) % all.length; const r = all[sel]; stop(); drawMap(); drawWave();
+  $('rname').textContent = r.name + (r.rpm ? `, recorded at ${r.rpm.toLocaleString('en')} rpm` : ''); $('rnote').textContent = r.note;
+  $('zoom').hidden = $('game').hidden = !r.blocks;
+  $('wnote').textContent = r.blocks ? `The numbered bands are its ${r.blocks} blocks. Every block holds ${r.turns} turns of the engine, so the game can jump from the end of one to another without a click.` : 'Played once from start to end.';
+  const f = r.blocks ? [['Loudest at', `${Math.round(r.place * D.rpm).toLocaleString('en')} rpm`], ['Played there at', `${Math.round(100 * r.place / r.native)}% of recorded speed`], ['Blocks', `${r.blocks} of ${r.samples} samples (${(r.samples / 48).toFixed(1)} ms)`], ['Turns per block', r.turns]] : [['Volume', r.volume.toFixed(2)]];
+  if (r.blocks) f.push(['Gears', r.gears == 511 ? 'all' : [...'RN1234567'].filter((_, b) => r.gears >> b & 1).join(' ')]);
+  f.unshift(['Length', (r.length / RATE).toFixed(2) + ' s']); f.push(['File', 'recordings/' + r.file]);
+  $('facts').innerHTML = f.map(([a, b]) => `<div><dt>${a}</dt><dd>${b}</dd></div>`).join('');
+}
+const ctx = () => (ac = ac || new AudioContext({ sampleRate: RATE }), ac.resume(), ac);
+function buffer(a) { const b = ctx().createBuffer(1, a.length, RATE); b.copyToChannel(a, 0); return b; }
+// the game's voice: forwards to a random block of the second half, crossfade into the same block backwards, back to a
+// random block of the first half, and so on
+function voice(r, seconds) {
+  const L = r.samples, n = r.blocks, half = n >> 1, out = new Float32Array(Math.ceil(seconds * RATE)), s = r.start; let o = 0, k = 0;
+  const put = v => { if (o < out.length) out[o++] = v; }, rnd = m => Math.floor(Math.random() * m);
+  while (o < out.length) {
+    const e = half + rnd(half), k2 = rnd(half);
+    for (let i = (k + 1) * L; i < e * L; i++) put(pcm[s + i]);
+    for (let i = 0; i < L; i++) { const a = i / L * Math.PI / 2; put(pcm[s + e * L + i] * Math.cos(a) + pcm[s + e * L + L - 1 - i] * Math.sin(a)); }
+    for (let i = e * L - 1; i >= (k2 + 1) * L; i--) put(pcm[s + i]);
+    for (let i = 0; i < L; i++) { const a = i / L * Math.PI / 2; put(pcm[s + k2 * L + L - 1 - i] * Math.cos(a) + pcm[s + k2 * L + i] * Math.sin(a)); }
+    k = k2;
+  }
+  return out;
+}
+function stop() { if (cur) { cur.src.onended = null; cur.src.stop(); cur = null; } drawWave(); }
+function play(a, loop, from) {
+  stop(); stopEngine(); const src = ctx().createBufferSource(); src.buffer = buffer(a); src.loop = loop; src.connect(ac.destination); src.start(0, from / RATE);
+  cur = { src, t: ac.currentTime - from / RATE, head: !loop }; src.onended = () => { cur = null; drawWave(); };
+  const c = cur; (function tick() { if (cur !== c || !c.head) return; drawWave((ac.currentTime - c.t) * RATE); requestAnimationFrame(tick); })();
+}
+const piece = r => pcm.slice(r.start, r.start + r.length);
+$('once').onclick = () => play(piece(all[sel]), false, 0); $('game').onclick = () => play(voice(all[sel], 12), true, 0); $('stop').onclick = stop;
+$('wave').onclick = e => { const r = all[sel], len = zoom && r.blocks ? 2 * r.samples : r.length; play(piece(r), false, e.offsetX / $('wave').clientWidth * len); };
+$('zoom').onclick = () => { zoom = !zoom; $('zoom').textContent = zoom ? 'Show all blocks' : 'Zoom to 2 blocks'; drawWave(); };
+$('prev').onclick = () => pick(sel - 1); $('next').onclick = () => pick(sel + 1);
+
+let eng = null; const M = D.mix;
+function weights(l, x) { return l.map((r, j) => { if (x < r.place) { if (!j) return 1; const p = l[j - 1].place; return x <= p ? 0 : (x - p) / (r.place - p); } if (j == l.length - 1) return 1; const n = l[j + 1].place; return x >= n ? 0 : (n - x) / (n - r.place); }); }
+function mix() {
+  const x = $('revs').value / 100, t = $('thr').value / 100, c = $('tc').value / 100 * M.tc_volume;
+  $('revsv').textContent = Math.round(x * D.rpm).toLocaleString('en') + ' rpm'; $('thrv').textContent = $('thr').value + '%'; $('tcv').textContent = $('tc').value + '%';
+  const g = [t * M.on_volume * (1 - c), (1 - t) * M.off_volume * (1 - c), c, 0, 0], heard = [];
+  D.layers.forEach((l, k) => weights(l, x).forEach((w, j) => { const v = w * g[k]; if (v > .02) heard.push(`${l[j].name} (${Math.round(100 * v)}%)`);
+    if (eng) { const e = eng.v.get(l[j]); if (e) { e.gain.gain.setTargetAtTime(v, ac.currentTime, .02); e.src.playbackRate.setTargetAtTime(x / l[j].native, ac.currentTime, .02); } } }));
+  $('playing').textContent = 'Mixing now: ' + heard.join(', ');
+}
+function stopEngine() { if (!eng) return; eng.v.forEach(e => e.src.stop()); eng = null; $('engine').textContent = 'Start engine'; }
+$('engine').onclick = () => { if (eng) return stopEngine(); stop(); eng = { v: new Map() };
+  D.layers.slice(0, 3).flat().forEach(r => { const src = ctx().createBufferSource(), gain = ac.createGain(); src.buffer = buffer(voice(r, 8)); src.loop = true; gain.gain.value = 0; src.connect(gain).connect(ac.destination); src.start(); eng.v.set(r, { src, gain }); });
+  $('engine').textContent = 'Stop engine'; mix(); };
+const pop = (k, v) => { const l = D.shots[k]; if (!l.length) return; const r = l[Math.floor(Math.random() * l.length)], src = ctx().createBufferSource(), g = ac.createGain(); src.buffer = buffer(piece(r)); g.gain.value = r.volume * v; src.connect(g).connect(ac.destination); src.start(); };
+$('up').onclick = () => pop(0, M.up_volume); $('down').onclick = () => pop(1, M.down_volume);
+['revs', 'thr', 'tc'].forEach(i => $(i).oninput = mix); $('tcrow').hidden = !D.layers[2].length;
+$('up').disabled = !D.shots[0].length; $('down').disabled = !D.shots[1].length;
+$('settings').innerHTML = '<tr><th>Setting</th><th class="n">Value</th><th></th></tr>' + D.settings.map(([a, v, u]) => `<tr><td>${a}</td><td class="n">${v}</td><td class="dim">${u}</td></tr>`).join('');
+const on = D.layers[0], off = D.layers[1], rng = l => `${Math.min(...l.map(r => r.rpm)).toLocaleString('en')} to ${Math.max(...l.map(r => r.rpm)).toLocaleString('en')} rpm`;
+$('needs').innerHTML = [
+  `Steady revs. Each piece holds one engine speed; a sweep or an onboard lap has to be cut into moments where the revs barely move.`,
+  `Two versions: pulling (on throttle) and lifting (off throttle). This set has ${on.length} on, ${rng(on)}, and ${off.length} off, ${rng(off)}.`,
+  `${(Math.min(...all.slice(0, steady).map(r => r.length)) / RATE).toFixed(1)} to ${(Math.max(...all.slice(0, steady).map(r => r.length)) / RATE).toFixed(1)} seconds per piece, cut to a whole number of turns so that every block starts at the same point of the engine cycle.`,
+  `Close and dry: no wind, crowd, other cars or gear changes, because the piece repeats for as long as the revs stay there.`,
+  `Gear-change pops separately, ${all.length > steady ? 'as short sounds of ' + (Math.min(...all.slice(steady).map(r => r.length)) / RATE).toFixed(2) + ' to ' + (Math.max(...all.slice(steady).map(r => r.length)) / RATE).toFixed(2) + ' seconds' : 'if wanted'}.`].map(t => `<li>${t}</li>`).join('');
+pick(0); mix(); addEventListener('resize', () => drawWave());
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => drawWave());
+</script>
+</body>
+</html>

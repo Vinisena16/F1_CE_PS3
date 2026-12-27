@@ -24,7 +24,8 @@ Commands:
                                     (audio.DRIVER_SOUNDS) and team the lines about them, each {set, clip, state:
                                     game / replaced / silenced / none}
   clip_play {game, pack, set, clip, original}   a commentary clip played (the pack's, else the game's)
-  engine_play {game, folder}        an engine set's recording played (grainengine/<folder>)
+  engine_play {game, pack, folder}  an engine set's recording played (grainengine/<folder>, the pack's version first)
+  engine_decode {path}              an audio file as 48 kHz mono 16-bit WAV, for the engine editor: {file}
 The long tasks (template, build, ...) run as season_pack.py processes of their own, not here.
 """
 import contextlib
@@ -499,10 +500,17 @@ def cmd_engine_play(a):
         raise ValueError('the engine sounds need the game folder')
     TEMP.mkdir(exist_ok=True)
     tmp = TEMP / f'engine_{a["folder"]}.wav'
-    secs = audio.engine_wav(usr, a['folder'], tmp)
+    secs = audio.engine_wav(usr, a['folder'], tmp, a.get('pack'))
     r = PLAYER.play(tmp)
     r['secs'] = secs
     return r
+
+
+def cmd_engine_decode(a):
+    TEMP.mkdir(exist_ok=True)
+    tmp = TEMP / 'engine_import.wav'
+    audio.decode_mono(a['path'], tmp)
+    return {'file': str(tmp)}
 
 
 DRIVER_MODEL_VERSION = 1
@@ -563,7 +571,7 @@ def cmd_track_revert(a):
 
 COMMANDS = {'open': cmd_open, 'rims': cmd_rims, 'new_maker': cmd_new_maker, 'backdrop': cmd_backdrop,
             'helmet_model': cmd_helmet_model, 'driver_model': cmd_driver_model, 'commentary': cmd_commentary,
-            'clip_play': cmd_clip_play, 'engine_play': cmd_engine_play, 'music': cmd_music, 'play': cmd_play, 'stop': cmd_stop,
+            'clip_play': cmd_clip_play, 'engine_play': cmd_engine_play, 'engine_decode': cmd_engine_decode, 'music': cmd_music, 'play': cmd_play, 'stop': cmd_stop,
             'track_import': cmd_track_import, 'track_revert': cmd_track_revert,
             'ping': lambda a: 'pong'}
 

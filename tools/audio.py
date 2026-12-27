@@ -318,10 +318,21 @@ def engine_choices(data):
     return out
 
 
-def engine_wav(usrdir, folder, out):
-    """A set's whole recording (an onboard or external folder) as a 48 kHz mono WAV, for listening to it."""
+# The pack's own versions of the sets (the Content Manager's engine editor, launcher/cm/engine_set.cpp): what the editor
+# opens again (AUDIO/ENGINES/<set>/engine.json + recordings/) and the files the game reads, under this USRDIR folder.
+PACK_ENGINES = 'AUDIO/ENGINES/USRDIR'
+
+
+def engine_wav(usrdir, folder, out, pack=None):
+    """A set's whole recording (an onboard or external folder; the pack's version when it has one) as a 48 kHz mono
+    WAV, for listening to it."""
     import wave
-    src = next((Path(usrdir) / 'audio' / 'grainengine' / folder).glob('*.wad'))
+    for root in ([Path(pack) / PACK_ENGINES] if pack else []) + [Path(usrdir)]:
+        src = next((root / 'audio' / 'grainengine' / folder).glob('*.wad'), None)
+        if src:
+            break
+    else:
+        raise ValueError(f'no engine recordings {folder} in the game folder')
     pcm = bytearray(src.read_bytes())
     pcm[0::2], pcm[1::2] = pcm[1::2], pcm[0::2]       # big-endian -> little-endian
     with wave.open(str(out), 'wb') as w:
@@ -330,6 +341,23 @@ def engine_wav(usrdir, folder, out):
         w.setframerate(RATE)
         w.writeframes(bytes(pcm))
     return round(len(pcm) / 2 / RATE, 1)
+
+
+def decode_mono(src, out):
+    """Any MP3 / WAV / FLAC / OGG file as a 48 kHz mono 16-bit WAV; returns its length in samples. A WAV that is one
+    already keeps every sample."""
+    import wave
+    miniaudio, _ = _modules()
+    try:
+        sound = miniaudio.decode(Path(src).read_bytes(), miniaudio.SampleFormat.SIGNED16, 1, RATE)
+    except miniaudio.DecodeError:
+        raise RuntimeError(f'{Path(src).name}: not an audio file this can read (MP3, WAV, FLAC or OGG Vorbis)') from None
+    with wave.open(str(out), 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(sound.samples.tobytes())
+    return sound.num_frames
 
 
 class Player:

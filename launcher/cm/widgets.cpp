@@ -139,7 +139,6 @@ void spinner(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
 }
 
 // ---------------------------------------------------------------- controls
-namespace {
 void tooltip(const char* tip) {
     if (!tip || !*tip) return;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10 * S, 8 * S));
@@ -153,6 +152,7 @@ void tooltip(const char* tip) {
     }
     ImGui::PopStyleVar();
 }
+namespace {
 void slanted(ImDrawList* dl, ImVec2 a, ImVec2 b, float slant, ImU32 col) {
     const ImVec2 q[4] = {ImVec2(a.x + slant, a.y), ImVec2(b.x, a.y), ImVec2(b.x - slant, b.y), ImVec2(a.x, b.y)};
     dl->AddConvexPolyFilled(q, 4, col);

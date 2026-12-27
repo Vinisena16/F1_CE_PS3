@@ -292,6 +292,7 @@ void open_pack(int index, bool force) {
     forms_reset();
     preview_reset();
     livery_reset();
+    engine_editor_reset();
     const PackRef* p = pack();
     if (!p) return;
     g_user.set("paths", "last_pack", p->name);
@@ -367,6 +368,10 @@ bool save() {
     }
     if (!ok) {
         message("Save", "Could not write the files in " + db + " (read-only, or open in another program?).");
+        return false;
+    }
+    if (std::string err; !engine_editor_save(&err)) {
+        message("Save", "The engine sounds: " + err + " (read-only, or open in another program?).");
         return false;
     }
     A.dirty = false;
@@ -1191,21 +1196,25 @@ ImFont* add_font(const unsigned char* data, unsigned size) {
 
 // F1CE_CM_MOUSE (tests, with F1CE_CM_SHOT and F1CE_CM_SHOT_AFTER): mouse drags given to ImGui as if made by hand
 // (posted window messages do not do: SDL drops them, the real mouse being elsewhere), "x0,y0,x1,y1[,r]" in window
-// pixels, ';' between drags (r: the right button; a drag to the same point is a click); from the 120th frame
+// pixels, ';' between drags (r: the right button; a drag to the same point is a click; "=text": typed over
+// what the field in use has); from the 120th frame
 void test_mouse() {
     static const char* spec = SDL_getenv("F1CE_CM_MOUSE");
     static std::vector<std::array<int, 5>> drags;
+    static std::vector<std::string> typed;
     static int frame = 0;
     if (!spec || !*spec || (SDL_getenv("F1CE_CM_3D") && !model_viewer_open())) return;   // (3D viewer tests: from its opening)
     if (frame == 0)
         for (const char* p = spec; *p;) {
             std::array<int, 5> d{0, 0, 0, 0, 0};
             char r = 0;
+            const char* semi = strchr(p, ';');
+            const std::string text = *p != '=' ? "" : semi ? std::string(p + 1, semi) : std::string(p + 1);
             const int n = sscanf(p, "%d,%d,%d,%d,%c", &d[0], &d[1], &d[2], &d[3], &r);
-            if (n < 4) break;
+            if (n < 4 && *p != '=') break;
             d[4] = r == 'r';
             drags.push_back(d);
-            const char* semi = strchr(p, ';');
+            typed.push_back(text);
             if (!semi) break;
             p = semi + 1;
         }
@@ -1215,6 +1224,12 @@ void test_mouse() {
     if (k >= (int)drags.size()) return;
     const auto& d = drags[k];
     ImGuiIO& io = ImGui::GetIO();
+    if (const std::string& text = typed[(size_t)k]; !text.empty()) {   // Ctrl+A, then the text
+        if (step == 0) io.AddKeyEvent(ImGuiMod_Ctrl, true), io.AddKeyEvent(ImGuiKey_A, true);
+        else if (step == 2) io.AddKeyEvent(ImGuiKey_A, false), io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        else if (step >= 4 && step - 4 < (int)text.size()) io.AddInputCharacter((unsigned char)text[(size_t)step - 4]);
+        return;
+    }
     const int btn = d[4] ? ImGuiMouseButton_Right : ImGuiMouseButton_Left;
     if (step == 0) io.AddMousePosEvent((float)d[0], (float)d[1]);
     else if (step == 2) io.AddMouseButtonEvent(btn, true);
@@ -1360,7 +1375,7 @@ int run(int argc, char** argv) {
         bool any = false;
         // idle: wait for input (a few frames after the last one: ImGui settles hover), unless something is moving
         const bool live = A.task || A.loading || images::busy() || backend::busy_requests() || !g_toasts.empty() ||
-                          g_dragging || model_viewer_settling() || (bool)SDL_getenv("F1CE_CM_SHOT");
+                          g_dragging || engine_editor_playing() || model_viewer_settling() || (bool)SDL_getenv("F1CE_CM_SHOT");
         if (idle > 3 && !live && SDL_WaitEventTimeout(&e, 500)) {
             handle(e);
             any = true;
@@ -1436,6 +1451,7 @@ int run(int argc, char** argv) {
     g_user.set("window", "zoom", std::to_string(g_zoom).substr(0, 4));
     g_user.set("window", "maximized", (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MAXIMIZED) ? "1" : "0");
     g_user.save(A.user_cfg);
+    engine_editor_quit();
     backend::shutdown();
     images::shutdown();
     ImGui_ImplSDLRenderer3_Shutdown();

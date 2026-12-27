@@ -13,6 +13,7 @@
 #include "fs.h"
 #include "images.h"
 #include "mtl.h"
+#include "pages.h"
 
 namespace cm {
 namespace {
@@ -36,7 +37,7 @@ const Fields TEAM_FIELDS = {{"name", "Name"}, {"full_name", "Full name"}, {"name
                             {"driver1", "Driver 1"}, {"driver2", "Driver 2"}, {"nationality", "Nationality"}, {"base", "Base"},
                             {"grid_group", "Quick Race grid group (1 = front)"}};
 const char* const PERF_FIELDS[][3] = {{"aero", "drag", "Drag"}, {"aero", "downforce", "Downforce"},
-                                      {"engine", "peak_torque_nm", "Peak torque (Nm)"}, {"engine", "rev_limit_rad_s", "Rev limit (rad/s)"},
+                                      {"engine", "peak_torque_nm", "Peak torque (Nm)"}, {"engine", "rev_limit_rad_s", "Max RPM"},
                                       {"engine", "failure_rates", "Failure rates"}, {"gearbox", "ratios", "Gear ratios"}};
 // DATABASE/driver_positions.json (season_pack.py DRIVER_POSITIONS)
 const Fields DRIVER_POS_FIELDS = {{"forward", "Forward (cm)"}, {"up", "Up (cm)"}, {"side", "To the left (cm)"},
@@ -206,8 +207,10 @@ void seat_field(Grid& g, Json& t, const char* key, const char* label) {
     if (field_combo(key, label, names, sel, sel < 0 ? cur : std::string()) && sel >= 0 && ids[sel] != cur) change_seat(t, key, ids[sel]);
 }
 
-// ---------------------------------------------------------------- layout pieces
-void detail_header(const std::string& title, const std::string& sub, const std::string& badge = {}) {
+}  // namespace
+
+// ---------------------------------------------------------------- layout pieces (pages.h)
+void detail_header(const std::string& title, const std::string& sub, const std::string& badge) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = ImGui::GetContentRegionAvail().x;
@@ -231,7 +234,7 @@ void detail_header(const std::string& title, const std::string& sub, const std::
 
 // the list on the left: the filter, the rows, buttons under them; returns the selected row
 int left_list(int s, const std::vector<ListRow>& all, const std::vector<std::string>& ids, float x0, float y0, float x1, float y1,
-              const std::function<void()>& buttons = nullptr, const char* help = nullptr) {
+              const std::function<void()>& buttons, const char* help) {
     ImGui::SetCursorScreenPos(ImVec2(x0, y0));
     ImGui::BeginChild("left", ImVec2(x1 - x0, y1 - y0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
     input_text("##filter", A.filter, x1 - x0, "Filter   (Ctrl+F)");
@@ -253,7 +256,7 @@ int left_list(int s, const std::vector<ListRow>& all, const std::vector<std::str
     // buttons and the note at the bottom
     float bottom_h = 0;
     if (buttons) bottom_h += 44 * S;
-    if (help) bottom_h += text_h(F.medium, 13, help, x1 - x0) + 10 * S;
+    if (help) bottom_h += text_h(F.medium, 13, help, x1 - x0) + 6 * S + 2 * ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("rows", ImVec2(x1 - x0, std::max(60 * S, ImGui::GetContentRegionAvail().y - bottom_h)), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoBackground);
     const int c = list_rows("row", rows, shown_sel, g_scroll_list);
@@ -295,16 +298,8 @@ void empty_page(const std::string& t) {
     text(dl, F.black, 20, ImVec2(p.x, p.y + 20 * S), GREY, upper(t), ImGui::GetContentRegionAvail().x);
     ImGui::Dummy(ImVec2(0, 60 * S));
 }
-// buttons side by side
-struct Row {
-    bool first = true;
-    bool operator()(const char* id, const std::string& label, Btn st = Btn::DARK, const char* tip = nullptr, bool enabled = true) {
-        if (!first) ImGui::SameLine(0, 8 * S);
-        first = false;
-        return button(id, label, st, 0, nullptr, enabled, tip);
-    }
-};
 
+namespace {
 // the pack's "deleted parts" switch (pack.ini [build] remove_deleted_parts, read by season_pack.py build): parts
 // deleted from an edited 3D model file are removed in the game (empty placeholders) instead of kept as they were
 std::string g_delparts_pack;
@@ -685,6 +680,73 @@ void map_dot(const Json& t) {
     ImGui::Dummy(ImVec2(0, 8 * S));
 }
 
+// ---------------------------------------------------------------- Max RPM: a car's limiter and its gears' shift points
+constexpr double RPM = 9.549296585513721;   // rad/s -> rpm
+Json* team_engine(const std::string& tid) {
+    Json* teams = A.season.dyn.get("teams");
+    Json* t = teams ? teams->get(tid) : nullptr;
+    Json* e = t ? t->get("engine") : nullptr;
+    const Json* limit = e ? e->get("rev_limit_rad_s") : nullptr;
+    return limit && limit->is_num() && limit->num() > 0 ? e : nullptr;
+}
+// the revs at which the gears change; the first values of the full lists are no gear changes, those from 9000 "never".
+// Packs from before 2026-11-29 have the shorter lists (tools/dynamics.py LEGACY_FIELDS)
+void each_shift(Json& e, const std::function<void(Json&, bool up)>& f) {
+    static const struct { const char* key; size_t from; bool up; } LISTS[] = {
+        {"speeds_rad_s", 0, true}, {"speed_table_rad_s", 0, false}, {"upshift_rad_s", 1, true}, {"downshift_rad_s", 2, false}};
+    for (const auto& l : LISTS)
+        if (Json* v = e.get(l.key); v && v->type == Json::ARR)
+            for (size_t i = l.from; i < v->a.size(); i++)
+                if (v->a[i].is_num() && v->a[i].num() < 9000) f(v->a[i], l.up);
+}
+double last_upshift(Json& e) {
+    double top = 0;
+    each_shift(e, [&](Json& v, bool up) { if (up) top = std::max(top, v.num()); });
+    return top;
+}
+// in the game's own data the last up-shift is at 96.9 to 100 % of the limiter
+bool shifts_fit(Json& e) {
+    const double top = last_upshift(e), limit = e.get("rev_limit_rad_s")->num();
+    return top <= 0 || (top >= limit * 0.95 && top <= limit * 1.0001);
+}
+void scale_shifts(Json& e, double by) {
+    each_shift(e, [by](Json& v, bool) { v = Json::number(v.num() * by); });
+}
+void match_shifts(Json& e) {   // as the 2006 cars: the last up-shift at 18,300 of 18,698
+    scale_shifts(e, e.get("rev_limit_rad_s")->num() * 0.978742 / last_upshift(e));
+}
+void max_rpm_field(Grid& g, const std::string& key, const std::string& tid) {
+    Json* e = team_engine(tid);
+    if (!e) return;
+    grid_cell(g);
+    const double limit = e->get("rev_limit_rad_s")->num();
+    const int now = (int)std::lround(limit * RPM);
+    FieldState& st = g_fields[key];
+    if (!st.init) st.buf = std::to_string(now), st.label = "Max RPM", st.init = true;
+    if (!field_text(("##" + key).c_str(), "Max RPM", st.buf, st.invalid, "A whole number from 5000 to 25000")) return;
+    const std::string t = trim(st.buf);
+    const bool digits = !t.empty() && t.size() < 7 && std::all_of(t.begin(), t.end(), [](char c) { return c >= '0' && c <= '9'; });
+    const int v = digits ? atoi(t.c_str()) : 0;
+    st.invalid = v < MIN_RPM || v > MAX_RPM;
+    if (st.invalid || v == now) return;
+    const bool fit = shifts_fit(*e);
+    (*e)["rev_limit_rad_s"] = Json::number(v / RPM);
+    if (fit) scale_shifts(*e, v / RPM / limit);
+    else match_shifts(*e);
+    mark_dirty();
+}
+void shifts_note(const std::string& tid) {
+    Json* e = team_engine(tid);
+    if (!e || shifts_fit(*e)) return;
+    const int top = (int)std::lround(last_upshift(*e) * RPM), max = (int)std::lround(e->get("rev_limit_rad_s")->num() * RPM);
+    note("The gears do not fit Max RPM: automatic gears change up at " + std::to_string(top) + " rpm, " +
+         (top > max ? "which the engine never reaches." : "well below the limiter at " + std::to_string(max) + ", and the engine sound is too high there."), RED);
+    if (button("fitshifts", "Move the gear changes to Max RPM", Btn::DARK, 0, nullptr, true, "All of this car's up-shift and down-shift revs, in proportion")) {
+        match_shifts(*e);
+        mark_dirty();
+    }
+}
+
 void team_detail(int s, Json& t) {
     const std::string id = t.str("id"), prefix = std::to_string(s) + "|" + id + "|";
     std::string sub = id;
@@ -712,6 +774,10 @@ void team_detail(int s, Json& t) {
     const std::string tid = lower(id);
     for (const auto& f : PERF_FIELDS) {
         const std::string group = f[0], key = f[1];
+        if (key == "rev_limit_rad_s") {
+            max_rpm_field(g2, prefix + "perf." + group + "." + key, tid);
+            continue;
+        }
         edit_field(g2, prefix + "perf." + group + "." + key, f[2],
                    [tid, group, key]() -> const Json* {
                        const Json* teams = A.season.dyn.get("teams");
@@ -722,6 +788,9 @@ void team_detail(int s, Json& t) {
                    [tid, group, key](Json v) { A.season.dyn["teams"][tid][group][key] = std::move(v); });
     }
     grid_end(g2);
+    note("Max RPM is the limiter: the revs of the gear changes move with it. The engine sounds the same at its new limit, unless Max RPM is "
+         "changed in AUDIO > Engine editor too.");
+    shifts_note(tid);
     if (const Json* game = A.season.driver_pos_game.get(id); game && A.season.driver_pos.type == Json::OBJ) {
         group_title("Driver in the car", "Where the driver sits in this car: body, arms, helmet and steering wheel move together (the "
                                          "cockpit camera stays where it is). For fitting the driver to a new car model. Save, then Build.");
@@ -1173,6 +1242,7 @@ void music_load() {
     });
 }
 
+}  // namespace
 void music_stop() {
     if (g_music.playing.empty()) return;
     g_music.playing.clear();
@@ -1180,6 +1250,7 @@ void music_stop() {
     req["cmd"] = Json::string("stop");
     backend::request(req, [](const Reply&) {});
 }
+namespace {
 
 // a preview (one at a time): key names what plays (a file, a clip, an engine set) for the Play / Stop buttons
 void preview(Json req, const std::string& key) {
@@ -1553,7 +1624,12 @@ void commentary_page(float x0, float y0, float x1, float y1) {
 // ---------------------------------------------------------------- audio: the engine sounds
 // Each 2006 team's cars can have other engine recordings, onboard and outside (DATABASE/engines.json, built into
 // engines.txt for runtime/lineup.cpp); the game's recordings can be listened to here.
-const char* const ENGINE_SETS[][2] = {
+}  // namespace
+int team_max_rpm(const std::string& team) {
+    Json* e = team_engine(lower(team));
+    return e ? (int)std::lround(e->get("rev_limit_rad_s")->num() * RPM) : 0;
+}
+const char* const ENGINE_SETS[ENGINE_SET_COUNT][2] = {
     {"ferrari_onboard", "Ferrari (onboard)"}, {"williams_onboard", "Williams (onboard)"}, {"mclaren_onboard", "McLaren (onboard)"},
     {"renault_onboard", "Renault (onboard)"}, {"honda_onboard", "Honda (onboard)"}, {"toyota_onboard", "Toyota (onboard)"},
     {"torrorosso_onboard", "Toro Rosso (onboard)"}, {"ferrari_external", "Ferrari (outside)"}, {"williams_external", "Williams (outside)"},
@@ -1561,6 +1637,7 @@ const char* const ENGINE_SETS[][2] = {
     {"toyota_external", "Toyota (outside)"}, {"t51_onboard", "Cooper T51 / Lotus 49C"}, {"fw06_onboard", "Williams FW06 / Lotus 72E"},
     {"fw18_onboard", "Williams FW18"}, {"rs01_onboard", "Renault RS01"}, {"ra272_onboard", "Honda RA272"},
     {"alfa158_onboard", "Alfa Romeo 158"}};
+namespace {
 
 void engine_play_button(Row& row, const char* id, const std::string& set, const std::string& name, const char* tip) {
     const std::string key = "engine/" + set;
@@ -1570,6 +1647,7 @@ void engine_play_button(Row& row, const char* id, const std::string& set, const 
     Json req = Json::object();
     req["cmd"] = Json::string("engine_play");
     req["game"] = Json::string(A.game_dir);
+    req["pack"] = Json::string(pack()->path);
     req["folder"] = Json::string(set);
     preview(req, key);
 }
@@ -1610,7 +1688,7 @@ void engines_page(float x0, float y0, float x1, float y1) {
             int sel_set = -1;
             for (const auto& es : ENGINE_SETS) {
                 if (cur[k] == es[0]) sel_set = (int)items.size();
-                items.push_back(std::string(es[1]) + (mine == es[0] ? "  -  the team's own" : ""));
+                items.push_back(std::string(es[1]) + (mine == es[0] ? "  -  the team's own" : "") + (engine_in_pack(es[0]) ? "  (edited in this pack)" : ""));
             }
             grid_cell(g);
             int c2 = sel_set;
@@ -1639,9 +1717,10 @@ void engines_page(float x0, float y0, float x1, float y1) {
     }
     note("The inside recording is the car you drive, in every driving camera; the outside one is for the other cars and the "
          "TV cameras. Any recording can go on either side. The classic cars were recorded onboard only: the game uses that "
-         "recording outside too. Packs built before this version work, but need a new Build for the RS01 and RA272. Not used online.");
+         "recording outside too. Packs built before this version work, but need a new Build for the RS01 and RA272. Not used online. To change the recordings themselves: Engine editor.");
     ImGui::Dummy(ImVec2(0, 10 * S));
-    group_title("The game's recordings", "Each set is the pieces the game mixes by engine speed, played back to back");
+    group_title("The recordings", "Each set is the pieces the game mixes by engine speed, played back to back; those this pack has "
+                                  "its own saved version of (Engine editor) play that");
     Row row;
     int n = 0;
     for (const auto& es : ENGINE_SETS) {
@@ -1653,19 +1732,19 @@ void engines_page(float x0, float y0, float x1, float y1) {
     detail_end();
 }
 
-// the AUDIO tab: music, commentary or engines (each its own selected row)
+// the AUDIO tab: music, commentary, engines or the engine editor (each its own selected row)
 int g_audio_mode = 0;
-std::string g_audio_sel[3];
+std::string g_audio_sel[4];
 void audio_page(float x0, float y0, float x1, float y1) {
-    static const bool test_mode = [] {   // F1CE_CM_AUDIO_MODE=0|1|2 (tests: the mode to start in)
-        if (const char* m = SDL_getenv("F1CE_CM_AUDIO_MODE")) g_audio_mode = std::clamp(atoi(m), 0, 2);
+    static const bool test_mode = [] {   // F1CE_CM_AUDIO_MODE=0..3 (tests: the mode to start in)
+        if (const char* m = SDL_getenv("F1CE_CM_AUDIO_MODE")) g_audio_mode = std::clamp(atoi(m), 0, 3);
         return true;
     }();
     (void)test_mode;
     ImGui::SetCursorScreenPos(ImVec2(x0, y0));
-    static const char* const MODES[3] = {"Music", "Commentary", "Engines"};
+    static const char* const MODES[4] = {"Music", "Commentary", "Engines", "Engine editor"};
     Row row;
-    for (int m = 0; m < 3; m++)
+    for (int m = 0; m < 4; m++)
         if (row(MODES[m], MODES[m], m == g_audio_mode ? Btn::PRIMARY : Btn::LIGHT) && m != g_audio_mode) {
             g_audio_sel[g_audio_mode] = A.sel[AUDIO];
             g_audio_mode = m;
@@ -1676,7 +1755,8 @@ void audio_page(float x0, float y0, float x1, float y1) {
     y0 += 52 * S;
     if (g_audio_mode == 0) music_page(x0, y0, x1, y1);
     else if (g_audio_mode == 1) commentary_page(x0, y0, x1, y1);
-    else engines_page(x0, y0, x1, y1);
+    else if (g_audio_mode == 2) engines_page(x0, y0, x1, y1);
+    else engine_editor_page(x0, y0, x1, y1);
 }
 
 void helmets_page(float x0, float y0, float x1, float y1) {
@@ -1910,6 +1990,8 @@ void page_keys(int s) {
         for (const Json& m : g_music.items.a) ids.push_back(m.str("file"));
     else if (s == AUDIO && g_audio_mode == 2)
         ids = A.season.race_teams;
+    else if (s == AUDIO && g_audio_mode == 3)
+        ids = engine_editor_ids();
     else if (s == AUDIO) {
         for (const char* kind : {"drivers", "teams", "tracks"})
             if (const Json* list = g_com.data.get(kind))
@@ -1928,6 +2010,7 @@ void page_keys(int s) {
 
 void page(int s, float x0, float y0, float x1, float y1) {
     if (s != AUDIO) music_stop();   // (a preview stops when the section is left)
+    if (s != AUDIO || g_audio_mode != 3) engine_editor_stop();
     if (s == HELMETS) return helmets_page(x0, y0, x1, y1);
     if (s == LIVERY) return livery_page(x0, y0, x1, y1);
     if (!season_open()) return;
