@@ -3,7 +3,6 @@
   "format": 1,
   "name": "F1 Championship Edition PC",
   "repo": "mauricristiano95-hub/F1_CE_PS3",
-  "handles_discord_presence": true,
   "inputs": [
     {
       "id": "game",
