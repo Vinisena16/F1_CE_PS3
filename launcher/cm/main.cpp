@@ -1149,12 +1149,14 @@ void frame() {
     ImGui::PopStyleVar(2);
     viewer();
     {   // F1CE_CM_3D=car|helmet|tyres (tests): the 3D viewer of the selected row once the pack is open
+        // (F1CE_CM_3D_LEVEL: 1, 2 a LOD, 3 the damage)
         static const char* t = SDL_getenv("F1CE_CM_3D");
         static bool opened = false;
         if (t && !opened && season_open() && !A.loading && !A.season.rims_loading && !A.sel[A.section].empty()) {
             opened = true;
             const std::string k = t;
-            open_model(k == "helmet" ? Model3D::HELMET : k == "tyres" ? Model3D::TYRES : Model3D::CAR, A.sel[A.section]);
+            open_model(k == "helmet" ? Model3D::HELMET : k == "tyres" ? Model3D::TYRES : Model3D::CAR, A.sel[A.section],
+                       SDL_getenv("F1CE_CM_3D_LEVEL") ? atoi(SDL_getenv("F1CE_CM_3D_LEVEL")) : 0);
         }
     }
     model_viewer();
@@ -1194,7 +1196,7 @@ void test_mouse() {
     static const char* spec = SDL_getenv("F1CE_CM_MOUSE");
     static std::vector<std::array<int, 5>> drags;
     static int frame = 0;
-    if (!spec || !*spec) return;
+    if (!spec || !*spec || (SDL_getenv("F1CE_CM_3D") && !model_viewer_open())) return;   // (3D viewer tests: from its opening)
     if (frame == 0)
         for (const char* p = spec; *p;) {
             std::array<int, 5> d{0, 0, 0, 0, 0};
@@ -1358,7 +1360,7 @@ int run(int argc, char** argv) {
         bool any = false;
         // idle: wait for input (a few frames after the last one: ImGui settles hover), unless something is moving
         const bool live = A.task || A.loading || images::busy() || backend::busy_requests() || !g_toasts.empty() ||
-                          g_dragging || (bool)SDL_getenv("F1CE_CM_SHOT");
+                          g_dragging || model_viewer_settling() || (bool)SDL_getenv("F1CE_CM_SHOT");
         if (idle > 3 && !live && SDL_WaitEventTimeout(&e, 500)) {
             handle(e);
             any = true;

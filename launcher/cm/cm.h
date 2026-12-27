@@ -85,9 +85,11 @@ void ask_replace_picture(const std::string& path);                        // the
 void viewer();            // the full picture over the window (opened by a click on a card)
 // the 3D model viewer (model3d.cpp): a team's car or tyres, a driver's helmet, from the pack's model files
 enum class Model3D { CAR, HELMET, TYRES };
-void open_model(Model3D kind, const std::string& id);   // team id (car, tyres) or driver id (helmet)
+// team id (car, tyres) or driver id (helmet); level: 0-2 a LOD, 3 the crash damage (car)
+void open_model(Model3D kind, const std::string& id, int level = 0);
 void model_viewer();
 bool model_viewer_open();
+bool model_viewer_settling();   // the smooth picture of a view that rests is still to be drawn
 void open_viewer(const std::string& path, const std::string& title);
 bool viewer_open();
 

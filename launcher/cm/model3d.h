@@ -9,6 +9,8 @@
 
 #include "images.h"
 
+struct SDL_Texture;
+
 namespace cm {
 namespace m3d {
 struct Level { int w, h; std::vector<uint32_t> px; };   // RGBA (R in the low byte)
@@ -21,10 +23,12 @@ struct Mat {
     uint8_t fade = 0;   // not 0: drawn see-through with this alpha (the car around the driver)
 };
 struct Vtx { float p[3], n[3], uv0[2], uv1[2]; };
-struct Prim { int mat; std::vector<uint32_t> idx; };
+struct Prim { int mat; std::vector<uint32_t> idx; bool hidden = false; };
+struct Object { std::string path; size_t v0, v1, p0, p1; };   // a part (node path, lower case): its vertices and prims
 struct Model {
     std::vector<Vtx> v;
     std::vector<Prim> prims;
+    std::vector<Object> objects;
     std::vector<Mat> mats;
     float mn[3] = {1e9f, 1e9f, 1e9f}, mx[3] = {-1e9f, -1e9f, -1e9f};
     size_t tris = 0;
@@ -54,9 +58,12 @@ struct Basis {
 Basis basis(const Camera& c, int H);
 // a point to the picture's pixels; false behind the camera
 bool project(const Camera& c, const Basis& b, int W, int H, const float p[3], float& x, float& y);
-// draws the model into col (RGBA) with its depth in zb; uv (2 floats a pixel, -1 where no solid part): the first
-// texture coordinates seen at each pixel
-void render(const Model& m, const Camera& c, int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb,
-            std::vector<float>* uv = nullptr);
+// draws the model into col (RGBA), on every core; uv (2 floats a pixel, -1 where no solid part): the first texture
+// coordinates seen at each pixel. From the main thread only
+void render(const Model& m, const Camera& c, int W, int H, std::vector<uint32_t>& col, std::vector<float>* uv = nullptr);
+// a picture drawn at twice W x H down to W x H (smooth edges)
+void halve(const std::vector<uint32_t>& big, int W, int H, std::vector<uint32_t>& out);
+// W x H pixels into the top left of a streaming texture
+void upload(SDL_Texture* t, const std::vector<uint32_t>& px, int W, int H);
 }  // namespace m3d
 }  // namespace cm

@@ -1,23 +1,30 @@
 // The 3D model viewer: a car, a driver's helmet or a team's tyres as the pack's model files have them (the glTF that
 // season_pack.py exports, or the same file saved again by Blender), with the pack's textures, so an edit shows before
 // Build. When the OBJ next to the glTF is the newer file (Build imports that one), its geometry is shown with the
-// glTF's materials (matched by name; an OBJ has no decal UVs). Drawn on the CPU (a z-buffered rasterizer into a
-// streaming texture: no GPU code of its own, the same on every platform), again only when the view or a file changes;
-// once the view rests it is drawn again at twice the size and scaled down (smoother edges). Files are checked every
-// second and reloaded when they change.
+// glTF's materials (matched by name; an OBJ has no decal UVs). Drawn on the CPU (a z-buffered rasterizer on every core
+// into a streaming texture: no GPU code of its own, the same on every platform), again only when the view or a file
+// changes; a moving view is drawn in fewer pixels when the computer is too slow for the window's size, and once it rests
+// it is drawn again at twice the size and scaled down (smoother edges). Files are checked every second and reloaded when
+// they change.
 //   Car:    CARS/<team>/model/<team>.glb (the close car, lod0); the livery material layers the decal sheet
-//           (extras f1ce_decals) over the paint through the second UV set
+//           (extras f1ce_decals) over the paint through the second UV set. The tabs: <team>_lod1, _lod2, and _damage
+//           (the debris and the broken nose, with the close car they come off)
 //   Helmet: HELMETS/Helmet<n>/Helmet<n>.glb + HELMETS/Vent<n>/Vent<n>.glb of the driver's helmet_model / helmet_vent,
 //           their Colour picture replaced by the driver's DRIVERS/<id>/Helmet/Colour.png
-//   Tyres:  WHEELS/model/Wheels.glb (lod0), the team's rim, sidewall (Blur0) and dry tread in place of the defaults
+//   Tyres:  WHEELS/model/Wheels.glb (lod0 - lod2: tabs), the team's rim, sidewall (Blur0) and dry tread in place of the defaults
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <thread>
+#include <tuple>
 
 #include "backend.h"
 #include "cm.h"
@@ -61,10 +68,16 @@ std::shared_ptr<Tex> make_tex(const Pixels& p) {
 namespace {
 using namespace m3d;
 
+// a picture file's texture, kept (until the file changes) while the viewer is open: another LOD has mostly the same
+std::map<std::string, std::pair<int64_t, std::shared_ptr<Tex>>> g_texs;
 std::shared_ptr<Tex> tex_file(const std::string& path) {
-    if (path.empty() || !exists(path)) return nullptr;
+    const int64_t m = path.empty() ? 0 : mtime(path);
+    if (!m) return nullptr;
+    auto& kept = g_texs[path];
+    if (kept.first == m && kept.second) return kept.second;
     auto px = images::pixels(path);
-    return px ? make_tex(*px) : nullptr;
+    kept = {m, px ? make_tex(*px) : nullptr};
+    return kept.second;
 }
 
 std::shared_ptr<Tex> tex_memory(const unsigned char* data, size_t n) {
@@ -197,14 +210,14 @@ bool read_glb(const std::string& path, Glb& g, std::string& err) {
     return g.doc.type == Json::OBJ;
 }
 
-std::shared_ptr<Tex> glb_image(const Glb& g, int texture_index) {
+std::shared_ptr<Tex> glb_image(const Glb& g, int texture_index, const std::function<std::shared_ptr<Tex>(const std::string&)>& load) {
     const Json* texs = g.doc.get("textures");
     if (!texs || texture_index < 0 || texture_index >= (int)texs->a.size()) return nullptr;
     const Json* src = texs->a[texture_index].get("source");
     const Json* imgs = g.doc.get("images");
     if (!src || !imgs || (int)src->num() >= (int)imgs->a.size()) return nullptr;
     const Json& im = imgs->a[(int)src->num()];
-    if (!im.str("uri").empty()) return tex_file(join(g.dir, im.str("uri")));
+    if (!im.str("uri").empty()) return load(join(g.dir, im.str("uri")));
     if (const Json* bv = im.get("bufferView")) {
         const Json& view = g.doc.get("bufferViews")->a[(int)bv->num()];
         const size_t off = view.get("byteOffset") ? (size_t)view.get("byteOffset")->num() : 0, n = (size_t)view.get("byteLength")->num();
@@ -247,7 +260,7 @@ void glb_materials(const Glb& g, const Rules& rules, Model& m, std::map<std::str
             }
             const std::string over = rules.base ? rules.base(mt.name, glb_image_name(g, ti)) : std::string();
             if (!over.empty()) mt.base = load(over);
-            if (!mt.base && ti >= 0) mt.base = glb_image(g, ti);
+            if (!mt.base && ti >= 0) mt.base = glb_image(g, ti, load);
             if (const Json* ex = j.get("extras"); ex && !ex->str("f1ce_decals").empty()) mt.decal = load(join(g.dir, ex->str("f1ce_decals")));
             if (!mt.base && ti < 0 && (lo.find("windscreen") != std::string::npos || lo.find("glass") != std::string::npos)) {
                 mt.colour = 0x8c37302a;   // tinted glass
@@ -279,6 +292,7 @@ bool glb_meshes(const Glb& g, const Rules& rules, Model& m, int mat_base) {
         const std::string p = path.empty() ? node.str("name") : path + "." + node.str("name");
         if (rules.skip && rules.skip(lower(p))) return;
         const M4 w = mul(local_matrix(node), parent_m);
+        const size_t v0 = m.v.size(), p0 = m.prims.size();
         if (const Json* mi = node.get("mesh"); mi && (int)mi->num() < (int)meshes->a.size())
             for (const Json& pr : meshes->a[(int)mi->num()].get("primitives")->a) {
                 const Json* attrs = pr.get("attributes");
@@ -308,6 +322,7 @@ bool glb_meshes(const Glb& g, const Rules& rules, Model& m, int mat_base) {
                 m.tris += prim.idx.size() / 3;
                 m.prims.push_back(std::move(prim));
             }
+        if (m.v.size() > v0) m.objects.push_back({lower(p), v0, m.v.size(), p0, m.prims.size()});
         if (const Json* ch = node.get("children"))
             for (const Json& c : ch->a) visit((int)c.num(), w, p, depth + 1);
     };
@@ -328,7 +343,19 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
     int mat = mat_base;
     bool skip = false;
     size_t p = 0;
-    auto new_object = [&] { prim_of.clear(); };
+    // up to 3 numbers of a line (not sscanf: some C libraries measure the whole rest of the file at each call)
+    auto numbers = [](const char* q, float* out, int n) {
+        for (int i = 0; i < n; i++) {
+            char* e;
+            out[i] = strtof(q, &e);
+            q = e;
+        }
+    };
+    Object object{"", m.v.size(), 0, m.prims.size(), 0};
+    auto close_object = [&] {
+        object.v1 = m.v.size(), object.p1 = m.prims.size();
+        if (object.v1 > object.v0) m.objects.push_back(object);
+    };
     while (p < text.size()) {
         size_t e = text.find('\n', p);
         if (e == std::string::npos) e = text.size();
@@ -336,14 +363,16 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
         const size_t n = e - p;
         p = e + 1;
         if (n < 2) continue;
-        if (l[0] == 'v' && l[1] == ' ') { std::array<float, 3> a{}; sscanf(l + 2, "%f %f %f", &a[0], &a[1], &a[2]); vp.push_back(a); }
-        else if (l[0] == 'v' && l[1] == 'n') { std::array<float, 3> a{}; sscanf(l + 3, "%f %f %f", &a[0], &a[1], &a[2]); vn.push_back(a); }
-        else if (l[0] == 'v' && l[1] == 't') { std::array<float, 2> a{}; sscanf(l + 3, "%f %f", &a[0], &a[1]); vt.push_back(a); }
+        if (l[0] == 'v' && l[1] == ' ') { std::array<float, 3> a{}; numbers(l + 2, a.data(), 3); vp.push_back(a); }
+        else if (l[0] == 'v' && l[1] == 'n') { std::array<float, 3> a{}; numbers(l + 3, a.data(), 3); vn.push_back(a); }
+        else if (l[0] == 'v' && l[1] == 't') { std::array<float, 2> a{}; numbers(l + 3, a.data(), 2); vt.push_back(a); }
         else if (l[0] == 'o' && l[1] == ' ') {
             std::string name(l + 2, n - 2);
             while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
             skip = rules.skip && rules.skip(lower(name));
-            new_object();
+            close_object();
+            prim_of.clear();
+            object = {lower(name), m.v.size(), 0, m.prims.size(), 0};
         } else if (n > 7 && strncmp(l, "usemtl ", 7) == 0) {
             std::string name(l + 7, n - 7);
             while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
@@ -383,6 +412,7 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
             }
         }
     }
+    close_object();
     return true;
 }
 
@@ -391,6 +421,14 @@ struct Part {   // one model file (obj: used when newer than the glb)
     std::string glb, obj;
     Rules rules;   // its pictures and the nodes left out
     bool driver = false;   // the in-car driver (moved by the driver position), after the car's parts
+    bool missing = false;  // no file (load_model)
+};
+// what of the car or the tyres is shown (the tabs): lod0 the close-up model, lod1 / lod2 the far ones, the car's crash damage
+enum Detail { LOD0, LOD1, LOD2, DAMAGE, LEVELS };
+struct Piece {   // an object of the damage file: debris, or what stays on the car (part empty)
+    std::string part;   // "fwing", "rwing", "nose"
+    size_t v0, v1, p0, p1;
+    float away[3];      // where it goes when the pieces are taken apart, at the slider's end
 };
 struct View {
     bool on = false;
@@ -401,7 +439,17 @@ struct View {
     std::vector<int64_t> stamps;
     Uint64 checked = 0;
     Model model;
-    bool loaded = false;
+    bool loaded = false, framed = false;   // framed: the camera was set to a model
+    int level = LOD0;
+    bool levels = false;      // it has more than the close-up model: tabs
+    size_t tris[LEVELS] = {}; // of the car or tyres alone, once shown
+    std::string file;         // the first part's
+    // the damage (level DAMAGE): the debris and stump, their vertices where the file has them (from the first one on)
+    std::vector<Piece> pieces;
+    std::vector<Vtx> pieces_rest;
+    size_t car_p0 = 0, car_p1 = 0;   // the unbroken rest of the car (prims)
+    bool show_car = true, show_stump = true, show_debris = true;
+    float apart = 0.4f;
     // camera
     float yaw = 0.6f, pitch = 0.25f, dist = 0, tgt[3] = {0, 0, 0};
     bool dirty = true, fine = false;
@@ -409,8 +457,9 @@ struct View {
     // the picture
     SDL_Texture* tex = nullptr;
     int tw = 0, th = 0;
+    int rw = 0, rh = 0;   // the part of tex the view is in (less than all of it when drawn in fewer pixels)
+    float scale = 1;      // the size a moving view is drawn at, 1 = every pixel of the window
     std::vector<uint32_t> color, big;
-    std::vector<float> depth;
     // the driver in the car (CAR): his vertices (from drv_v0, materials from drv_m0) as posed in the cache files,
     // placed by the team's driver position each time it changes
     size_t drv_v0 = SIZE_MAX, drv_m0 = SIZE_MAX;
@@ -539,6 +588,73 @@ void place_driver() {
     v.moved = SDL_GetTicks();
 }
 
+// ---------------------------------------------------------------- the crash damage
+// The car's part an object belongs to when it is one that breaks off (its path or readable name, as sg.py
+// simple_car_parts takes them: REAR_WING_x, rwing, carparts.lod0.pitsnose.nose.x), else ""
+std::string breaking_part(const std::string& path) {
+    size_t p = 0;
+    while (p <= path.size()) {
+        const size_t e = std::min(path.find('.', p), path.size());
+        std::string k;
+        for (size_t i = p; i < e; i++)
+            if (std::isalnum((unsigned char)path[i])) k += (char)std::tolower((unsigned char)path[i]);
+        for (const auto& [start, part] : {std::pair{"fwing", "fwing"}, std::pair{"frontwing", "fwing"}, std::pair{"rwing", "rwing"},
+                                          std::pair{"rearwing", "rwing"}, std::pair{"nose", "nose"}})
+            if (k.rfind(start, 0) == 0) return part;
+        p = e + 1;
+    }
+    return {};
+}
+// the damage file's objects (the first part): debris is <part>_damaged<n>, the rest the broken nose left on the car
+void find_pieces(const Model& m, size_t objects) {
+    View& v = g_mv;
+    v.pieces.clear();
+    std::map<std::string, std::array<float, 4>> middle;   // of each part's debris: the sum of the pieces' middles, how many
+    auto centre = [&](const Piece& p, float* c) {
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+        for (size_t i = p.v0; i < p.v1; i++)
+            for (int k = 0; k < 3; k++) lo[k] = std::min(lo[k], m.v[i].p[k]), hi[k] = std::max(hi[k], m.v[i].p[k]);
+        for (int k = 0; k < 3; k++) c[k] = (lo[k] + hi[k]) / 2;
+    };
+    for (size_t i = 0; i < objects; i++) {
+        const Object& o = m.objects[i];
+        const size_t d = o.path.find("_damaged");
+        const bool debris = d != std::string::npos && d + 8 < o.path.size() && std::isdigit((unsigned char)o.path[d + 8]);
+        Piece p{debris ? breaking_part(o.path) : "", o.v0, o.v1, o.p0, o.p1, {0, 0, 0}};
+        if (debris && p.part.empty()) p.part = "other";
+        if (debris) {
+            float c[3];
+            centre(p, c);
+            auto& s = middle[p.part];
+            for (int k = 0; k < 3; k++) s[k] += c[k];
+            s[3]++;
+        }
+        v.pieces.push_back(p);
+    }
+    // apart: each piece away from its part's middle, and the parts away from the car (z: forward)
+    for (Piece& p : v.pieces) {
+        if (p.part.empty()) continue;
+        const float up = p.part == "fwing" ? -0.1f : 0.35f, forward = p.part == "rwing" ? -0.7f : p.part == "fwing" ? 1.4f : 0.8f;
+        float c[3];
+        centre(p, c);
+        const auto& s = middle[p.part];
+        for (int k = 0; k < 3; k++) p.away[k] = (c[k] - s[k] / s[3]) * 2.5f + (k == 1 ? up : k == 2 ? forward : 0);
+    }
+}
+void place_pieces() {
+    View& v = g_mv;
+    if (v.level != DAMAGE) return;
+    for (const Piece& p : v.pieces) {
+        for (size_t i = p.v0; i < p.v1; i++)
+            for (int k = 0; k < 3; k++) v.model.v[i].p[k] = v.pieces_rest[i].p[k] + p.away[k] * v.apart;
+        for (size_t i = p.p0; i < p.p1; i++) v.model.prims[i].hidden = !(p.part.empty() ? v.show_stump : v.show_debris);
+    }
+    for (size_t i = v.car_p0; i < v.car_p1; i++) v.model.prims[i].hidden = !v.show_car;
+    v.dirty = true;
+    v.fine = false;
+    v.moved = SDL_GetTicks();
+}
+
 void load_model() {
     View& v = g_mv;
     v.model = Model{};
@@ -547,13 +663,20 @@ void load_model() {
     v.watched.clear();
     std::map<std::string, std::shared_ptr<Tex>> cache;
     v.drv_v0 = v.drv_m0 = SIZE_MAX;
-    for (const Part& part : v.parts) {
+    v.pieces.clear();
+    v.pieces_rest.clear();
+    v.car_p0 = v.car_p1 = 0;
+    v.file.clear();
+    for (size_t pi = 0; pi < v.parts.size(); pi++) {
+        Part& part = v.parts[pi];
         if (part.driver && v.drv_v0 == SIZE_MAX) v.drv_v0 = v.model.v.size(), v.drv_m0 = v.model.mats.size();
         const std::string file = newest(part);
-        if (file.empty()) {
-            v.error = "No 3D model file " + pack_rel(part.glb) + " in this pack";
+        part.missing = file.empty();
+        if (part.missing) {
+            if (v.error.empty()) v.error = "No 3D model file " + pack_rel(part.glb) + " in this pack";
             continue;
         }
+        const size_t prims0 = v.model.prims.size(), tris0 = v.model.tris;
         Glb g;
         std::string err;
         const int base = (int)v.model.mats.size();
@@ -593,53 +716,219 @@ void load_model() {
                 v.model.mats.push_back(std::move(mt));
             }
         }
+        if (v.level == DAMAGE && pi == 0) {
+            // the broken inside is in two of the game's own materials, which the file does not describe: the crashed
+            // carbon (its picture's average colour) and the common parts' picture, when the pack has it
+            const std::string common = join(parent(part.glb), v.id + "_textures/common/common06_ca.png");
+            for (const auto& [name, colour, picture] : {std::tuple{"crashed", 0xff1a1a1au, std::string()}, std::tuple{"common", 0xff575d73u, common}}) {
+                int at = base;
+                while (at < (int)v.model.mats.size() && key_of(v.model.mats[at].name) != name) at++;
+                if (at == (int)v.model.mats.size()) v.model.mats.push_back(Mat{}), v.model.mats[at].name = name;
+                Mat& mt = v.model.mats[at];
+                if (mt.base) continue;
+                mt.colour = colour;
+                if (!picture.empty() && exists(picture)) mt.base = cache[picture] = tex_file(picture);
+            }
+        }
         const int count = (int)v.model.mats.size() - base;
         if (file == part.obj) {
             obj_meshes(part.obj, part.rules, v.model, base, count);
-            v.note = "Showing the edited OBJ (newer than the glTF: Build imports it), with the glTF's materials and its own .mtl ones";
+            if (exists(part.glb)) v.note = "Showing the edited OBJ (newer than the glTF: Build imports it), with the glTF's materials and its own .mtl ones";
         } else {
             glb_meshes(g, part.rules, v.model, base);
         }
         if (!part.obj.empty()) v.watched.push_back(part.obj);
+        if (pi == 0) {
+            v.file = file;
+            v.tris[v.level] = v.model.tris - tris0;
+            if (v.level == DAMAGE) find_pieces(v.model, v.model.objects.size()), v.pieces_rest = v.model.v;
+        } else if (pi == 1 && v.level == DAMAGE) {
+            v.car_p0 = prims0, v.car_p1 = v.model.prims.size();
+        }
     }
     for (const auto& [path, t] : cache) v.watched.push_back(path);
     v.drv_rest.clear();
     if (v.drv_v0 != SIZE_MAX) v.drv_rest.assign(v.model.v.begin() + (long)v.drv_v0, v.model.v.end());
     place_driver();
+    place_pieces();
     v.stamps.clear();
     for (const std::string& f : v.watched) v.stamps.push_back(mtime(f));
     v.loaded = true;
     v.dirty = true;
+    v.fine = false;
+    v.moved = SDL_GetTicks();
+    if (!v.framed && v.error.empty() && !v.model.v.empty()) reset_camera(), v.framed = true;
 }
 
-// ---------------------------------------------------------------- drawing (CPU)
-struct SV { float x, y, iz, dz, light; };   // iz: the weight of perspective-correct interpolation (1: ortho); dz: the depth key
-// bilinear, wrapping (the parts' UVs go past 0..1)
-inline uint32_t sample(const Tex& t, int lv, float u, float v) {
-    const Level& l = t.levels[std::min(lv, (int)t.levels.size() - 1)];
-    const float fx = (u - std::floor(u)) * l.w - 0.5f, fy = (v - std::floor(v)) * l.h - 0.5f;
-    const int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
-    const int wx = (int)((fx - x0) * 256), wy = (int)((fy - y0) * 256);
-    auto at = [&](int x, int y) { return l.px[(size_t)((y % l.h + l.h) % l.h) * l.w + (size_t)((x % l.w + l.w) % l.w)]; };
-    const uint32_t a = at(x0, y0), b = at(x0 + 1, y0), c = at(x0, y0 + 1), d = at(x0 + 1, y0 + 1);
-    uint32_t o = 0;
-    for (int k = 0; k < 32; k += 8) {
-        const int top = (int)(a >> k & 255) * (256 - wx) + (int)(b >> k & 255) * wx;
-        const int bot = (int)(c >> k & 255) * (256 - wx) + (int)(d >> k & 255) * wx;
-        o |= (uint32_t)((top * (256 - wy) + bot * wy) >> 16) << k;
+// ---------------------------------------------------------------- drawing (CPU, on every core)
+// The picture is cut into bands of rows, each drawn by one thread: first the depth and the front triangle of every
+// pixel, then the textures and light of that triangle only (nothing hidden is textured), then the see-through parts.
+class Pool {
+public:
+    Pool() {
+        const int n = std::clamp((int)std::thread::hardware_concurrency() - 1, 0, 23);
+        for (int i = 0; i < n; i++) threads_.emplace_back([this] { worker(); });
     }
-    return o;
+    ~Pool() {
+        {
+            std::lock_guard l(m_);
+            stop_ = true;
+        }
+        go_.notify_all();
+        for (std::thread& t : threads_) t.join();
+    }
+    int size() const { return (int)threads_.size() + 1; }
+    // f(0) .. f(n - 1), in any order on all the threads and this one; back when all are done
+    void run(int n, const std::function<void(int)>& f) {
+        {
+            std::lock_guard l(m_);
+            f_ = &f;
+            n_ = n;
+            next_ = 0;
+            busy_ = (int)threads_.size();
+            turn_++;
+        }
+        go_.notify_all();
+        for (int i; (i = next_++) < n;) f(i);
+        std::unique_lock l(m_);
+        done_.wait(l, [this] { return busy_ == 0; });
+    }
+
+private:
+    void worker() {
+        uint64_t seen = 0;
+        std::unique_lock l(m_);
+        for (;;) {
+            go_.wait(l, [&] { return stop_ || turn_ != seen; });
+            if (stop_) return;
+            seen = turn_;
+            const auto& f = *f_;
+            const int n = n_;
+            l.unlock();
+            for (int i; (i = next_++) < n;) f(i);
+            l.lock();
+            if (--busy_ == 0) done_.notify_one();
+        }
+    }
+    std::vector<std::thread> threads_;
+    std::mutex m_;
+    std::condition_variable go_, done_;
+    const std::function<void(int)>* f_ = nullptr;
+    int n_ = 0, busy_ = 0;
+    std::atomic<int> next_{0};
+    uint64_t turn_ = 0;
+    bool stop_ = false;
+};
+Pool& pool() {
+    static Pool p;
+    return p;
+}
+
+inline int ifloor(float v) {
+    const int i = (int)v;
+    return i - (v < (float)i);
+}
+inline int iceil(float v) {
+    const int i = (int)v;
+    return i + (v > (float)i);
+}
+// two pixels weighted (256 - w : w), two channels at a time
+inline uint32_t lerp(uint32_t a, uint32_t b, uint32_t w) {
+    const uint32_t m = 0x00ff00ffu, v = 256 - w;
+    return (((a & m) * v + (b & m) * w) >> 8 & m) | (((a >> 8 & m) * v + (b >> 8 & m) * w) & ~m);
+}
+// bilinear, wrapping (the parts' UVs go past 0..1)
+inline uint32_t sample(const Level& l, float u, float v) {
+    const float fx = (u - (float)ifloor(u)) * (float)l.w - 0.5f, fy = (v - (float)ifloor(v)) * (float)l.h - 0.5f;
+    int x0 = ifloor(fx), y0 = ifloor(fy);   // -1 .. size - 1
+    const uint32_t wx = (uint32_t)((fx - (float)x0) * 256) & 255, wy = (uint32_t)((fy - (float)y0) * 256) & 255;
+    if (x0 < 0) x0 = l.w - 1;
+    if (y0 < 0) y0 = l.h - 1;
+    if ((unsigned)x0 >= (unsigned)l.w) x0 = 0;   // (UVs that are not numbers)
+    if ((unsigned)y0 >= (unsigned)l.h) y0 = 0;
+    const int x1 = x0 + 1 == l.w ? 0 : x0 + 1, y1 = y0 + 1 == l.h ? 0 : y0 + 1;
+    const uint32_t *r0 = &l.px[(size_t)y0 * l.w], *r1 = &l.px[(size_t)y1 * l.w];
+    return lerp(lerp(r0[x0], r0[x1], wx), lerp(r1[x0], r1[x1], wx), wy);
 }
 inline uint32_t shade(uint32_t c, float k) {
-    const int r = std::min(255, (int)((c & 255) * k)), g = std::min(255, (int)((c >> 8 & 255) * k)), b = std::min(255, (int)((c >> 16 & 255) * k));
-    return (uint32_t)r | (uint32_t)g << 8 | (uint32_t)b << 16 | (c & 0xff000000u);
+    const uint32_t q = (uint32_t)(k * 256);
+    const uint32_t r = std::min(255u, (c & 255) * q >> 8), g = std::min(255u, (c >> 8 & 255) * q >> 8), b = std::min(255u, (c >> 16 & 255) * q >> 8);
+    return r | g << 8 | b << 16 | (c & 0xff000000u);
 }
 inline uint32_t mix(uint32_t dst, uint32_t src, int a) {   // src over dst, a 0..255
-    uint32_t o = 0xff000000u;
-    for (int k = 0; k < 24; k += 8) o |= (uint32_t)(((src >> k & 255) * a + (dst >> k & 255) * (255 - a) + 127) / 255) << k;
-    return o;
+    return lerp(dst, src, (uint32_t)(a + (a >> 7))) | 0xff000000u;
 }
 
+struct SV { float x, y, iz, dz, light, z; };   // iz: the weight of perspective-correct interpolation (1: ortho); dz: the depth key
+// a triangle on the screen: its box in pixels, and the weights of its vertices b and c as they change along x and y
+// from vertex a (a's weight is the rest)
+struct Setup {
+    uint32_t a, b, c;
+    int mat, x0, x1, y0, y1;
+    float ax, ay, bx, by, cx, cy;
+    uint8_t base_lv, decal_lv;   // the mip levels
+};
+// the pixels of row y inside the triangle (a hair more, so that no gap opens between neighbours); false: none
+inline bool span(const Setup& t, int y, int& xa, int& xb) {
+    const float dy = (float)y + 0.5f - t.ay, e = 1e-5f, off = t.ax - 0.5f;
+    float lo = (float)t.x0 - off, hi = (float)t.x1 - off;
+    const float r1 = dy * t.by, r2 = dy * t.cy;
+    const float r[3] = {r1, r2, 1 - r1 - r2}, s[3] = {t.bx, t.cx, -t.bx - t.cx};
+    for (int k = 0; k < 3; k++) {
+        if (s[k] > 0) lo = std::max(lo, (-e - r[k]) / s[k]);
+        else if (s[k] < 0) hi = std::min(hi, (-e - r[k]) / s[k]);
+        else if (r[k] < -e) return false;
+    }
+    if (!(lo <= hi)) return false;
+    xa = std::max(t.x0, iceil(lo + off));
+    xb = std::min(t.x1, ifloor(hi + off));
+    return xa <= xb;
+}
+// a value given at the three vertices, along a row: at its first pixel, and the step to the next one
+struct Lin {
+    float v, s;
+    Lin(const Setup& t, float w1, float w2, float a, float b, float c)
+        : v(a + w1 * (b - a) + w2 * (c - a)), s(t.bx * (b - a) + t.cx * (c - a)) {}
+    float at(int i) const { return v + s * (float)i; }
+};
+
+// the textures and light of pixels xa..xb of row y; z: the depths there, for see-through triangles (mixed over col)
+void fill(const Model& m, const std::vector<SV>& sv, const Setup& t, int y, int xa, int xb, uint32_t* col, float* uv, const float* z) {
+    const Mat& mt = m.mats[(size_t)t.mat];
+    const SV &A = sv[t.a], &B = sv[t.b], &C = sv[t.c];
+    const Vtx &va = m.v[t.a], &vb = m.v[t.b], &vc = m.v[t.c];
+    const float dx = (float)xa + 0.5f - t.ax, dy = (float)y + 0.5f - t.ay;
+    const float w1 = dx * t.bx + dy * t.by, w2 = dx * t.cx + dy * t.cy;
+    auto lin = [&](float a, float b, float c) { return Lin(t, w1, w2, a * A.iz, b * B.iz, c * C.iz); };
+    const Lin iz = lin(1, 1, 1), light = lin(A.light, B.light, C.light), dk(t, w1, w2, A.dz, B.dz, C.dz);
+    const Lin u0 = lin(va.uv0[0], vb.uv0[0], vc.uv0[0]), v0 = lin(va.uv0[1], vb.uv0[1], vc.uv0[1]);
+    const Lin u1 = lin(va.uv1[0], vb.uv1[0], vc.uv1[0]), v1 = lin(va.uv1[1], vb.uv1[1], vc.uv1[1]);
+    const Level* base = mt.base ? &mt.base->levels[t.base_lv] : nullptr;
+    const Level* decal = mt.decal ? &mt.decal->levels[t.decal_lv] : nullptr;
+    for (int i = 0; i <= xb - xa; i++) {
+        const int x = xa + i;
+        if (z && dk.at(i) <= z[x]) continue;
+        const float k = 1.0f / iz.at(i);   // perspective-correct
+        uint32_t texel = mt.colour;
+        if (base) {
+            texel = sample(*base, u0.at(i) * k, v0.at(i) * k);
+            if (!z) texel |= 0xff000000u;   // the alpha of an opaque material is its shine mask
+        }
+        if (decal) {
+            const uint32_t d = sample(*decal, u1.at(i) * k, v1.at(i) * k);
+            texel = (texel & 0xff000000u) | (mix(texel, d, (int)(d >> 24)) & 0xffffffu);
+        }
+        if (mt.fade) texel = (texel & 0xffffffu) | (uint32_t)mt.fade << 24;
+        const uint32_t lit = shade(texel, light.at(i) * k);
+        if (z) {
+            const int al = (int)(lit >> 24);
+            if (al >= 8) col[x] = mix(col[x], lit, al);
+        } else {
+            col[x] = lit | 0xff000000u;
+            if (uv) uv[2 * x] = u0.at(i) * k, uv[2 * x + 1] = v0.at(i) * k;
+        }
+    }
+}
 }  // namespace
 
 namespace m3d {
@@ -669,18 +958,16 @@ bool project(const Camera& c, const Basis& b, int W, int H, const float p[3], fl
     return c.ortho || vz > 1e-6f;
 }
 
-void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>& col, std::vector<float>& zb, std::vector<float>* uvb) {
-    col.assign((size_t)W * H, 0);
-    zb.assign((size_t)W * H, 0.0f);
-    if (uvb) uvb->assign((size_t)W * H * 2, -1.0f);
-    // background: a vertical gradient in the theme's greys
-    const bool dark = dark_theme();
-    for (int y = 0; y < H; y++) {
-        const float t = (float)y / std::max(1, H - 1);
-        const int g = dark ? (int)(58 - 30 * t) : (int)(236 - 44 * t);
-        const uint32_t c = 0xff000000u | (uint32_t)g << 16 | (uint32_t)g << 8 | (uint32_t)g;
-        std::fill(col.begin() + (size_t)y * W, col.begin() + (size_t)(y + 1) * W, c);
-    }
+void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>& col, std::vector<float>* uvb) {
+    col.resize((size_t)W * H);
+    if (uvb) uvb->resize((size_t)W * H * 2);
+    // (kept between frames: the main thread draws, one picture at a time)
+    static std::vector<SV> sv;
+    static std::vector<Setup> tris;
+    static std::vector<std::vector<uint32_t>> bins;   // [part of the triangles][band]: the solid triangles there
+    static std::vector<std::vector<std::pair<float, uint32_t>>> glass;   // the see-through ones, with their distance
+    static std::vector<std::vector<uint32_t>> glass_bins;
+    Pool& p = pool();
     // camera
     const Basis bs = basis(v, H);
     const float *eye = bs.eye, *f = bs.f, *r = bs.r, *u = bs.u;
@@ -691,136 +978,201 @@ void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>
     for (int k = 0; k < 3; k++) L[k] = -f[k] * 0.75f + u[k] * 0.5f - r[k] * 0.35f;
     const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
     for (float& c : L) c /= ll;
-    std::vector<SV> sv(m.v.size());
-    std::vector<float> vz(m.v.size());
-    for (size_t i = 0; i < m.v.size(); i++) {
-        const Vtx& p = m.v[i];
-        const float d[3] = {p.p[0] - eye[0], p.p[1] - eye[1], p.p[2] - eye[2]};
-        const float x = d[0] * r[0] + d[1] * r[1] + d[2] * r[2], y = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
-        const float z = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
-        vz[i] = z;
-        const float nl = std::fabs(p.n[0] * L[0] + p.n[1] * L[1] + p.n[2] * L[2]);
-        const bool has_n = p.n[0] != 0 || p.n[1] != 0 || p.n[2] != 0;
-        const float light = has_n ? 0.38f + 0.72f * nl : 0.85f;
-        if (v.ortho) {   // (the depth key: nearer is larger, always > 0 in front of the far plane)
-            sv[i] = {W / 2.0f + x * focal, H / 2.0f - y * focal, 1.0f, 1.0f / (z + 4 * v.dist + 1), light};
-        } else {
-            const float iz = z > near_z ? 1.0f / z : 0.0f;
-            sv[i] = {W / 2.0f + x * iz * focal, H / 2.0f - y * iz * focal, iz, iz, light};
+    sv.resize(m.v.size());
+    const size_t VN = 4096;
+    p.run((int)((m.v.size() + VN - 1) / VN), [&](int part) {
+        for (size_t i = part * VN, e = std::min(m.v.size(), i + VN); i < e; i++) {
+            const Vtx& p = m.v[i];
+            const float d[3] = {p.p[0] - eye[0], p.p[1] - eye[1], p.p[2] - eye[2]};
+            const float x = d[0] * r[0] + d[1] * r[1] + d[2] * r[2], y = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+            const float z = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+            const float nl = std::fabs(p.n[0] * L[0] + p.n[1] * L[1] + p.n[2] * L[2]);
+            const bool has_n = p.n[0] != 0 || p.n[1] != 0 || p.n[2] != 0;
+            const float light = has_n ? 0.38f + 0.72f * nl : 0.85f;
+            if (v.ortho) {   // (the depth key: nearer is larger, always > 0 in front of the far plane)
+                sv[i] = {W / 2.0f + x * focal, H / 2.0f - y * focal, 1.0f, 1.0f / (z + 4 * v.dist + 1), light, z};
+            } else {
+                const float iz = z > near_z ? 1.0f / z : 0.0f;
+                sv[i] = {W / 2.0f + x * iz * focal, H / 2.0f - y * iz * focal, iz, iz, light, z};
+            }
         }
-    }
-    struct Tri { uint32_t a, b, c; int mat; float z; };
-    std::vector<Tri> blended;
-    auto draw = [&](uint32_t ia, uint32_t ib, uint32_t ic, const Mat& mt, bool blend) {
-        const SV &A = sv[ia], &B = sv[ib], &C = sv[ic];
-        if (A.iz <= 0 || B.iz <= 0 || C.iz <= 0) return;   // crosses the near plane
-        const float area = (B.x - A.x) * (C.y - A.y) - (B.y - A.y) * (C.x - A.x);
-        if (std::fabs(area) < 1e-6f) return;
-        const int x0 = std::max(0, (int)std::floor(std::min({A.x, B.x, C.x}))), x1 = std::min(W - 1, (int)std::ceil(std::max({A.x, B.x, C.x})));
-        const int y0 = std::max(0, (int)std::floor(std::min({A.y, B.y, C.y}))), y1 = std::min(H - 1, (int)std::ceil(std::max({A.y, B.y, C.y})));
-        if (x0 > x1 || y0 > y1) return;
-        const Vtx &va = m.v[ia], &vb = m.v[ib], &vc = m.v[ic];
-        // mip level: texels per pixel over the triangle
-        auto level = [&](const Tex* t, const float* ua, const float* ub, const float* uc) {
-            if (!t) return 0;
-            const Level& l0 = t->levels[0];
-            const float ta = std::fabs((ub[0] - ua[0]) * (uc[1] - ua[1]) - (ub[1] - ua[1]) * (uc[0] - ua[0])) * l0.w * l0.h;
-            const float k = ta / std::fabs(area);
-            return k > 1 ? std::min((int)t->levels.size() - 1, (int)(0.5f * std::log2(k))) : 0;
-        };
-        const int lb = level(mt.base.get(), va.uv0, vb.uv0, vc.uv0), ld = level(mt.decal.get(), va.uv1, vb.uv1, vc.uv1);
-        const float inv = 1.0f / area;
-        for (int y = y0; y <= y1; y++) {
-            const float py = y + 0.5f;
-            for (int x = x0; x <= x1; x++) {
-                const float px = x + 0.5f;
-                float w0 = ((B.x - px) * (C.y - py) - (B.y - py) * (C.x - px)) * inv;
-                float w1 = ((C.x - px) * (A.y - py) - (C.y - py) * (A.x - px)) * inv;
-                float w2 = 1 - w0 - w1;
-                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                const float iz = w0 * A.iz + w1 * B.iz + w2 * C.iz, dk = w0 * A.dz + w1 * B.dz + w2 * C.dz;
-                float& zd = zb[(size_t)y * W + x];
-                if (dk <= zd) continue;
-                // perspective-correct weights
-                const float a = w0 * A.iz / iz, b = w1 * B.iz / iz, c = w2 * C.iz / iz;
-                uint32_t texel = mt.colour;
-                if (mt.base) {
-                    texel = sample(*mt.base, lb, a * va.uv0[0] + b * vb.uv0[0] + c * vc.uv0[0], a * va.uv0[1] + b * vb.uv0[1] + c * vc.uv0[1]);
-                    if (!blend) texel |= 0xff000000u;   // the alpha of an opaque material is its shine mask
-                }
-                if (mt.decal) {
-                    const uint32_t d = sample(*mt.decal, ld, a * va.uv1[0] + b * vb.uv1[0] + c * vc.uv1[0], a * va.uv1[1] + b * vb.uv1[1] + c * vc.uv1[1]);
-                    texel = (texel & 0xff000000u) | (mix(texel, d, (int)(d >> 24)) & 0xffffffu);
-                }
-                if (mt.fade) texel = (texel & 0xffffffu) | (uint32_t)mt.fade << 24;
-                const uint32_t lit = shade(texel, a * A.light + b * B.light + c * C.light);
-                uint32_t& out = col[(size_t)y * W + x];
-                if (blend) {
-                    const int al = (int)(lit >> 24);
-                    if (al < 8) continue;
-                    out = mix(out, lit, al);
-                } else {
-                    out = lit | 0xff000000u;
-                    zd = dk;
-                    if (uvb) {
-                        float* q = &(*uvb)[((size_t)y * W + x) * 2];
-                        q[0] = a * va.uv0[0] + b * vb.uv0[0] + c * vc.uv0[0];
-                        q[1] = a * va.uv0[1] + b * vb.uv0[1] + c * vc.uv0[1];
+    });
+    // the triangles on the screen, sorted into the bands they touch (in the model's order: the first wins a tie)
+    const int BH = 32, bands = (H + BH - 1) / BH;
+    std::vector<size_t> start{0};   // each prim's first triangle
+    for (const Prim& q : m.prims) start.push_back(start.back() + (q.hidden ? 0 : q.idx.size() / 3));
+    const size_t total = start.back();
+    const int parts = (int)std::min<size_t>(p.size() * 3, total / 512 + 1);
+    if (tris.size() < total) tris.resize(total);
+    if (bins.size() < (size_t)parts * bands) bins.resize((size_t)parts * bands);
+    if (glass.size() < (size_t)parts) glass.resize(parts);
+    if (glass_bins.size() < (size_t)bands) glass_bins.resize(bands);
+    p.run(parts, [&](int part) {
+        for (int b = 0; b < bands; b++) bins[(size_t)part * bands + b].clear();
+        glass[part].clear();
+        const size_t t0 = total * part / parts, t1 = total * (part + 1) / parts;
+        size_t q = (size_t)(std::upper_bound(start.begin(), start.end(), t0) - start.begin()) - 1;
+        for (size_t n = t0; n < t1; n++) {
+            while (n >= start[q + 1]) q++;
+            const Prim& pr = m.prims[q];
+            const int mat = (int)std::min((size_t)pr.mat, m.mats.size() - 1);
+            const Mat& mt = m.mats[(size_t)mat];
+            if (mt.hidden) continue;
+            const uint32_t* ix = &pr.idx[(n - start[q]) * 3];
+            const SV &A = sv[ix[0]], &B = sv[ix[1]], &C = sv[ix[2]];
+            if (A.iz <= 0 || B.iz <= 0 || C.iz <= 0) continue;   // crosses the near plane
+            const float abx = B.x - A.x, aby = B.y - A.y, acx = C.x - A.x, acy = C.y - A.y;
+            const float area = abx * acy - aby * acx;
+            if (!(std::fabs(area) >= 1e-6f)) continue;
+            Setup& t = tris[n];   // the pixels whose centres its box holds
+            t.x0 = iceil(std::clamp(std::min({A.x, B.x, C.x}) - 0.5f, 0.0f, (float)W));
+            t.x1 = ifloor(std::clamp(std::max({A.x, B.x, C.x}) - 0.5f, -1.0f, (float)(W - 1)));
+            t.y0 = iceil(std::clamp(std::min({A.y, B.y, C.y}) - 0.5f, 0.0f, (float)H));
+            t.y1 = ifloor(std::clamp(std::max({A.y, B.y, C.y}) - 0.5f, -1.0f, (float)(H - 1)));
+            if (t.x0 > t.x1 || t.y0 > t.y1) continue;
+            t.a = ix[0], t.b = ix[1], t.c = ix[2];
+            t.mat = mat;
+            const float inv = 1.0f / area;
+            t.ax = A.x, t.ay = A.y;
+            t.bx = acy * inv, t.by = -acx * inv;
+            t.cx = -aby * inv, t.cy = abx * inv;
+            // mip level: texels per pixel over the triangle
+            auto level = [&](const Tex* tx, const float* ua, const float* ub, const float* uc) {
+                if (!tx) return 0;
+                const Level& l0 = tx->levels[0];
+                const float ta = std::fabs((ub[0] - ua[0]) * (uc[1] - ua[1]) - (ub[1] - ua[1]) * (uc[0] - ua[0])) * l0.w * l0.h;
+                const float k = ta * std::fabs(inv);
+                return k > 1 ? std::min((int)tx->levels.size() - 1, (int)std::min(30.0f, 0.5f * std::log2(k))) : 0;
+            };
+            const Vtx &va = m.v[t.a], &vb = m.v[t.b], &vc = m.v[t.c];
+            t.base_lv = (uint8_t)level(mt.base.get(), va.uv0, vb.uv0, vc.uv0);
+            t.decal_lv = (uint8_t)level(mt.decal.get(), va.uv1, vb.uv1, vc.uv1);
+            if (mt.blend || mt.fade) {
+                glass[part].push_back({std::max({A.z, B.z, C.z}), (uint32_t)n});
+                continue;
+            }
+            for (int b = t.y0 / BH; b <= t.y1 / BH; b++) bins[(size_t)part * bands + b].push_back((uint32_t)n);
+        }
+    });
+    // see-through parts last, far to near, over the depth of the solid ones
+    std::vector<std::pair<float, uint32_t>> far_first;
+    for (int k = 0; k < parts; k++) far_first.insert(far_first.end(), glass[k].begin(), glass[k].end());
+    std::stable_sort(far_first.begin(), far_first.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (int b = 0; b < bands; b++) glass_bins[b].clear();
+    for (const auto& [z, n] : far_first)
+        for (int b = tris[n].y0 / BH; b <= tris[n].y1 / BH; b++) glass_bins[b].push_back(n);
+    const bool dark = dark_theme();
+    p.run(bands, [&](int band) {
+        const int y0 = band * BH, y1 = std::min(H, y0 + BH) - 1;
+        const uint32_t NONE = ~0u;
+        static thread_local std::vector<uint32_t> front;   // per pixel of the band: the triangle in front, its depth key
+        static thread_local std::vector<float> depth;
+        front.assign((size_t)W * (y1 - y0 + 1), NONE);
+        depth.assign(front.size(), 0.0f);
+        if (uvb) std::fill(uvb->begin() + (size_t)y0 * W * 2, uvb->begin() + (size_t)(y1 + 1) * W * 2, -1.0f);
+        for (int y = y0; y <= y1; y++) {   // background: a vertical gradient in the theme's greys
+            const float t = (float)y / std::max(1, H - 1);
+            const int g = dark ? (int)(58 - 30 * t) : (int)(236 - 44 * t);
+            std::fill(col.begin() + (size_t)y * W, col.begin() + (size_t)(y + 1) * W, 0xff000000u | (uint32_t)g * 0x010101u);
+        }
+        int xa, xb;
+        for (int part = 0; part < parts; part++)
+            for (const uint32_t n : bins[(size_t)part * bands + band]) {
+                const Setup& t = tris[n];
+                const SV &A = sv[t.a], &B = sv[t.b], &C = sv[t.c];
+                for (int y = std::max(y0, t.y0); y <= std::min(y1, t.y1); y++) {
+                    if (!span(t, y, xa, xb)) continue;
+                    const float dx = (float)xa + 0.5f - t.ax, dy = (float)y + 0.5f - t.ay;
+                    const Lin d(t, dx * t.bx + dy * t.by, dx * t.cx + dy * t.cy, A.dz, B.dz, C.dz);
+                    float* __restrict z = &depth[(size_t)(y - y0) * W + xa];
+                    uint32_t* __restrict id = &front[(size_t)(y - y0) * W + xa];
+                    for (int i = 0, e = xb - xa; i <= e; i++) {
+                        const float k = d.at(i);
+                        const bool nearer = k > z[i];
+                        z[i] = nearer ? k : z[i];
+                        id[i] = nearer ? n : id[i];
                     }
                 }
             }
-        }
-    };
-    for (const Prim& p : m.prims) {
-        const Mat& mt = m.mats[std::min((size_t)p.mat, m.mats.size() - 1)];
-        if (mt.hidden) continue;
-        for (size_t i = 0; i + 2 < p.idx.size(); i += 3) {
-            if (mt.blend || mt.fade) {
-                blended.push_back({p.idx[i], p.idx[i + 1], p.idx[i + 2], p.mat, std::max({vz[p.idx[i]], vz[p.idx[i + 1]], vz[p.idx[i + 2]]})});
-                continue;
+        for (int y = y0; y <= y1; y++) {   // runs of pixels of one triangle
+            const uint32_t* id = &front[(size_t)(y - y0) * W];
+            for (int x = 0; x < W;) {
+                const uint32_t n = id[x];
+                int e = x + 1;
+                while (e < W && id[e] == n) e++;
+                if (n != NONE) fill(m, sv, tris[n], y, x, e - 1, &col[(size_t)y * W], uvb ? &(*uvb)[(size_t)y * W * 2] : nullptr, nullptr);
+                x = e;
             }
-            draw(p.idx[i], p.idx[i + 1], p.idx[i + 2], mt, false);
         }
-    }
-    // see-through parts last, far to near, over the depth of the solid ones
-    std::sort(blended.begin(), blended.end(), [](const Tri& a, const Tri& b) { return a.z > b.z; });
-    for (const Tri& t : blended) draw(t.a, t.b, t.c, m.mats[t.mat], true);
+        for (const uint32_t n : glass_bins[band])
+            for (int y = std::max(y0, tris[n].y0); y <= std::min(y1, tris[n].y1); y++)
+                if (span(tris[n], y, xa, xb)) fill(m, sv, tris[n], y, xa, xb, &col[(size_t)y * W], nullptr, &depth[(size_t)(y - y0) * W]);
+    });
+}
+
+void halve(const std::vector<uint32_t>& big, int W, int H, std::vector<uint32_t>& out) {
+    out.resize((size_t)W * H);
+    const int BH = 32;
+    pool().run((H + BH - 1) / BH, [&](int band) {
+        const uint32_t m = 0x00ff00ffu, half = 0x00020002u;
+        for (int y = band * BH; y < std::min(H, (band + 1) * BH); y++) {
+            const uint32_t *p = &big[(size_t)(2 * y) * 2 * W], *q = p + 2 * W;
+            uint32_t* __restrict o = &out[(size_t)y * W];
+            for (int x = 0; x < W; x++) {
+                const uint32_t a = p[2 * x], b = p[2 * x + 1], c = q[2 * x], d = q[2 * x + 1];
+                const uint32_t lo = ((a & m) + (b & m) + (c & m) + (d & m) + half) >> 2 & m;
+                const uint32_t hi = ((a >> 8 & m) + (b >> 8 & m) + (c >> 8 & m) + (d >> 8 & m) + half) >> 2 & m;
+                o[x] = lo | hi << 8 | 0xff000000u;
+            }
+        }
+    });
+}
+
+void upload(SDL_Texture* t, const std::vector<uint32_t>& px, int W, int H) {
+    const SDL_Rect r{0, 0, W, H};
+    void* to = nullptr;
+    int pitch = 0;
+    if (!t || !SDL_LockTexture(t, &r, &to, &pitch)) return;
+    const int BH = 64;
+    pool().run((H + BH - 1) / BH, [&](int band) {
+        for (int y = band * BH; y < std::min(H, (band + 1) * BH); y++) memcpy((char*)to + (size_t)y * pitch, &px[(size_t)y * W], (size_t)W * 4);
+    });
+    SDL_UnlockTexture(t);
 }
 }  // namespace m3d
 
 namespace {
-
+// the view in W x H pixels: while it moves, in fewer pixels when a frame takes too long; at rest twice as fine
 void update_texture(int W, int H) {
     View& v = g_mv;
-    const int s = v.fine ? 2 : 1;
-    Camera cam;
-    cam.yaw = v.yaw, cam.pitch = v.pitch, cam.dist = v.dist;
-    memcpy(cam.tgt, v.tgt, sizeof(cam.tgt));
-    render(v.model, cam, W * s, H * s, s == 1 ? v.color : v.big, v.depth);
-    if (s == 2) {   // 2x2 box down to the shown size
-        v.color.resize((size_t)W * H);
-        for (int y = 0; y < H; y++)
-            for (int x = 0; x < W; x++) {
-                const uint32_t* p = &v.big[(size_t)(2 * y) * 2 * W + 2 * x];
-                const uint32_t a = p[0], b = p[1], c = p[2 * W], d = p[2 * W + 1];
-                uint32_t o = 0xff000000u;
-                for (int k = 0; k < 24; k += 8) o |= (((a >> k & 255) + (b >> k & 255) + (c >> k & 255) + (d >> k & 255) + 2) >> 2) << k;
-                v.color[(size_t)y * W + x] = o;
-            }
-    }
     if (!v.tex || v.tw != W || v.th != H) {
         if (v.tex) SDL_DestroyTexture(v.tex);
         v.tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, W, H);
         v.tw = W, v.th = H;
     }
-    if (v.tex) SDL_UpdateTexture(v.tex, nullptr, v.color.data(), W * 4);
+    Camera cam;
+    cam.yaw = v.yaw, cam.pitch = v.pitch, cam.dist = v.dist;
+    memcpy(cam.tgt, v.tgt, sizeof(cam.tgt));
+    if (v.fine) {
+        render(v.model, cam, W * 2, H * 2, v.big);
+        halve(v.big, W, H, v.color);
+        v.rw = W, v.rh = H;
+        upload(v.tex, v.color, W, H);
+        return;
+    }
+    v.rw = std::max(16, (int)(W * v.scale)), v.rh = std::max(16, (int)(H * v.scale));
+    const Uint64 t0 = SDL_GetTicksNS();
+    render(v.model, cam, v.rw, v.rh, v.color);
+    upload(v.tex, v.color, v.rw, v.rh);
+    const float ms = (float)(SDL_GetTicksNS() - t0) / 1e6f;
+    if (ms > 13 || (ms < 7 && v.scale < 1)) v.scale = std::clamp(v.scale * std::clamp(std::sqrt(10 / ms), 0.7f, 1.2f), 0.35f, 1.0f);
 }
 }  // namespace
 
 // ---------------------------------------------------------------- opening
-// the race tyres of a team: WHEELS/model/Wheels (lod0, the four wheels where every 2006 car's wheel hooks are) with
+// the race tyres of a team: WHEELS/model/Wheels (one detail level, the four wheels where every 2006 car's wheel hooks are) with
 // the team's rim, sidewall (Blur0) and dry tread in place of the defaults; sub: what they show
-Part tyre_part(const std::string& id, std::string* sub) {
+Part tyre_part(const std::string& id, int level, std::string* sub) {
     const std::string s = pack_path("WHEELS/model/Wheels");
     Part part{s + ".glb", s + ".obj", {}};
     // the team's rim, sidewall and tread (the rims page's data)
@@ -845,14 +1197,16 @@ Part tyre_part(const std::string& id, std::string* sub) {
         if (m.find("tred") != std::string::npos || m.find("tread") != std::string::npos) return ptr;
         return std::string();
     };
-    // the close wheels only (lod0)
-    part.rules.skip = [](const std::string& path) {
-        return path.find("lod1") != std::string::npos || path.find("lod2") != std::string::npos || path.find("shadowcaster") != std::string::npos;
+    part.rules.skip = [level](const std::string& path) {
+        for (int l = LOD0; l <= LOD2; l++)
+            if (l != level && path.find("lod" + std::to_string(l)) != std::string::npos) return true;
+        return path.find("shadowcaster") != std::string::npos;
     };
     return part;
 }
 
 // the cache made by the backend (seconds, once); the viewer, when still open on a car, gets the driver then
+void choose_parts();
 void request_driver_model() {
     if (g_driver_requested) {
         g_mv.drv_state = "Making the driver model from the game files (once)...";
@@ -874,17 +1228,43 @@ void request_driver_model() {
             return;
         }
         if (!v.on || v.kind != Model3D::CAR) return;
-        std::vector<Part> d = driver_parts(v.id);
-        v.drv_state = d.empty() ? "No driver model for this car" : "";
-        v.parts.insert(v.parts.end(), d.begin(), d.end());
-        const float yaw = v.yaw, pitch = v.pitch, dist = v.dist, t[3] = {v.tgt[0], v.tgt[1], v.tgt[2]};
+        v.drv_state = driver_parts(v.id).empty() ? "No driver model for this car" : "";
+        choose_parts();
         load_model();
-        v.yaw = yaw, v.pitch = pitch, v.dist = dist;
-        memcpy(v.tgt, t, sizeof(t));
     });
 }
 
-void open_model(Model3D kind, const std::string& id) {
+// the files of the car or the tyres at the level shown
+void choose_parts() {
+    View& v = g_mv;
+    if (v.kind == Model3D::TYRES) {
+        v.parts = {tyre_part(v.id, v.level, &v.sub)};
+        return;
+    }
+    const std::string stem_path = pack_path("CARS/" + v.id + "/model/" + v.id);
+    auto car = [&](const std::string& level) { return Part{stem_path + level + ".glb", stem_path + level + ".obj", {}}; };
+    v.parts = {car(v.level == LOD1 ? "_lod1" : v.level == LOD2 ? "_lod2" : v.level == DAMAGE ? "_damage" : "")};
+    if (v.level == DAMAGE) {   // the rest of the close-up car around the pieces
+        v.parts.push_back(car(""));
+        v.parts.back().rules.skip = [](const std::string& path) { return !breaking_part(path).empty(); };
+    }
+    // a race car: its race tyres for reference (the classic cars' wheels are part of their own model)
+    if (v.levels) {
+        std::string tyres;
+        Part t = tyre_part(v.id, v.level == DAMAGE ? LOD0 : v.level, &tyres);
+        if (!newest(t).empty()) {
+            v.parts.push_back(t);
+            v.sub = "With the race tyres (WHEELS/model, for reference)   ·   " + tyres;
+        }
+    }
+    // the driver in his seat, placed by the team's driver position (the panel on the left edits it)
+    if (A.season.driver_pos_game.get(v.id)) {
+        std::vector<Part> d = driver_parts(v.id);
+        v.parts.insert(v.parts.end(), d.begin(), d.end());
+    }
+}
+
+void open_model(Model3D kind, const std::string& id, int level) {
     View& v = g_mv;
     v = View{};
     v.on = true;
@@ -893,21 +1273,11 @@ void open_model(Model3D kind, const std::string& id) {
     if (kind == Model3D::CAR) {
         const Json* t = find_row("teams", id);
         v.title = (t ? team_name(*t) : id) + "   ·   car";
-        const std::string stem_path = pack_path("CARS/" + id + "/model/" + id);
-        v.parts = {{stem_path + ".glb", stem_path + ".obj", {}}};
-        // a race car: its race tyres for reference (the classic cars' wheels are part of their own model)
         const auto& race = A.season.race_teams;
-        if (std::find(race.begin(), race.end(), id) != race.end() && !newest(tyre_part(id, nullptr)).empty()) {
-            std::string tyres;
-            v.parts.push_back(tyre_part(id, &tyres));
-            v.sub = "With the race tyres (WHEELS/model, for reference)   ·   " + tyres;
-        }
-        // the driver in his seat, placed by the team's driver position (the panel on the left edits it)
-        if (A.season.driver_pos_game.get(id)) {
-            std::vector<Part> d = driver_parts(id);
-            if (d.empty()) request_driver_model();
-            v.parts.insert(v.parts.end(), d.begin(), d.end());
-        }
+        v.levels = std::find(race.begin(), race.end(), id) != race.end();   // (the classic cars have one model)
+        v.level = v.levels ? std::clamp(level, 0, LEVELS - 1) : LOD0;
+        choose_parts();
+        if (A.season.driver_pos_game.get(id) && driver_parts(id).empty()) request_driver_model();
     } else if (kind == Model3D::HELMET) {
         const Json* d = find_row("drivers", id);
         v.title = (d ? d->str("display_name", id) : id) + "   ·   helmet";
@@ -929,12 +1299,51 @@ void open_model(Model3D kind, const std::string& id) {
     } else {
         const Json* t = find_row("teams", id);
         v.title = (t ? team_name(*t) : id) + "   ·   tyres";
-        v.parts = {tyre_part(id, &v.sub)};
+        v.levels = true;
+        v.level = std::clamp(level, (int)LOD0, (int)LOD2);
+        choose_parts();
     }
     load_model();
+}
+// F1CE_CM_3D_BENCH=<file> (tests): the open model loaded, and drawn from 48 sides at 1080p and 4K, and smooth; the
+// times go to the file
+void bench() {
+    static bool done = false;
+    const char* out = SDL_getenv("F1CE_CM_3D_BENCH");
+    if (!out || done || !g_mv.loaded) return;
+    done = true;
+    std::string t;
+    for (const char* what : {"load", "load again, pictures kept"}) {
+        if (!strchr(what, ',')) {
+            for (const std::string& f : g_mv.watched) images::forget(f);
+            g_texs.clear();
+        }
+        const Uint64 t0 = SDL_GetTicksNS();
+        load_model();
+        t += std::string(what) + ": " + std::to_string((SDL_GetTicksNS() - t0) / 1000000) + " ms\n";
+    }
+    for (const auto& [W, H, s] : {std::array{1920, 940, 1}, std::array{3840, 2000, 1}, std::array{3840, 2000, 2}}) {
+        std::vector<double> ms;
+        for (int i = 0; i < (s == 2 ? 6 : 48); i++) {
+            g_mv.yaw = 0.65f + i * 0.13f;
+            g_mv.fine = s == 2;
+            g_mv.scale = 1;
+            const Uint64 t0 = SDL_GetTicksNS();
+            update_texture(W, H);
+            ms.push_back((SDL_GetTicksNS() - t0) / 1e6);
+        }
+        std::sort(ms.begin(), ms.end());
+        char l[160];
+        snprintf(l, sizeof(l), "%dx%d x%d: median %.1f ms, max %.1f ms, %zu triangles, %zu vertices\n", W, H, s, ms[ms.size() / 2], ms.back(),
+                 g_mv.model.tris, g_mv.model.v.size());
+        t += l;
+    }
+    write_file(out, t);
+    g_mv.fine = false;
     reset_camera();
 }
 bool model_viewer_open() { return g_mv.on; }
+bool model_viewer_settling() { return g_mv.on && g_mv.loaded && g_mv.error.empty() && !g_mv.fine; }
 
 bool m3d::load_glb(const std::string& path, const Rules& rules, Model& m, std::string& err) {
     Glb g;
@@ -946,16 +1355,17 @@ bool m3d::load_glb(const std::string& path, const Rules& rules, Model& m, std::s
         err = "no meshes";
         return false;
     }
+    if (!g_mv.on) g_texs.clear();   // (the model holds its own)
     return true;
 }
 
 // ---------------------------------------------------------------- the overlay
 // the driver position panel (a car with a driverposition node): the same values as the team page's "Driver in the
 // car" fields (DATABASE/driver_positions.json), the driver moved as they change
-void driver_panel(float x, float y) {
+float driver_panel(float x, float y) {   // the y it ends at
     View& v = g_mv;
     const Json* game = A.season.driver_pos_game.get(v.id);
-    if (!game) return;
+    if (!game) return y;
     ImGui::SetCursorScreenPos(ImVec2(x, y));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(20, 20, 20, 225));
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(230, 230, 230, 255));
@@ -1012,8 +1422,78 @@ void driver_panel(float x, float y) {
         if (edited || view) place_driver();
     }
     ImGui::EndChild();
+    y = ImGui::GetItemRectMax().y;
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(2);
+    return y;
+}
+
+// what of the crash damage is shown
+void damage_panel(float x, float y) {
+    View& v = g_mv;
+    ImGui::SetCursorScreenPos(ImVec2(x, y));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(20, 20, 20, 225));
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(230, 230, 230, 255));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * S, 12 * S));
+    ImGui::BeginChild("dmgpanel", ImVec2(320 * S, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float w = ImGui::GetContentRegionAvail().x;
+    text(dl, F.black, 17, ImGui::GetCursorScreenPos(), WHITE, "CRASH DAMAGE");
+    ImGui::Dummy(ImVec2(0, 26 * S));
+    bool edited = ImGui::Checkbox("Car", &v.show_car);
+    ImGui::SameLine(0, 20 * S);
+    edited |= ImGui::Checkbox("Broken nose", &v.show_stump);
+    ImGui::SameLine(0, 20 * S);
+    edited |= ImGui::Checkbox("Debris", &v.show_debris);
+    ImGui::Dummy(ImVec2(0, 4 * S));
+    float percent = v.apart * 100;
+    ImGui::SetNextItemWidth(w * 0.5f);
+    if (ImGui::SliderFloat("Pieces apart", &percent, 0, 100, "%.0f %%", ImGuiSliderFlags_AlwaysClamp)) v.apart = percent / 100, edited = true;
+    const char* help = "The front wing, nose and rear wing fly off as the debris; the broken nose stays on the car. The suspension's pieces "
+                       "are the game's own, not shown here.";
+    ImGui::Dummy(ImVec2(0, 4 * S));
+    const ImVec2 q = ImGui::GetCursorScreenPos();
+    text(dl, F.medium, 12, q, IM_COL32(170, 170, 170, 255), help, w);
+    ImGui::Dummy(ImVec2(w, text_h(F.medium, 12, help, w)));
+    if (edited) place_pieces();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+}
+
+// the detail levels, at the top right of the view; under them the file shown and its triangles
+void level_tabs(float right, float y) {
+    View& v = g_mv;
+    static const char* names[LEVELS] = {"Close-up", "LOD 1", "LOD 2", "Damage"};
+    static const char* tips[LEVELS] = {"The model seen from near (lod0)   [1]", "The model seen from further away   [2]",
+                                       "The model seen from far away   [3]", "The pieces the car breaks into in a crash   [4]"};
+    const int n = v.kind == Model3D::CAR ? LEVELS : DAMAGE;
+    float x = right - 24 * S;
+    int pick = -1;
+    for (int l = n - 1; l >= 0; l--) {
+        const float w = text_w(F.xbold, 14, names[l]) + 44 * S;
+        x -= w;
+        ImGui::SetCursorScreenPos(ImVec2(x, y));
+        if (button(("lv" + std::to_string(l)).c_str(), names[l], l == v.level ? Btn::PRIMARY : Btn::DARK, w, nullptr, true, tips[l])) pick = l;
+        x -= 6 * S;
+        if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_1 + l), false)) pick = l;
+    }
+    if (v.error.empty()) {
+        std::string t = file_name(v.file) + "   ·   " + std::to_string(v.tris[v.level]) + " triangles";
+        if (v.level != LOD0 && v.level != DAMAGE && v.tris[LOD0]) {
+            char p[48];
+            snprintf(p, sizeof(p), " (%.0f%% of the close-up)", 100.0 * v.tris[v.level] / v.tris[LOD0]);
+            t += p;
+        }
+        text(ImGui::GetWindowDrawList(), F.medium, 13, ImVec2(right - 24 * S - text_w(F.medium, 13, t), y + 48 * S),
+             dark_theme() ? IM_COL32(190, 190, 190, 255) : IM_COL32(70, 70, 70, 255), t);
+    }
+    if (pick >= 0 && pick != v.level) {
+        v.level = pick;
+        choose_parts();
+        load_model();   // (the camera stays)
+    }
 }
 
 void model_viewer() {
@@ -1026,13 +1506,10 @@ void model_viewer() {
         v.checked = SDL_GetTicks();
         bool changed = false;
         for (size_t i = 0; i < v.watched.size(); i++) changed |= mtime(v.watched[i]) != v.stamps[i];
-        for (const Part& p : v.parts) changed |= !v.error.empty() && !newest(p).empty();   // (exported meanwhile)
+        for (const Part& p : v.parts) changed |= p.missing && !newest(p).empty();   // (exported meanwhile)
         if (changed) {
-            const float yaw = v.yaw, pitch = v.pitch, dist = v.dist, t[3] = {v.tgt[0], v.tgt[1], v.tgt[2]};
             for (const std::string& f : v.watched) images::forget(f);
             load_model();
-            v.yaw = yaw, v.pitch = pitch, v.dist = dist;
-            memcpy(v.tgt, t, sizeof(t));
             log(v.title + ": reloaded (a file changed)");
         }
     }
@@ -1048,6 +1525,7 @@ void model_viewer() {
     const ImVec2 a0(0, top), a1(ds.x, ds.y - bottom);
     const int W = std::max(16, (int)(a1.x - a0.x)), H = std::max(16, (int)(a1.y - a0.y));
     ImGui::SetCursorScreenPos(a0);
+    ImGui::SetNextItemAllowOverlap();   // (the tabs are over it)
     ImGui::InvisibleButton("canvas", ImVec2((float)W, (float)H), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
                                                                      ImGuiButtonFlags_MouseButtonMiddle);
     const bool hv = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
@@ -1074,24 +1552,32 @@ void model_viewer() {
     if (v.loaded && v.error.empty() && (v.dirty || v.tw != W || v.th != H)) {
         update_texture(W, H);
         v.dirty = false;
-    } else if (v.loaded && v.error.empty() && !v.fine && !active && SDL_GetTicks() - v.moved > 250) {
+    } else if (v.loaded && v.error.empty() && !v.fine && SDL_GetTicks() - v.moved > 250) {
         v.fine = true;   // the view rests: the smooth version
         update_texture(W, H);
     }
-    if (v.tex && v.error.empty()) dl->AddImage(tex(v.tex), a0, ImVec2(a0.x + W, a0.y + H));
+    if (v.tex && v.error.empty())
+        dl->AddImage(tex(v.tex), a0, ImVec2(a0.x + W, a0.y + H), ImVec2(0, 0), ImVec2(v.rw == W ? 1.0f : (v.rw - 0.5f) / W, v.rh == H ? 1.0f : (v.rh - 0.5f) / H));
     if (!v.error.empty()) {
         const std::string t = upper(v.error);
         text(dl, F.black, 18, ImVec2((ds.x - text_w(F.black, 18, t)) / 2, ds.y / 2 - 40 * S), IM_COL32(220, 220, 220, 255), t);
-        const char* hint = "Export the 3D models first (the button next to 3D view), or Build-ready files from Blender.";
+        const char* hint = v.level == DAMAGE ? "The car breaks into the game's own pieces. Generate LODs on the team page makes this car's from its edited close-up model."
+                           : v.level != LOD0 ? "Generate LODs on the team page makes it from the edited close-up model."
+                                             : "Export the 3D models first (the button next to 3D view), or Build-ready files from Blender.";
         text(dl, F.medium, 14, ImVec2((ds.x - text_w(F.medium, 14, hint)) / 2, ds.y / 2 - 8 * S), IM_COL32(170, 170, 170, 255), hint);
     }
-    if (v.kind == Model3D::CAR && v.error.empty()) driver_panel(16 * S, top + 12 * S);
+    if (v.kind == Model3D::CAR && v.error.empty()) {
+        const float y = driver_panel(16 * S, top + 12 * S);
+        if (v.level == DAMAGE) damage_panel(16 * S, y + 12 * S);
+    }
+    if (v.levels) level_tabs(ds.x, top + 12 * S);
+    bench();
     // top: title, files, buttons
     carbon(dl, ImVec2(0, 0), ImVec2(ds.x, top - 8 * S), 1);
     chrome(dl, 0, ds.x, top - 8 * S, true);
     text(dl, F.black, 22, ImVec2(24 * S, 8 * S), WHITE, upper(v.title));
     char info[96] = "";
-    if (v.loaded && v.error.empty()) snprintf(info, sizeof(info), "   ·   %zu triangles", v.model.tris);
+    if (v.loaded && v.error.empty() && !v.levels) snprintf(info, sizeof(info), "   ·   %zu triangles", v.model.tris);
     std::string line = (v.sub.empty() ? (v.parts.empty() ? std::string() : pack_rel(newest(v.parts[0]))) : v.sub) + info;
     text(dl, F.medium, 13, ImVec2(24 * S, 34 * S), IM_COL32(180, 180, 180, 255), line);
     float bx = ds.x - 24 * S;
@@ -1113,6 +1599,7 @@ void model_viewer() {
     ImGui::PopStyleVar();
     if (!v.on) {   // closed: free the picture and the model
         if (v.tex) SDL_DestroyTexture(v.tex);
+        g_texs.clear();
         v = View{};
     }
 }

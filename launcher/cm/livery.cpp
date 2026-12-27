@@ -725,7 +725,7 @@ struct View {
     SDL_Texture* tex = nullptr;
     int tw = 0, th = 0;
     std::vector<uint32_t> color, big;
-    std::vector<float> depth, uv;
+    std::vector<float> uv;
     int uvw = 0, uvs = 1;              // the uv buffer's width and its scale over the view
     bool dirty = true, fine = false;
     Uint64 moved = 0;
@@ -769,25 +769,15 @@ void recompose(bool fast) {
 void render_view(int W, int H) {
     View& v = g_v;
     const int s = v.fine ? 2 : 1;
-    render(g_geo.model, v.cam, W * s, H * s, s == 1 ? v.color : v.big, v.depth, &v.uv);
+    render(g_geo.model, v.cam, W * s, H * s, s == 1 ? v.color : v.big, &v.uv);
     v.uvw = W * s, v.uvs = s;
-    if (s == 2) {
-        v.color.resize((size_t)W * H);
-        for (int y = 0; y < H; y++)
-            for (int x = 0; x < W; x++) {
-                const uint32_t* p = &v.big[(size_t)(2 * y) * 2 * W + 2 * x];
-                const uint32_t a = p[0], b = p[1], c = p[2 * W], d = p[2 * W + 1];
-                uint32_t o = 0xff000000u;
-                for (int k = 0; k < 24; k += 8) o |= (((a >> k & 255) + (b >> k & 255) + (c >> k & 255) + (d >> k & 255) + 2) >> 2) << k;
-                v.color[(size_t)y * W + x] = o;
-            }
-    }
+    if (s == 2) halve(v.big, W, H, v.color);
     if (!v.tex || v.tw != W || v.th != H) {
         if (v.tex) SDL_DestroyTexture(v.tex);
         v.tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, W, H);
         v.tw = W, v.th = H;
     }
-    if (v.tex) SDL_UpdateTexture(v.tex, nullptr, v.color.data(), W * 4);
+    upload(v.tex, v.color, W, H);
 }
 
 // ---------------------------------------------------------------- editing
