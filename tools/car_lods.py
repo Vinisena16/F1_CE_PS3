@@ -1,6 +1,7 @@
 """Low-detail (LOD) versions of a car model made from its close-up one (season_pack.py genlods, the Content Manager's
 "Generate LODs" button): lod1 = every part decimated to 30 % of its triangles, lod2 = lod1 decimated to 30 % again;
-parts and new materials named <name>_LOD, the new materials' pictures at a quarter of the width and height.
+parts and new materials named <name>_LOD, the new materials' pictures at a quarter of the width and height. With them
+goes <team>_damage: the pieces the car breaks into, cut from the same parts (car_damage.py).
 
 The decimation is the usual quadric error edge collapse (Garland & Heckbert 1997; what Blender's Decimate > Collapse is
 built on), written for this tool: Blender is not needed. Besides the shape it keeps the pictures in place: a vertex on
@@ -561,13 +562,14 @@ def _game_objects(scene, folder):
 
 
 def generate(source, stem, scene, livery, keep_missing, setup, progress=lambda i, n, what: None, log=print):
-    """Makes <stem>_lod1 and <stem>_lod2 (paths without extension) from the close-up model file source, in its format
-    (.obj with .mtl, or .glb). scene: the car's race model in the game (sg.SceneGraph): the materials it has keep
+    """Makes <stem>_lod1, <stem>_lod2 and <stem>_damage (paths without extension) from the close-up model file
+    source, in its format (.obj with .mtl, or .glb). scene: the car's race model in the game (sg.SceneGraph): the materials it has keep
     their names, they are the game's (its pictures, the driver number swaps); keep_missing: the close-up parts the
     file lacks stay the game's (pack.ini remove_deleted_parts=0), so the LODs get them too. livery: the folder of the
     small pictures. setup(paths): called before the files are written (the caller puts older ones away). Returns the
     paths written. ValueError: the model cannot be used, with the reason."""
     import tempfile
+    import car_damage
     glb = source.suffix.lower() == '.glb'
     folder = source.parent
     own = {sg.safe(m.name): m for m in scene.materials}
@@ -605,7 +607,9 @@ def generate(source, stem, scene, livery, keep_missing, setup, progress=lambda i
     materials = {m: m + SUFFIX for m in used if sg.safe(m) not in own and m in defs}
     names = lod_names(objects)
     ext = '.glb' if glb else '.obj'
-    outs = [stem.with_name(f'{stem.name}_lod{n}{ext}') for n in (1, 2)]
+    outs = [stem.with_name(f'{stem.name}_{level}{ext}') for level in ('lod1', 'lod2', 'damage')]
+    # (the import keeps the v of the car's own materials given an upright picture: sg.import_obj)
+    flipped = set() if glb else {sg.safe(m) for m, d in defs.items() if sg.safe(m) in own and d.get('ref_upright')}
 
     jobs = {}           # key -> small_png job
     if glb:
@@ -628,7 +632,7 @@ def generate(source, stem, scene, livery, keep_missing, setup, progress=lambda i
                     dst = f'{base}{SUFFIX}{end}.png' if end is not None else f'{f.stem}{SUFFIX}.png'
                     jobs[(m, kind)] = (f, livery / dst)
     mtls = [] if glb else [o.with_suffix('.mtl') for o in outs]
-    steps = len(objects) + len(jobs) + 1
+    steps = len(objects) + len(jobs) + len(car_damage.PARTS) + 1
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ProcessPoolExecutor() as pool:
         if glb:
             for i in wanted:
@@ -642,8 +646,9 @@ def generate(source, stem, scene, livery, keep_missing, setup, progress=lambda i
                     jobs[i] = (raw, Path(tmp) / f'{i}.png')
                 else:
                     log(f'picture {img.get("name", i)}: not a PNG, kept at its size')
-            steps = len(objects) + len(jobs) + 1
+            steps = len(objects) + len(jobs) + len(car_damage.PARTS) + 1
         setup([o for o in outs + mtls] + [d for _, d in jobs.values() if not glb])
+        damage = {pool.submit(car_damage.make, scene.data, objects, flipped, (part,)): part for part in car_damage.PARTS}
         # the biggest parts first, so no core is left waiting for one started last
         order = sorted(objects, key=lambda n: -len(objects[n][4]))
         parts = {pool.submit(lod_steps, objects[n]): n for n in order}
@@ -651,28 +656,42 @@ def generate(source, stem, scene, livery, keep_missing, setup, progress=lambda i
         for key, job in jobs.items():
             by_dst.setdefault(str(job[1]).lower(), (job, []))[1].append(key)
         pics = {pool.submit(small_png, job): keys for job, keys in by_dst.values()}
-        lods, small = {}, {}
-        for i, done in enumerate(concurrent.futures.as_completed([*parts, *pics])):
-            if done in parts:
+        lods, small, broken = {}, {}, {}
+        for i, done in enumerate(concurrent.futures.as_completed([*parts, *pics, *damage])):
+            if done in damage:
+                broken[damage[done]] = done.result()
+            elif done in parts:
                 lods[parts[done]] = done.result()
             else:
                 for key in pics[done]:
                     small[key] = done.result()
-            progress(min(i + 1, steps), steps, 'making the LODs')
+            progress(min(i + 1, steps), steps, 'making the LODs and the damage')
     for key, (_, w, h, nw, nh) in small.items():
         log(f'  {Path(jobs[key][1]).name if not glb else doc["images"][key].get("name", key)}: {w}x{h} -> {nw}x{nh}')
+    pieces = {name: obj for part in car_damage.PARTS for name, obj in broken[part][0].items()}
+    if pieces:
+        names.update({name: name for name in pieces})
+    else:
+        outs.pop()
+        del mtls[2:]
     for n, out in enumerate(outs):
-        level = {name: lods[name][n] for name in objects}
+        level = {name: lods[name][n] for name in objects} if n < 2 else pieces
+        # the damage is seen from close up, next to the close-up car: its materials, which are in memory already
+        renamed = materials if n < 2 else {}
         if glb:
-            write_glb(out, level, names, materials, (doc, buffers, folder), {i: s[0] for i, s in small.items()})
+            write_glb(out, level, names, renamed, (doc, buffers, folder),
+                      {i: s[0] for i, s in small.items()} if renamed else {})
         else:
-            write_obj(out, level, names, mtls[n].name, materials)
+            write_obj(out, level, names, mtls[n].name, renamed)
             source_mtl = '\n'.join((folder / lib).read_text(encoding='utf-8', errors='replace')
                                    for lib in re.findall(r'^mtllib\s+(.+?)\s*$', text, re.M) if (folder / lib).exists())
             up = Path('..') / livery.name if livery.parent == folder.parent else livery
-            write_mtl(mtls[n], source_mtl, materials,
+            write_mtl(mtls[n], source_mtl, renamed,
                       {key: (up / Path(jobs[key][1]).name).as_posix() for key in jobs})
-        log(f'{out.name}: {len(level)} parts, {_count(objects)} -> {_count(level)} triangles')
+        log(f'{out.name}: {len(level)} parts, ' + (f'{_count(objects)} -> ' if n < 2 else '') + f'{_count(level)} triangles')
+    for part in car_damage.PARTS:
+        for line in broken[part][1]:
+            log(f'  {line}')
     kept = sorted(used - set(materials))
     log(f'new materials: {", ".join(sorted(materials.values())) or "none"}' +
         (f'; the game\'s own keep their names: {", ".join(kept)}' if kept else ''))

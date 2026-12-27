@@ -2161,12 +2161,40 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
         taken.add(cand)
         return cand
 
-    def geometry(m, world, sub, flip, near=None, fill=None):
+    shades = {}
+
+    def shade(path, material):
+        """(_Nearest, occlusions) of the close-up part a damage part (carparts.damage...) is broken from, of its
+        meshes with that material: a piece is shaded as the whole part next to it, not as the original's piece was.
+        None for the other parts and materials."""
+        names = path.split('.')
+        part = next((p for p in ('nose', 'fwing', 'rwing') for n in names[2:] if n.startswith(p)), None)
+        if names[:2] != ['carparts', 'damage'] or part is None:
+            return None
+        key = part, safe(material)
+        if key not in shades:
+            pos, uv, nrm, occ = [], [], [], []
+            for node, w, _, npath in sg.walk():
+                a = node.mesh.attrs if node.mesh else {}
+                if 'lod0' in npath and part in npath and safe(node.mesh.material if node.mesh else '') == key[1] and \
+                        node.mesh.ntris > 2 and all(a.get(k) for k in ('position', 'uv0', 'normal', 'occlusion')):
+                    pos += [xform(p, w) for p in a['position']]
+                    nrm += [_norm(xform_dir(n, w)) for n in a['normal']]
+                    uv += a['uv0']
+                    occ += a['occlusion']
+            shades[key] = (_Nearest(pos, uv, nrm), occ) if pos else None
+        return shades[key]
+
+    def geometry(m, world, sub, flip, near=None, fill=None, lit=None):
         pos_w, uv0, uv1, nrm_w, faces = sub
         if flip:
             faces = [(a, c, b) for a, b, c in faces]
         attrs, tris = geometry_from_verts(m, world, pos_w, uv0, uv1, nrm_w, faces, near, fill)
         unchanged = attrs.pop('_unchanged')
+        if lit and 'occlusion' in attrs:
+            find, occ = lit[0].find, lit[1]
+            attrs['occlusion'] = [occ[find(p, uv0[i], nrm_w[i] if nrm_w else None)] for i, p in enumerate(pos_w)]
+            unchanged = False
         batches = [(encode_streams(m, attrs, vids), local) for vids, local in split_batches(m, tris)]
         image = build_image(m.image, batches)
         new = Mesh(m.material, m.header, m.bounds, image)       # must decode
@@ -2200,7 +2228,8 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             if k == main:
                 continue
             t = templates[k]
-            image, bounds, ntris, _, what = geometry(t.mesh, world, _subset(obj, ids), flip, near, new_fill(sg, t))
+            image, bounds, ntris, _, what = geometry(t.mesh, world, _subset(obj, ids), flip, near, new_fill(sg, t),
+                                                     shade(path_of.get(id(owner), ''), mat_name[k]))
             sub = child_name(owner, owner.name, sub=True)
             out.append(node_bytes(sub, t, image, bounds, ntris, material=mat_name[k]))
             log(f'{name}: new part {sub} ({mat_name[k]}), {what}')
@@ -2235,13 +2264,14 @@ def import_meshes(data: bytes, objects, log=print, ref: bytes = None, only=None,
             flip = unmirror and det3(world) < 0
             if main == own:
                 tmpl = node
-                image, bounds, ntris, unchanged, what = geometry(m, world, _subset(obj, groups[own]), flip)
+                image, bounds, ntris, unchanged, what = geometry(m, world, _subset(obj, groups[own]), flip,
+                                                                 lit=shade(path, m.material))
                 if unchanged and len(groups) == 1:
                     continue        # unchanged (an OBJ written back by Blender is re-indexed, nothing else)
             else:
                 tmpl = templates[main]
                 image, bounds, ntris, _, what = geometry(tmpl.mesh, world, _subset(obj, groups[main]), flip, m,
-                                                         new_fill(sg, tmpl))
+                                                         new_fill(sg, tmpl), shade(path, mat_name[main]))
             hdr_at, bounds_at, size_at, end = node.mesh_at
             drawn = m.material if main == own else mat_name[main]
             edits += [(hdr_at, bounds_at + 24, head(tmpl, bounds, ntris, drawn)),

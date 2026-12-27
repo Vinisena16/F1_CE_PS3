@@ -7,8 +7,8 @@ the runtime overrides (runtime/mods.cpp). The original game files are only read.
   python -I tools/season_pack.py tyremaker <MODS/pack> <name> [--like Bridgestone|Michelin]
   python -I tools/season_pack.py wheelmodels <USRDIR> <MODS/pack>    adds WHEELS/model to a pack made without --models
   python -I tools/season_pack.py carlods <USRDIR> <MODS/pack>        adds the car model files a pack lacks (lod1/lod2)
-  python -I tools/season_pack.py genlods <USRDIR> <MODS/pack> <team> makes a car's _lod1 / _lod2 model files from its
-                                                                     edited close-up one (tools/car_lods.py)
+  python -I tools/season_pack.py genlods <USRDIR> <MODS/pack> <team> makes a car's _lod1 / _lod2 / _damage model files from
+                                                                     its edited close-up one (tools/car_lods.py)
   python -I tools/season_pack.py wheeltextures <USRDIR> <MODS/pack>  adds the classic cars' tyre sidewalls to an older pack
   python -I tools/season_pack.py figures <USRDIR> <MODS/pack> [--models]   adds DRIVERS/<id>/figure (and model) to
                                                                             an older pack
@@ -84,6 +84,10 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     import to layer the decals on the paint. Export from Blender as glTF Binary
                                     over this file: build imports the changed parts, decal UVs included (when both
                                     the .glb and the .obj were edited, the .glb is used)
+  CARS/<team>/model/<team>_damage.*  made by genlods: the pieces the edited car breaks into (the debris of the wings
+                                    and the nose, the broken nose; car_damage.py), named after the game's own; what
+                                    the file lacks of them is empty in the game. Without it a car that crashes
+                                    shows the 2006 one's pieces
   CARS/<team>/model/<team>_lod1.*, _lod2.*  with --models: the low-detail cars (seen from further away), imported
                                     like the close one (lod2 is the furthest); genlods makes them from the edited
                                     close-up model (each part with 30 % of the triangles, then 30 % of those; parts
@@ -203,6 +207,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import audio  # noqa: E402
 import build_cache  # noqa: E402
+import car_damage  # noqa: E402
 import car_lods  # noqa: E402
 import dynamics  # noqa: E402
 import entities  # noqa: E402
@@ -239,6 +244,7 @@ TYRE_MAKERS = {'Bridgestone': 'Default_SideWall_BS', 'Michelin': 'Default_SideWa
 SIDEWALL_LEVELS = 4
 # the race model's detail levels (CarParts.sg branches), each exported to its own model file
 CAR_LODS = ('lod0', 'lod1', 'lod2')
+CAR_LEVELS = (*CAR_LODS, 'damage')      # the branches of a car model that have a file of their own
 # the drivers' front-end figures, found by the abbreviation (entities driver field 6): the driver select garage
 # loads Animations/Frontend/DriverSelect/<abbr>.<ext> (0x236028: model with head, hair, cap, eyes, teeth, overalls
 # and the face morphs; skeleton, body and face animations; <abbr>.wad bundles the same files, the loose .sg is the
@@ -431,7 +437,7 @@ def untracked_models(pack, manifest):
     unedited export changes nothing."""
     out = {}
     for team, model in TEAMS.items():
-        for lod in CAR_LODS:
+        for lod in CAR_LEVELS:
             for ext in ('.glb', '.obj'):
                 out[car_model_stem(team, lod) + ext] = ['offline.wad', f'Models/{model}/CarParts.sg']
     for archive, path in HELMET_MODELS:
@@ -716,9 +722,10 @@ def import_model(job):
             load = functools.partial(reader, base_dir=(pack / rel).parent)
             race, names = models.get((archive, path)) or game.get(archive, path), []
             # a car file can be a simplified model (sg.simple_car_parts): a whole new car of its detail level
-            lod = next(iter(model_scope(rel))) if Path(rel).parts[0] == 'CARS' else None
+            lod = car_level(rel) if Path(rel).parts[0] == 'CARS' else None
             models[archive, path] = load(race, src, log=lambda m: log.append('  ' + m), changed=names,
-                                         remove_missing=model_scope(rel) if remove else None, simple=lod)
+                                         remove_missing=model_scope(rel) if remove or lod == 'damage' else None,
+                                         simple=lod)
             lod0 = {n for n in names if 'lod0' in n.split('.')}
             if path.endswith('/CarParts.sg') and lod0:
                 # the garage model has the same lod0 parts: the same edits, placed by the race model's transforms
@@ -1280,11 +1287,17 @@ def pack_option(pack, section, key, default=''):
     return ini.get(section, key, fallback=default)
 
 
+def car_level(rel):
+    """The branch of the car model a car's model file is about: lod0-2 or damage."""
+    end = Path(rel).stem.rsplit('_', 1)[-1]
+    return end if end in CAR_LEVELS[1:] else 'lod0'
+
+
 def model_scope(rel):
     """The node names a model file was exported with (sg --only), for remove_missing: True = the whole model."""
     p = Path(rel)
     if p.parts[0] == 'CARS':
-        return {p.stem.rsplit('_', 1)[1]} if p.stem.rsplit('_', 1)[-1] in CAR_LODS[1:] else {'lod0'}
+        return car_damage.SCOPE if car_level(rel) == 'damage' else {car_level(rel)}
     for _, _, stem, only in WHEEL_MODELS:
         if rel.rsplit('.', 1)[0] == stem:
             return set(only) if only else True
@@ -1557,8 +1570,8 @@ def cmd_carlods(usrdir, pack):
 
 
 def cmd_genlods(usrdir, pack, team):
-    """Makes a team's lod1 / lod2 model files from its edited close-up one (car_lods.generate): the .glb when it is
-    edited, else the .obj, as build picks them. Files of the same detail levels that this did not write itself (made
+    """Makes a team's lod1 / lod2 / damage model files from its edited close-up one (car_lods.generate): the .glb when
+    it is edited, else the .obj, as build picks them. Files of the same detail levels that this did not write itself (made
     by hand, or edited since) are moved to CARS/<team>/model/old_lods/."""
     pack = Path(pack)
     manifest = json.loads((pack / 'template.json').read_text())
@@ -1578,7 +1591,7 @@ def cmd_genlods(usrdir, pack, team):
     if source is None:
         raise SystemExit(f'{team}: its close-up model is not edited (model/{team}.obj or .glb): the original LODs of '
                          f'the game fit it')
-    print(f'{team}: LODs from {source.name}')
+    print(f'{team}: LODs and damage from {source.name}')
     old = stem.parent / 'old_lods'
 
     def put_away(path):
@@ -1598,7 +1611,7 @@ def cmd_genlods(usrdir, pack, team):
             if edited(path):
                 put_away(path)
         # an edited .glb goes before the .obj in build: one of an earlier LOD would win over the new files
-        for lod in ('lod1', 'lod2'):
+        for lod in CAR_LEVELS[1:]:
             other = stem.with_name(f'{team}_{lod}.glb')
             if source.suffix == '.obj' and edited(other):
                 put_away(other)
@@ -2180,8 +2193,8 @@ def cmd_build(usrdir, pack, only=None):
             continue
         done.add(rel.rsplit('.', 1)[0])
         edited.setdefault((group_of(rel), *info['target']), []).append(rel)
-        print(f'{rel}: ' + ('changed' if info['sha1'] else 'not in template.json (pack made without 3D models): '
-                            'imported'))
+        print(f'{rel}: ' + ('changed' if info['sha1'] else 'not in template.json (made by genlods, or a pack made without '
+                            '3D models): imported'))
     # the pictures are encoded and the models imported side by side in other processes; what did not change since the
     # last build comes from the pack's build cache
     pool = process_pool() if jobs or new_masks or edited else None
