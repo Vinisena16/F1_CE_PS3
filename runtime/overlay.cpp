@@ -1914,8 +1914,9 @@ void tower_mouse(float W, float H) {
 
     const float grip = std::max(14.0f, 14.0f * S);
     const float edge = std::max(6.0f, 6.0f * S);
+    const float edge_in = std::max(2.0f, 2.0f * S);   // thin inside the box: the last row stays clickable
     const bool on_grip = in && mx >= (x1 - grip) && mx <= (x1 + 6.0f) && my >= (y1 - grip) && my <= (y1 + 6.0f);
-    const bool on_bottom = !on_grip && in && mx >= x0 && mx < (x1 - grip) && my >= (y1 - edge) && my <= (y1 + edge);
+    const bool on_bottom = !on_grip && in && mx >= x0 && mx < (x1 - grip) && my >= (y1 - edge_in) && my <= (y1 + edge);
     const bool on_box = in && mx >= x0 && mx <= x1 && my >= y0 && my <= y1;
     g_tower_ui.hover_grip = on_grip || g_tower_ui.dragging_resize;
     g_tower_ui.hover_bottom = on_bottom || g_tower_ui.dragging_rows;
