@@ -18,7 +18,6 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
-#include <set>
 
 #include "backend.h"
 #include "cm.h"
@@ -569,17 +568,24 @@ void load_model() {
             v.model.mats.push_back(Mat{});
         }
         if (file == part.obj) {
-            // the OBJ's own materials (its .mtl) that the glTF lacks: made in Blender, with their pictures
-            std::set<std::string> have;
-            for (int i = base; i < (int)v.model.mats.size(); i++) have.insert(key_of(v.model.mats[i].name));
+            // the OBJ's own materials (its .mtl) that the glTF lacks: made in Blender, with their pictures; a material
+            // the glTF has without a picture (the Toro Rosso's driverswap) takes the one the .mtl gives it
+            auto picture = [&](const std::string& path) -> std::shared_ptr<Tex> {
+                if (path.empty()) return nullptr;
+                auto it = cache.find(path);
+                return it != cache.end() ? it->second : (cache[path] = tex_file(path));
+            };
+            std::map<std::string, int> have;
+            for (int i = base; i < (int)v.model.mats.size(); i++) have.emplace(key_of(v.model.mats[i].name), i);
             for (const MtlMat& mm : mtl_materials(part.obj)) {
-                if (have.count(key_of(mm.name))) continue;
+                if (auto h = have.find(key_of(mm.name)); h != have.end()) {
+                    Mat& gm = v.model.mats[h->second];
+                    if (!gm.base) gm.base = picture(mm.base);
+                    continue;
+                }
                 Mat mt;
                 mt.name = mm.name;
-                if (!mm.base.empty()) {
-                    auto it = cache.find(mm.base);
-                    mt.base = it != cache.end() ? it->second : (cache[mm.base] = tex_file(mm.base));
-                }
+                mt.base = picture(mm.base);
                 uint32_t c = (uint32_t)std::clamp(mm.d * 255.0f, 0.0f, 255.0f) << 24;
                 for (int k = 0; k < 3; k++) c |= (uint32_t)std::clamp(mm.kd[k] * 255.0f, 0.0f, 255.0f) << (8 * k);
                 mt.colour = c;
