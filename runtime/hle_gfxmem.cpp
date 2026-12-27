@@ -21,7 +21,10 @@
 //  - a surface that would leave its heap with less than F1CE_GFX_RESERVE_MB (default 32) free is taken from the other
 //    heap (F1CE_GFX_SPILL=0: off), for the three surface makers that record the location they asked for and take the
 //    RSX offset and the free from it (kSites: textures, vertex and index buffers). The other direct callers of the two
-//    allocators (render targets and such) keep their heap; the reserve is left for them.
+//    allocators (render targets and such) keep their heap; the reserve is left for them. Of the textures, only the
+//    pictures loaded from files (0x48C288) move: the others are render targets, and one in main memory is copied back to
+//    guest memory every frame for the CPU, without antialiasing or a depth buffer (the menus' 1280x720 movie target of
+//    0x41A0F0, moved by a season pack's bigger menu pictures: 17 fps in Quick Race).
 //  - the game's two frame command lists (one block of 2 x 0x519000 at 0x4EF528, the main heap's first) get
 //    F1CE_GFX_CMDLIST_X (default 3) times the room and are put in the new memory: the IO area's part is held while
 //    they are taken (the report buffer after them must stay under IO 16 MB). The lists have no overflow callback: an
@@ -101,10 +104,25 @@ void count_asked(bool main, u32 ret, u32 size) {
         }
 }
 
+// the code that makes the texture a 0x4F0758 allocation is for (return address of its 0x4F377C call), from the guest
+// stack: 0x4F0758's frame, then 0x4F377C's, whose caller's frame holds it. 0: not a texture of 0x4F377C
+u32 texture_maker(const PPUContext& c) {
+    u32 sp = (u32)c.r[1], ret[2] = {};
+    for (u32& r : ret) {
+        const u32 next = (u32)ld64(sp);
+        if (next <= sp || next >= mem::STACK_BASE + mem::STACK_SIZE) return 0;
+        r = (u32)ld64(next + 16);
+        sp = next;
+    }
+    return ret[0] >= 0x4F377C && ret[0] < 0x4F3900 ? ret[1] : 0;
+}
+
 // 0x4EEADC / 0x4EEC20 for a surface whose caller records its location: its own heap, else the other one
 bool surface_alloc(PPUContext& c, bool main) {
     if (g_online_image) return false;
     if (g_log) count_asked(main, (u32)c.lr, (u32)c.r[3]);
+    if (g_log && (u32)c.lr == (main ? kSites[0].ret_main : kSites[0].ret_local))
+        LOG_I("gfx memory: texture %s %x by %08x", main ? "main" : "local", (u32)c.r[3], texture_maker(c));
     if (!g_spill) return false;
     const Site* site = nullptr;
     static const u32 sites = getenv("F1CE_GFX_SPILL_SITES") ? (u32)atoi(getenv("F1CE_GFX_SPILL_SITES")) : 7;
@@ -112,11 +130,13 @@ bool surface_alloc(PPUContext& c, bool main) {
         if ((sites >> i & 1) && (u32)c.lr == (main ? kSites[i].ret_main : kSites[i].ret_local)) site = &kSites[i];
     if (!site) return false;
     const u32 size = (u32)c.r[3], align = (u32)c.r[4];
+    const u32 maker = site->in_r30 ? texture_maker(c) : 0;
+    const bool movable = !maker || (maker >= 0x48C288 && maker < 0x48C534);   // (else a render target: only if its heap is full)
     // its own heap with the reserve left, else the other one with the reserve, else whichever has room
     bool in_main = main;
     static const bool all_main = getenv("F1CE_GFX_SPILL_TEST") != nullptr;   // test: every local surface of kSites in main
     if (all_main && !main ? heap_fits(c, true, size + g_reserve, align)
-                          : !heap_fits(c, main, size + g_reserve, align) && heap_fits(c, !main, size + g_reserve, align))
+                          : movable && !heap_fits(c, main, size + g_reserve, align) && heap_fits(c, !main, size + g_reserve, align))
         in_main = !main;
     u32 ea = heap_alloc(c, in_main, size, align);
     if (!ea) ea = heap_alloc(c, in_main = !in_main, size, align);

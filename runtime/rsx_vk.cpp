@@ -750,7 +750,7 @@ void write_back_pending(Surface* s) {
 void write_back_start(Surface* s) {
     if (!s->wb_dirty || s->wb_pending) return;
     end_pass("write back");
-    if (!s->wb_buf.buf) s->wb_buf = make_buffer((VkDeviceSize)s->width * s->height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, false);
+    if (!s->wb_buf.buf) s->wb_buf = make_buffer((VkDeviceSize)s->width * s->height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, false, true);
     VkBufferImageCopy c{};
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     c.imageExtent = {s->width, s->height, 1};
