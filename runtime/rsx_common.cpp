@@ -7,6 +7,7 @@
 #endif
 #include "rsx_common.h"
 #include "kernel.h"
+#include "custom_env.h"
 #include "photo.h"
 
 #include <algorithm>
@@ -1622,8 +1623,35 @@ const char* photo_acc_glsl() {
         "}\n";
 }
 // The look (photo::Look): u_c[0] = mip level, -, 1 / size of that level; u_c[1] = the picture's area in the target (w < 0:
-// its y runs against the image's); u_c[2] = sharpness, contrast, saturation, vignette; u_c[3] = lift, grain; u_c[4] = gain;
-// u_c[5] = gamma, aspect ratio
+// its y runs against the image's); u_c[2] = sharpness, contrast, saturation, vignette; u_c[3] = lift, grain; u_c[4] = gain, sepia / 2;
+// u_c[5] = gamma, aspect ratio. LOOK_GLSL: from dev() to the graded colour c; the contrast is an S curve, straight lines below 1; the
+// grain has the same size on screen and in a saved picture of any resolution, u_c[0].y moves it
+#define LOOK_GLSL \
+    "float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n" \
+    "float noise(vec2 p) {\n" \
+    " vec2 i = floor(p), f = fract(p);\n" \
+    " f = f * f * (3.0 - 2.0 * f);\n" \
+    " return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y) - 0.5;\n" \
+    "}\n" \
+    "void main() {\n" \
+    " vec2 uv = (gl_FragCoord.xy - u_c[1].xy) / u_c[1].zw, r = u_c[0].zw;\n" \
+    " vec3 c = dev(uv);\n" \
+    " if (u_c[2].x > 0.0) {\n" \
+    "  vec3 n = (dev(uv + vec2(r.x, 0.0)) + dev(uv - vec2(r.x, 0.0)) + dev(uv + vec2(0.0, r.y)) + dev(uv - vec2(0.0, r.y))) * 0.25;\n" \
+    "  c = clamp(c + clamp((c - n) * 2.5 * u_c[2].x, vec3(-0.2), vec3(0.2)), 0.0, 1.0);\n" \
+    " }\n" \
+    " c = c + u_c[3].rgb * (1.0 - c);\n" \
+    " c = pow(c, 1.0 / u_c[5].rgb);\n" \
+    " float k = u_c[2].y - 1.0;\n" \
+    " if (k > 0.0) c = (mix(c, c * c * (3.0 - 2.0 * c), min(k * 1.5, 1.0)) - 0.5) * (1.0 + max(k - 0.667, 0.0)) + 0.5;\n" \
+    " else c = (c - 0.5) * (1.0 + k) + 0.5;\n" \
+    " float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n" \
+    " c = mix(l * mix(vec3(1.0), vec3(1.10, 0.98, 0.76), fract(u_c[4].w) * 2.0), c, u_c[2].z);\n" \
+    " c *= 1.0 - 0.85 * u_c[2].w * smoothstep(0.35, 1.0, length(uv * 2.0 - 1.0) * 0.7071);\n" \
+    " if (u_c[3].w > 0.0) {\n" \
+    "  vec2 g = uv * vec2(u_c[5].w, 1.0);\n" \
+    "  c += (noise(g * 700.0 + u_c[0].y) + 0.6 * noise(g * 380.0 + 17.0 + u_c[0].y)) * 0.28 * u_c[3].w * (1.0 - 0.6 * clamp(l, 0.0, 1.0));\n" \
+    " }\n"
 const char* photo_out_glsl() {
     return
         "vec3 dev(vec2 uv) {\n"   // a point of the average as a display value
@@ -1631,40 +1659,42 @@ const char* photo_out_glsl() {
         " c = clamp(c / (1.0 + 0.85 * c), 0.0, 1.0);\n"
         " return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));\n"
         "}\n"
-        "float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }\n"
-        "float noise(vec2 p) {\n"
-        " vec2 i = floor(p), f = fract(p);\n"
-        " f = f * f * (3.0 - 2.0 * f);\n"
-        " return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y) - 0.5;\n"
-        "}\n"
-        "void main() {\n"
-        " vec2 uv = (gl_FragCoord.xy - u_c[1].xy) / u_c[1].zw, r = u_c[0].zw;\n"
-        " vec3 c = dev(uv);\n"
-        " if (u_c[2].x > 0.0) {\n"
-        "  vec3 n = (dev(uv + vec2(r.x, 0.0)) + dev(uv - vec2(r.x, 0.0)) + dev(uv + vec2(0.0, r.y)) + dev(uv - vec2(0.0, r.y))) * 0.25;\n"
-        "  c = clamp(c + clamp((c - n) * 2.5 * u_c[2].x, vec3(-0.2), vec3(0.2)), 0.0, 1.0);\n"
-        " }\n"
-        " c = c + u_c[3].rgb * (1.0 - c);\n"
-        " c = pow(c, 1.0 / u_c[5].rgb);\n"
-        " float k = u_c[2].y - 1.0;\n"   // contrast: an S curve, straight lines below 1
-        " if (k > 0.0) c = (mix(c, c * c * (3.0 - 2.0 * c), min(k * 1.5, 1.0)) - 0.5) * (1.0 + max(k - 0.667, 0.0)) + 0.5;\n"
-        " else c = (c - 0.5) * (1.0 + k) + 0.5;\n"
-        " float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
-        " c = mix(vec3(l), c, u_c[2].z);\n"
-        " c *= 1.0 - 0.85 * u_c[2].w * smoothstep(0.35, 1.0, length(uv * 2.0 - 1.0) * 0.7071);\n"
-        " if (u_c[3].w > 0.0) {\n"   // grain, of the same size on screen and in a saved picture of any resolution
-        "  vec2 g = uv * vec2(u_c[5].w, 1.0);\n"
-        "  c += (noise(g * 700.0) + 0.6 * noise(g * 380.0 + 17.0)) * 0.28 * u_c[3].w * (1.0 - 0.6 * clamp(l, 0.0, 1.0));\n"
-        " }\n"
+        LOOK_GLSL
         " o = vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / u_gamma)), 1.0);\n"
         "}\n";
 }
-void photo_look_consts(PhotoConsts& c, float aspect) {
-    const photo::Look l = photo::look();
+// over the race's picture: u_c[0] = -, grain seed, 1 / its size; u_c[4].w >= 1: the gain (in linear light, as above) is not 1
+const char* look_glsl() {
+    return
+        "vec3 dev(vec2 uv) {\n"
+        " vec3 c = textureLod(u_src, uv, 0.0).rgb;\n"
+        " if (u_c[4].w >= 1.0) {\n"
+        "  c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));\n"
+        "  c = c / (1.0 - 0.85 * c) * u_c[4].rgb;\n"
+        "  c = clamp(c / (1.0 + 0.85 * c), 0.0, 1.0);\n"
+        "  c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));\n"
+        " }\n"
+        " return c;\n"
+        "}\n"
+        LOOK_GLSL
+        " c += (hash(gl_FragCoord.xy + u_c[0].y) - 0.5) / 255.0;\n"   // (dither: the picture has 8 bits already)
+        " o = vec4(clamp(c, 0.0, 1.0), textureLod(u_src, uv, 0.0).a);\n"
+        "}\n";
+}
+static void look_consts(PhotoConsts& c, const photo::Look& l, float aspect) {
     c.a[0] = l.sharpen; c.a[1] = l.contrast; c.a[2] = l.saturation; c.a[3] = l.vignette;
     for (int i = 0; i < 3; i++) { c.lift[i] = l.lift[i]; c.gain[i] = l.gain[i]; c.gma[i] = l.gamma[i]; }
+    c.gain[3] = l.sepia * 0.5f;
     c.lift[3] = l.grain;
     c.gma[3] = aspect;
+}
+void photo_look_consts(PhotoConsts& c, float aspect) { look_consts(c, photo::look(), aspect); }
+void look_consts(PhotoConsts& c, u32 w, u32 h) {
+    look_consts(c, custom_env::look(), (float)w / (float)h);
+    c.p[1] = custom_env::grain_seed();
+    c.p[2] = 1.0f / w; c.p[3] = 1.0f / h;
+    c.win[2] = (float)w; c.win[3] = (float)h;
+    if (c.gain[0] != 1 || c.gain[1] != 1 || c.gain[2] != 1) c.gain[3] += 1;
 }
 
 // ------------------------------------------------------------------ 2D engine, the parts on guest memory

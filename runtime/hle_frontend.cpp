@@ -1942,7 +1942,7 @@ function G.careerRow(menu)
   end
 end
 
--- PHOTO MODE (hle_photo.cpp), the second row of the race pause menus and the replay menu: known by their first row. The
+-- PHOTO MODE and ENVIRONMENT MODE (hle_photo.cpp), the second and third rows of the race pause menus and the replay menu: known by their first row. The
 -- menu stays open under it; choosing a row locks a menu (mOutcomeSent), which is undone when Photo Mode has ended
 function G.photoRow(menu)
   local items = menu.mMenuTextItems
@@ -1955,17 +1955,22 @@ function G.photoRow(menu)
   if items[2] == label or menu.mMenuCallbackItems == nil or not os.getenv("F1CE_PHOTO:available") then
     return
   end
-  table.insert(items, 2, label)
-  table.insert(menu.mMenuCallbackItems, 2, function(self)
-    self.f1cePhoto = true
-    os.getenv("F1CE_PHOTO:enter")
-  end)
   local more = {mMenuValidators = function() return true end, mMenuSelectableItems = true, mHelpText = "", mMenuOutcomeItems = false}
-  for name, value in pairs(more) do
-    if menu[name] ~= nil then
-      table.insert(menu[name], 2, value)
+  local function add(at, text, what)
+    table.insert(items, at, text)
+    table.insert(menu.mMenuCallbackItems, at, function(self)
+      self.f1cePhoto = true
+      os.getenv(what)
+    end)
+    for name, value in pairs(more) do
+      if menu[name] ~= nil then
+        table.insert(menu[name], at, value)
+      end
     end
   end
+  add(2, label, "F1CE_PHOTO:enter")
+  add(3, G.text({en = "ENVIRONMENT MODE", de = "UMGEBUNGSMODUS", fr = "MODE ENVIRONNEMENT", it = "MODALITA AMBIENTE",
+                 es = "MODO ENTORNO", fi = "YMPARISTOTILA", pt = "MODO AMBIENTE"}), "F1CE_PHOTO:environment")
 end
 
 if gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu) then

@@ -306,7 +306,29 @@ void log_state(u32 pc, u32 out) {
         log_vec("car+b0", car + 0xb0); log_vec("car+c0", car + 0xc0); log_vec("car+d0", car + 0xd0); log_vec("car+e0", car + 0xe0);
     }
 }
+
+// Photo Mode with a game camera on another car: the camera's output holds the controller it follows (+0xC). The controllers
+// of a race are an array (0x5C bytes each; +0x24 the physics car); the one it had is put back afterwards.
+struct Follow { u32 out = 0, own = 0, put = 0; } g_follow;
+void follow_car(u32 out, u32 car) {
+    constexpr int SIZE = 0x5C;
+    if (!out || !mem::readable(out, 0x10)) return;
+    const u32 now = ld32(out + 0xC), own = g_follow.out == out && now == g_follow.put ? g_follow.own : now;
+    if (!own || !mem::readable(own, SIZE)) return;
+    for (int i = -31; i <= 31; i++) {
+        const u32 k = own + i * SIZE;
+        if (!mem::readable(k, SIZE) || ld32(k) != ld32(own) || ld32(k + 0x24) != car || !ld32(k + 0x58)) continue;
+        g_follow = {out, own, k};
+        st32(out + 0xC, k);
+        return;
+    }
+}
 }  // namespace
+
+void camera_follow_end() {
+    if (g_follow.out && mem::readable(g_follow.out, 0x10) && ld32(g_follow.out + 0xC) == g_follow.put) st32(g_follow.out + 0xC, g_follow.own);
+    g_follow = {};
+}
 
 // PlayerCam::Update (vtable slot 7): r3 PlayerCam, r4 the camera output
 bool playercam_update_hook(PPUContext& c) {
@@ -332,6 +354,8 @@ bool playercam_update_hook(PPUContext& c) {
             break;
         }
     }
+    if (const u32 car = photo::camera_car()) follow_car(out, car);
+    else if (g_follow.out) camera_follow_end();
     // +0x160 is refreshed by the update itself: when the output's controller (+0xc) differs from the cached one (+0x14,
     // a new car: Time Trial start, back to the menus after a race) the set becomes that controller's +0x58. Before the
     // update +0x160 can still point at the previous car's freed set, so take the set from the controller here.
@@ -345,11 +369,14 @@ bool playercam_update_hook(PPUContext& c) {
     static u32 std_pc = 0;
     static int std_id = -1;
     const u32 cur = ld32(pc + 0x80);
-    // Photo Mode (hle_photo.cpp puts its own camera over the result): the chase camera, for the car as seen from outside
-    const int want = list && cur < n && photo::active() ? 0 : (list && cur < n && (s32)ld32(list) >= 17) ? replay_standard_camera() : -1;
+    // Photo Mode's and Environment Mode's choice (for Photo Mode's own cameras the chase camera: the car as seen from
+    // outside; hle_photo.cpp puts its camera over the result)
+    static u32 std_ctl = 0;
+    const int chosen = list && cur < n ? photo::camera_id() : photo::CAM_GAME;
+    const int want = chosen != photo::CAM_GAME ? chosen : (list && cur < n && (s32)ld32(list) >= 17) ? replay_standard_camera() : -1;
     const u32 saved_id = want >= 0 ? ld32(list + cur * 4) : 0;
     if (want >= 0) st32(list + cur * 4, (u32)want);
-    if (want >= 0 ? pc != std_pc || want != std_id : pc == std_pc) {   // chosen, or back to the replay's camera
+    if (want >= 0 ? pc != std_pc || want != std_id || next_ctl != std_ctl : pc == std_pc) {   // chosen, or back to the replay's camera
         const u64 r3 = c.r[3], r4 = c.r[4];
         c.r[3] = pc; c.r[4] = cur;
         inside = true;
@@ -359,6 +386,7 @@ bool playercam_update_hook(PPUContext& c) {
         LOG_I("cam: replay camera index %u shows %s %d (pc %08x)", cur, want >= 0 ? "race camera id" : "its own id",
               want >= 0 ? want : (s32)ld32(list + cur * 4), pc);
         std_pc = want >= 0 ? pc : 0;
+        std_ctl = next_ctl;
         std_id = want;
     }
     inside = true;
@@ -368,8 +396,9 @@ bool playercam_update_hook(PPUContext& c) {
     const u32 idx = ld32(pc + 0x80);
     const s32 id = (list && idx < n) ? (s32)ld32(list + idx * 4) : -1;
     if (want >= 0) st32(list + cur * 4, saved_id);
+    if (list && n) photo::note_camera(id, (s32)ld32(list) >= 17);
     const u32 ctl = ld32(pc + 0x14), car = ctl ? ld32(ctl + 0x24) : 0;
-    if (orbit_on() && !photo::active() && out && car && set && id >= 0 && ld32(set + id * 0x40 + 0x3c) != 0) apply_orbit(out, car);
+    if (orbit_on() && (!photo::active() || photo::environment()) && out && car && set && id >= 0 && ld32(set + id * 0x40 + 0x3c) != 0) apply_orbit(out, car);
     if (id == 4 && out && set) {
         g_cockpit_base = ldf(set + 4 * 0x40 + 0x20) * 360 / kPi;
         if (const float add = g_cockpit_add.load(std::memory_order_relaxed); add != 0)

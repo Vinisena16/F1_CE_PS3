@@ -105,6 +105,8 @@ struct PhotoPanel {
         bool action = false;
     };
     bool active = false;       // Photo Mode is on
+    bool environment = false;  // it is Environment Mode: its title, state and controls
+    bool saved = true;         //   nothing changed since the environment was loaded or saved
     bool shown = false;        // the panel is, too
     bool keyboard = false;     // hints for the keyboard rather than the pad
     bool capturing = false;    // a picture is being taken or written

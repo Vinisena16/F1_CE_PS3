@@ -9,6 +9,8 @@
 //  - F1CE_RACE_ENV / F1CE_TT_ENV (by the session's own flag) = afternoon, sunset or the name of a preset folder of
 //    F1CE_ENV_DIR (default ENVIRONMENTS). The flag of the first two constructors is overridden, so the scene (crowds,
 //    garages) stays the session's own.
+//    "custom": Custom_Race.txt / Custom_TimeTrial.txt there, made in the game (custom_env.cpp), over the environment its
+//    Base names.
 //  - A preset: Preset.txt "Base=afternoon|sunset" (lighting set and sky it starts from; default the session's own),
 //    EnvironmentSettings.txt / PostEffects.txt with only the "Key"=value lines it changes, and optionally
 //    <track folder>/EnvironmentSettings.txt / PostEffects.txt applied after those. When the game opens the base set's
@@ -22,7 +24,9 @@
 #include <sstream>
 #include <vector>
 
+#include "custom_env.h"
 #include "kernel.h"
+#include "mods.h"
 
 namespace stdfs = std::filesystem;
 
@@ -41,10 +45,16 @@ std::string trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
-Choice choice_for(bool dawn) {
+// the choice of each session type (false: races, true: Time Trial); saving a custom environment changes it in the game
+std::string& selected(bool dawn) {
+    static std::string s[2] = {getenv("F1CE_RACE_ENV") ? getenv("F1CE_RACE_ENV") : "", getenv("F1CE_TT_ENV") ? getenv("F1CE_TT_ENV") : ""};
+    return s[dawn];
+}
+
+Choice choice_named(const std::string& name, bool dawn) {
     Choice c;
-    const char* e = getenv(dawn ? "F1CE_TT_ENV" : "F1CE_RACE_ENV");
-    if (!e || !*e) return c;
+    const char* e = name.c_str();
+    if (!*e) return c;
     if (!strcmp(e, "afternoon")) { c.flag = 0; return c; }
     if (!strcmp(e, "sunset")) { c.flag = 1; return c; }
     const char* dir = getenv("F1CE_ENV_DIR");
@@ -65,6 +75,13 @@ Choice choice_for(bool dawn) {
         else LOG_W("environment: %s: unknown Base \"%s\"", PATH_STR(c.preset).c_str(), v.c_str());
     }
     return c;
+}
+Choice choice_for(bool dawn) {   // of the track being loaded
+    const bool custom = selected(dawn) == "custom";
+    std::string name = custom ? custom_env::load(dawn) : selected(dawn);
+    if (name == "custom") name.clear();
+    custom_env::track(dawn, custom, name.empty() ? dawn ? "sunset" : "afternoon" : name);
+    return choice_named(name, dawn);
 }
 
 std::mutex g_mutex;
@@ -104,6 +121,9 @@ void apply(Lines& base, const stdfs::path& p, const char* what) {
 }
 }  // namespace
 
+// custom_env.cpp: the custom environment is chosen from now on
+void environment_choose_custom(bool tt) { selected(tt) = "custom"; }
+
 // 0x2F22D4 (environment settings), 0x2F5950 (skies), both called by the track loader 0x348070 in that order:
 // r5 = dawn lighting (time trial / test sessions)
 bool environment_hook(PPUContext& c, bool env) {
@@ -122,6 +142,50 @@ bool environment_hook(PPUContext& c, bool env) {
 bool environment_env_hook(PPUContext& c) { return environment_hook(c, true); }
 bool environment_sky_hook(PPUContext& c) { return environment_hook(c, false); }
 
+namespace {
+std::string g_dir;   // (g_mutex) the folder of the track loaded, on the host
+
+// the values of one of a track's two files: `src` with the preset's in their place
+bool merged(const Choice& ch, const std::string& src, const char* file, const std::string& track, Lines& lines) {
+    bool found;
+    lines = parse(stdfs::u8path(src), found);
+    if (!found) return false;
+    if (ch.preset.empty()) return true;
+    apply(lines, ch.preset / file, file);
+    // per-track files: the folder name as in USRDIR/tracks, any case
+    std::error_code ec;
+    for (const auto& e : stdfs::directory_iterator(ch.preset, ec))
+        if (e.is_directory(ec) && lower(PATH_STR(e.path().filename())) == track) apply(lines, e.path() / file, file);
+    return true;
+}
+}  // namespace
+
+// custom_light.cpp: the values the track in `dir` has under an environment, as when it is loaded with it
+std::string environment_dir() {
+    std::lock_guard lk(g_mutex);
+    return g_dir;
+}
+bool environment_values(const std::string& base, bool tt, const std::string& dir, Lines& out, bool* sunset) {
+    if (dir.empty()) return false;
+    Choice ch = choice_named(base, tt);
+    if (ch.flag < 0) ch.flag = tt;
+    *sunset = ch.flag != 0;
+    const stdfs::path d = stdfs::u8path(dir);
+    out.clear();
+    for (const char* file : {"EnvironmentSettings.txt", "PostEffects.txt"}) {
+        stdfs::path p;
+        std::error_code ec;
+        const std::string want = (ch.flag ? "tt_" : "") + lower(file);
+        for (const auto& e : stdfs::directory_iterator(d, ec))
+            if (lower(PATH_STR(e.path().filename())) == want) p = e.path();
+        const std::string host = PATH_STR(p.empty() ? d / want : p), repl = mods::loose_override(host);
+        Lines l;
+        if (!merged(ch, repl.empty() ? host : repl, file, lower(PATH_STR(d.filename())), l)) return false;
+        out.insert(out.end(), l.begin(), l.end());
+    }
+    return true;
+}
+
 // fs.cpp, before opening a game file for reading: `src` is the file to read (the track's own or the season pack's),
 // `host` its path in USRDIR. Returns the merged file to read instead, or empty.
 std::string environment_override(const std::string& host, const std::string& src) {
@@ -134,19 +198,14 @@ std::string environment_override(const std::string& host, const std::string& src
     Choice ch;
     {
         std::lock_guard lk(g_mutex);
+        g_dir = PATH_STR(hp.parent_path());
         if (!g_active_set || g_active.preset.empty()) return {};
         ch = g_active;
     }
     const char* file = name == "posteffects.txt" ? "PostEffects.txt" : "EnvironmentSettings.txt";
-    bool found;
-    Lines lines = parse(stdfs::u8path(src), found);
-    if (!found) return {};
-    apply(lines, ch.preset / file, file);
-    // per-track files: the folder name as in USRDIR/tracks, any case
+    Lines lines;
+    if (!merged(ch, src, file, track, lines)) return {};
     std::error_code ec;
-    for (const auto& e : stdfs::directory_iterator(ch.preset, ec))
-        if (e.is_directory(ec) && lower(PATH_STR(e.path().filename())) == track) apply(lines, e.path() / file, file);
-
     stdfs::path out = stdfs::temp_directory_path(ec) / "f1ce_env";
     stdfs::create_directories(out, ec);
     out /= track + "_" + lower(file);

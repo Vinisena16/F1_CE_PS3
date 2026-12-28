@@ -789,7 +789,9 @@ struct PhotoMouse {
     float x = -1, y = -1;
     bool down = false;
     int drag = -1;                 // the slider's row
+    int first = 0;                 // the first row shown, of more than fit
 } g_pm;   // (g_m)
+constexpr int kPhotoRows = 14;     // shown at most
 
 // a column at the right edge: title, tabs, rows; the controls and the exposure's progress below them
 struct PhotoLayout {
@@ -816,7 +818,7 @@ PhotoLayout photo_layout(float W, float H) {
     L.vx = px(L.x0 + 158 * S);
     L.sx0 = px(L.vx + 12 * S);
     L.sx1 = px(L.x1 - 12 * S);
-    L.foot = L.row0 + L.rowh * (float)std::max<size_t>(g_photo.rows.size(), 7) + px(4 * S);
+    L.foot = L.row0 + L.rowh * (float)std::clamp((int)g_photo.rows.size(), 7, kPhotoRows) + px(4 * S);
     return L;
 }
 
@@ -825,7 +827,11 @@ void photo_mouse(float W, float H) {   // (g_m held)
     const PhotoLayout L = photo_layout(W, H);
     const bool in = m.x >= 0, down = in && (m.buttons & 1);
     const float x = m.x * W, y = m.y * H;
-    const int n = (int)g_photo.rows.size(), tabs = (int)g_photo.tabs.size();
+    const int n = (int)g_photo.rows.size(), shown = std::min(n, kPhotoRows);
+    if (g_photo.sel < g_pm.first) g_pm.first = g_photo.sel;
+    if (g_photo.sel >= g_pm.first + shown) g_pm.first = g_photo.sel - shown + 1;
+    g_pm.first = std::clamp(g_pm.first, 0, n - shown);
+    const int tabs = (int)g_photo.tabs.size();
     const bool over = g_photo.shown && in && x >= L.x0 && x <= L.x1 && y >= L.y0 && y <= L.foot + 120 * L.S;
     auto slide = [&](int row) {
         g_photo_input.row = row;
@@ -833,8 +839,8 @@ void photo_mouse(float W, float H) {   // (g_m held)
     };
     if (down && !g_pm.down && over) {
         if (y >= L.tabs0 && y < L.tabs1) g_photo_input.tab = std::clamp((int)((x - L.x0) * tabs / (L.x1 - L.x0)), 0, tabs - 1);
-        const int row = y >= L.row0 ? (int)((y - L.row0) / L.rowh) : -1;
-        if (row >= 0 && row < n) {
+        const int at = y >= L.row0 ? (int)((y - L.row0) / L.rowh) : -1, row = at + g_pm.first;
+        if (at >= 0 && at < shown) {
             const PhotoPanel::Row& r = g_photo.rows[row];
             if (r.frac >= 0 && x >= L.vx) { g_pm.drag = row; slide(row); }
             else {
@@ -862,9 +868,9 @@ void draw_photo(ImDrawList* dl, float W, float H) {
     // title, with what the picture is doing
     cell_light(dl, L.x0, L.y0, L.x1, px(L.y0 + 28 * S), S);
     band(dl, L.x0, L.x0 + px(5 * S), L.y0, px(L.y0 + 28 * S), IM_COL32(211, 47, 47, 255));
-    cap_text(dl, 19 * S, L.x0 + 16 * S, L.y0 + 14 * S, INKC, "PHOTO MODE", S);
-    const std::string state = p.capturing ? "TAKING THE PHOTO" : p.progress >= 1 ? "READY" : p.progress > 0 ? "EXPOSING" : "LIVE VIEW";
-    cap_text(dl, 14 * S, L.x1 - 12 * S - cap_w(14 * S, state, S), L.y0 + 14 * S, p.progress >= 1 || p.capturing ? IM_COL32(211, 47, 47, 255) : IM_COL32(110, 110, 110, 255), state, S);
+    cap_text(dl, 19 * S, L.x0 + 16 * S, L.y0 + 14 * S, INKC, p.environment ? "ENVIRONMENT MODE" : "PHOTO MODE", S);
+    const std::string state = p.environment ? (p.saved ? "SAVED" : "NOT SAVED") : p.capturing ? "TAKING THE PHOTO" : p.progress >= 1 ? "READY" : p.progress > 0 ? "EXPOSING" : "LIVE VIEW";
+    cap_text(dl, 14 * S, L.x1 - 12 * S - cap_w(14 * S, state, S), L.y0 + 14 * S, p.progress >= 1 || p.capturing || (p.environment && !p.saved) ? IM_COL32(211, 47, 47, 255) : IM_COL32(110, 110, 110, 255), state, S);
     // tabs
     const int nt = (int)p.tabs.size();
     for (int i = 0; i < nt; i++) {
@@ -874,9 +880,15 @@ void draw_photo(ImDrawList* dl, float W, float H) {
         cap_text(dl, 14 * S, (a + b - cap_w(14 * S, p.tabs[i], S)) / 2, (L.tabs0 + L.tabs1) / 2, i == p.tab ? WHITE : SOFT, p.tabs[i], S);
     }
     // rows
-    for (int i = 0; i < (int)p.rows.size(); i++) {
+    const int nr = (int)p.rows.size(), shown = std::min(nr, kPhotoRows), first = std::clamp(g_pm.first, 0, nr - shown);
+    if (shown < nr) {   // where in the list
+        const float h = L.rowh * shown - px(2 * S), x = L.x1 + px(3 * S), w = px(3 * S);
+        band(dl, x, x + w, L.row0, L.row0 + h, IM_COL32(38, 38, 38, 240));
+        band(dl, x, x + w, px(L.row0 + h * first / nr), px(L.row0 + h * (first + shown) / nr), HOT);
+    }
+    for (int i = first; i < first + shown; i++) {
         const PhotoPanel::Row& r = p.rows[i];
-        const float a = L.row_y(i), b = a + L.rowh - px(2 * S), cy = (a + b) / 2;
+        const float a = L.row_y(i - first), b = a + L.rowh - px(2 * S), cy = (a + b) / 2;
         const bool sel = i == p.sel;
         if (sel) cell_light(dl, L.x0, a, L.x1, b, S);
         else cell_dark(dl, L.x0, a, L.x1, b, S);
@@ -916,8 +928,13 @@ void draw_photo(ImDrawList* dl, float W, float H) {
         {"SPACE", "take photo"}, {"H", "hide panel"},      {"ESC", "exit"},     {"TAB", "tab"},
         {"W A S D", "move"},     {"Q E", "down, up"},      {"SHIFT", "faster"}, {"R", "level, no zoom"},
         {"F", "next car"},       {"MOUSE DRAG", "look"},   {"WHEEL", "zoom"}};
-    const auto* hint = p.keyboard ? kKeys : kPad;
-    const int nh = p.keyboard ? (int)std::size(kKeys) : (int)std::size(kPad), lines = (nh + 1) / 2;
+    static const std::pair<const char*, const char*> kEnvPad[] = {
+        {"SQUARE", "reset value"}, {"TRIANGLE", "hide panel"}, {"CIRCLE", "exit"}, {"L1 / R1", "tab"},
+        {"SELECT", "next camera"}, {"R STICK", "turn chase cam"}};
+    static const std::pair<const char*, const char*> kEnvKeys[] = {
+        {"R", "reset value"}, {"H", "hide panel"}, {"ESC", "exit"}, {"TAB", "tab"}, {"F", "next camera"}, {"WHEEL", "scroll"}};
+    const auto* hint = p.environment ? p.keyboard ? kEnvKeys : kEnvPad : p.keyboard ? kKeys : kPad;
+    const int nh = (int)(p.environment ? p.keyboard ? std::size(kEnvKeys) : std::size(kEnvPad) : p.keyboard ? std::size(kKeys) : std::size(kPad)), lines = (nh + 1) / 2;
     const float hs = 13 * S, lh = 17 * S, y1 = px(y + lines * lh + 8 * S);
     cell_dark(dl, L.x0, y, L.x1, y1, S);
     for (int i = 0; i < nh; i++) {

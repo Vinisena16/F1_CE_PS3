@@ -101,6 +101,11 @@ the PS3 behaviour.
 - **60 fps mode** (experimental) with the game speed unchanged, plus a frame rate cap.
 - Race and Time Trial environments: races at sunset, Time Trial in the afternoon, or your own lighting presets in
   the `ENVIRONMENTS` folder.
+- **Environment Mode:** pause a race and choose Environment Mode to make your own look for the game. Start from
+  Early Afternoon, Golden Hour, Sunset or a preset of yours, then change the sun (height, direction, colour, level),
+  the sky, fog, reflections, bloom and light rays, and add the filters of Photo Mode. You see it live through the game's
+  own cameras. Rain drops on the lens can be switched off; the weather itself never changes. Save it for races or for Time Trial and it stays on while you drive; the launcher lists it as
+  "Custom" under Race environment and Time Trial environment.
 
 **Driving**
 - **Steering wheels:** every wheel SDL sees (Logitech, Thrustmaster, Fanatec, MOZA, PXN and others) is presented to the
@@ -126,7 +131,8 @@ the PS3 behaviour.
 **Replays and extras**
 - **Advanced Replay Mode:** pause, 1/4x to 8x speed, pick any car, switch cameras, and seek on a time bar.
 - **Photo Mode:** pause a race and choose Photo Mode, or press L3 (or P) in a replay or while watching an F1 TV race. The
-  scene freezes and you get a free camera, an orbit camera and a tripod, field of view, zoom and roll, motion blur with
+  scene freezes and you get a free camera, an orbit camera, a tripod and the game's own cameras
+  (chase, TV pod, cockpit, nose and so on, on any car), field of view, zoom and roll, motion blur with
   four panning modes (follow the car, pan shot, static, zoom burst), depth of field from f/1.4, 12 filters and full
   exposure and colour controls. CAR DETAIL can show distant cars with their full model, for the photo only. Photos are saved as PNG files in the `photos` folder, without the game's interface.
 - Several save profiles, through a recreation of the PS3 save data dialog.

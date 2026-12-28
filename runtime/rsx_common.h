@@ -219,6 +219,9 @@ const char* photo_acc_glsl();
 const char* photo_out_glsl();
 struct PhotoConsts { float p[4], win[4], a[4], lift[4], gain[4], gma[4]; };
 void photo_look_consts(PhotoConsts& c, float aspect);
+// A custom environment's filter (custom_env.h): the same look over the race's picture, drawn from a copy w x h of it
+const char* look_glsl();
+void look_consts(PhotoConsts& c, u32 w, u32 h);
 
 // Vulkan dialect of the translators: the same programs with their uniforms in buffers, sampled through descriptor
 // arrays. Set before translating; off, the output is what the OpenGL renderer has always compiled.

@@ -4,6 +4,12 @@ ENVIRONMENTS - your own track lighting
 Each folder here is a preset. It shows up in the launcher (General) in both
 "Race environment" and "Time Trial environment".
 
+Custom_Race.txt and Custom_TimeTrial.txt are not presets: the game's Environment
+Mode (pause menu) writes them, and the launcher uses them when you pick "Custom".
+Their Base= line can name a preset folder, or afternoon or sunset. Values changed
+there are listed below it with the same names as in a preset ("Lights.Sun
+Colour"=8 6 4), so you can copy them into a preset of your own.
+
 A preset changes only the values it lists. Everything else comes from the
 track's own file, so each track keeps its own sun direction, sky rotation and
 crowd settings unless you change them.
@@ -76,7 +82,7 @@ EnvironmentSettings.txt keys, with Silverstone's race values:
 
 PostEffects.txt keys, with the race values:
   "Motion Blur.Enable"=1                    (the launcher's Motion blur option wins)
-  "Depth Of Field.Enable"=0
+  "Depth Of Field.Enable"=0                 (races and Time Trial switch it off)
   "Depth Of Field.Focal Distance"=612.21
   "Depth Of Field.Focal Near"=-10000
   "Depth Of Field.Focal Far"=912.21

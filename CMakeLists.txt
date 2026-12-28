@@ -91,6 +91,7 @@ set(RUNTIME_SOURCES
   runtime/hle_discord.cpp
   runtime/hle_replay.cpp
   runtime/hle_photo.cpp
+  runtime/custom_env.cpp runtime/custom_light.cpp
   runtime/hle_rumble.cpp
   runtime/hle_aidrive.cpp
   runtime/hle_usbd.cpp

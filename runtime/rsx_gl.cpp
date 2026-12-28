@@ -13,6 +13,7 @@
 #include "host.h"
 #include "kernel.h"
 #include "overlay.h"
+#include "custom_env.h"
 #include "photo.h"
 #include "rsx.h"
 #include "rsx_common.h"
@@ -1901,6 +1902,7 @@ void apply_state() {
     }
 }
 
+void look_pass(Surface& s);   // (below, with Photo Mode's passes)
 void draw(bool indexed) {
     if (rsx::g_report_want.load(std::memory_order_relaxed)) zpass_service();   // the game waits for a report
     static u32 calls = 0;
@@ -1911,6 +1913,10 @@ void draw(bool indexed) {
     if (!target || cube_face_skipped(g_cube_faces, target->offset, g_frame)) return;
     static std::vector<float> fp_consts;
     Program* p = get_program(fp_consts);
+    if (custom_env::look_due(target->offset, reg(0x0310) & 1, reg(0x0A74) & 1, p->fh)) {
+        look_pass(*target);
+        bind_target();
+    }
     if (p->job) {
         if (!p->job->done) return;   // still compiling
         if (g_bin_loads_frame != g_frame) { g_bin_loads_frame = g_frame; g_bin_loads = 0; }
@@ -2600,7 +2606,7 @@ void draw(bool indexed) {
         if (ds && g_frame >= ds_frame && g_frame < ds_frame + ds_n) sleep_usec(ds_us);
     }
     u64 tdr = dt_usec();
-    if (!gfx_skip_program(p->fh, reg(0x0310) & 1) && !photo::hide_draw(target->offset, reg(0x0310) & 1, reg(0x0A74) & 1))
+    if (!gfx_skip_program(p->fh, reg(0x0310) & 1) && !photo::hide_draw(target->offset, reg(0x0310) & 1, reg(0x0A74) & 1, p->fh))
         glDrawElementsBaseVertex(mode, (GLsizei)idx_count, GL_UNSIGNED_INT, (const void*)idx_offset, g_vtx_gpu ? 0 : (GLint)vtx_shift - (GLint)min_v);
     if (g_idx_rebind) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_iheap.buf); g_idx_rebind = false; }
     g_prof.t_draw += dt_usec() - tdr;
@@ -3119,6 +3125,29 @@ void photo_free(GLuint* tex, GLuint* fbo) {
     g_tgt_valid = false;
 }
 
+namespace {
+// a custom environment's filter over the picture (custom_env.h), drawn from a copy of it
+void look_pass(Surface& s) {
+    static GLuint tex = 0, fbo = 0;
+    static u32 tw = 0, th = 0;
+    const u32 w = scaled(s.width, s.scale_x), h = scaled(s.height, s.scale_y);
+    if (!tex || tw != w || th != h) {
+        if (tex) photo_free(&tex, &fbo);
+        photo_target(&tex, &fbo, w, h, GL_RGBA8, GL_UNSIGNED_BYTE);
+        tw = w; th = h;
+    }
+    srgb_write(false);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glBlitFramebuffer(0, 0, (GLint)w, (GLint)h, 0, 0, (GLint)w, (GLint)h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    PhotoConsts c{};
+    look_consts(c, w, h);
+    static PhotoProg prog;
+    photo_draw(prog, look_glsl(), tex, s.fbo, c.win, c, 1, -1);
+}
+}  // namespace
+
 void photo_accumulate(Surface* s) {
     const photo::Frame& f = photo::frame();
     if (f.state == photo::Frame::OFF || !s) {
@@ -3449,6 +3478,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0); g_tgt_valid = false;
     }
     auto it = g_surfaces.find(offset);
+    if (it != g_surfaces.end() && custom_env::look_due_flip()) look_pass(it->second);
     photo_accumulate(it != g_surfaces.end() ? &it->second : nullptr);
     if (g_photo_tex && photo::capture_due(photo::frame().state == photo::Frame::HOLD ? photo::frame().count : g_photo_have))
         photo_present(it->second, ww, wh, true);

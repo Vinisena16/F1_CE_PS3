@@ -91,7 +91,8 @@ void stf(u32 ea, float v) { st32(ea, std::bit_cast<u32>(v)); }
 // later in the frame with alpha blending, compositing the layer drawn into 02190000 after the copy (the dynamic
 // shadows among it) back onto the scene; leaving that one out too lost the shadows.
 // Photo Mode also leaves out the water drops on the glass ("PostEffects: Rain Drops", a pass over the finished picture
-// that moves it: sample_smooth0 in rsx_common.cpp) unless its WATER ON LENS is on.
+// that moves it: sample_smooth0 in rsx_common.cpp) unless its WATER ON LENS is on, and so does a custom environment with
+// RAIN DROPLETS off (custom_env.h).
 bool gfx_skip_program(u64 fh, bool blend) {
     if ((fh & 0xFFFFFFFFFFFFull) == 0xEE750EB96053ull && photo::dry_lens()) return true;
     return g_no_motion_blur && !blend && (fh & 0xFFFFFFFFFFFFull) == 0xAAA398817194ull;
@@ -112,7 +113,7 @@ bool post_effects_hook(PPUContext& c) {
     static u32 cleared_in = 0;
     static u8 saved[3];
     static bool cleared[3];
-    const bool off[3] = {g_no_dof || photo::active(), g_no_bloom, g_no_light_rays};
+    const bool off[3] = {g_no_dof || (photo::active() && !photo::environment()), g_no_bloom, g_no_light_rays};
     if (!off[0] && !off[1] && !off[2] && !cleared[0] && !cleared[1] && !cleared[2]) return false;
     static bool last[3];
     if (off[0] != last[0] || off[1] != last[1] || off[2] != last[2]) {

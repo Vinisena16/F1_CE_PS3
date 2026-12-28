@@ -170,12 +170,14 @@ std::vector<Option> make_options() {
                        "career keeps the start it had."));
     v.push_back(header(MODS, "Environment"));
     v.push_back(choice(MODS, "Race environment", "F1CE_RACE_ENV",
-                       {{"Early afternoon (original)", nullptr}, {"Sunset", "sunset"}}, 0,
-                       "The light of races, Grands Prix and practice: sun, sky, fog and post effects. The folders of "
+                       {{"Early afternoon (original)", nullptr}, {"Sunset", "sunset"}, {"Custom", "custom"}}, 0,
+                       "The light of races, Grands Prix and practice: sun, sky, fog and post effects. Custom: the light "
+                       "and filter you saved for races with Environment Mode, in the game's pause menu. The folders of "
                        "ENVIRONMENTS next to the launcher are your own presets (see ENVIRONMENTS/README.txt)."));
     v.push_back(choice(MODS, "Time Trial environment", "F1CE_TT_ENV",
-                       {{"Sunset (original)", nullptr}, {"Early afternoon", "afternoon"}}, 0,
-                       "The light of Time Trial and tests. The folders of ENVIRONMENTS next to the launcher are your "
+                       {{"Sunset (original)", nullptr}, {"Early afternoon", "afternoon"}, {"Custom", "custom"}}, 0,
+                       "The light of Time Trial and tests. Custom: the light and filter you saved for Time Trial with "
+                       "Environment Mode, in the game's pause menu. The folders of ENVIRONMENTS next to the launcher are your "
                        "own presets (see ENVIRONMENTS/README.txt)."));
     v.push_back(header(MODS, "Custom camera"));
     v.push_back(choice(MODS, "Onboard TV camera", "F1CE_TVCAM",
@@ -1047,7 +1049,8 @@ void exposure_custom_label(const Ini& ini) {
 }
 
 // what the game itself may have written to the ini while it ran: F9's custom sun exposure, and the options of its
-// Display Settings and Advanced Settings (runtime/hle_settings.cpp); taken back, as if loaded
+// Display Settings and Advanced Settings (runtime/hle_settings.cpp), and the custom environments saved in Environment
+// Mode (runtime/custom_env.cpp); taken back, as if loaded
 void game_exited(Ini& ini) {
     Ini file;
     if (!file.load(ini_path())) return;
@@ -1055,7 +1058,7 @@ void game_exited(Ini& ini) {
         "preset",          "F1CE_SCALE",       "F1CE_EXPOSURE", "F1CE_EXPOSURE_CUSTOM", "F1CE_RENDERER", "F1CE_GPU",
         "F1CE_ANISO",      "F1CE_60FPS",       "F1CE_CROWD",    "F1CE_FULLSCREEN",      "F1CE_WINDOW",   "F1CE_STRETCH",
         "F1CE_VSYNC",      "F1CE_FPS_CAP",     "F1CE_FXAA",     "F1CE_POSTFX",          "F1CE_BLOOM",    "F1CE_LIGHT_RAYS",
-        "F1CE_DOF",        "F1CE_REFLECTIONS", "F1CE_CUBE_DIST"};
+        "F1CE_DOF",        "F1CE_REFLECTIONS", "F1CE_CUBE_DIST", "F1CE_RACE_ENV",       "F1CE_TT_ENV"};
     auto take = [&](const char* section, const char* k) {
         if (const std::string* v = file.get(section, k)) ini.set(section, k, *v);
         else ini.erase(section, k);

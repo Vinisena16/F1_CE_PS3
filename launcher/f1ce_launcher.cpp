@@ -302,9 +302,9 @@ Combo g_combos[] = {
      L"bar: click or drag its timeline to jump there. Circle the standard cameras (chase, TV pod, cockpit, nose...) on "
      L"that car. Sound off while paused. Triangle (replay camera) and select (TV mode) stay the game's."},
     // lighting of the track by session type, or a preset folder of ENVIRONMENTS (add_packs; runtime/hle_environment.cpp)
-    {L"Race environment", L"F1CE_RACE_ENV", {{L"Early afternoon (original)", nullptr}, {L"Sunset", L"sunset"}}, 0,
+    {L"Race environment", L"F1CE_RACE_ENV", {{L"Early afternoon (original)", nullptr}, {L"Sunset", L"sunset"}, {L"Custom", L"custom"}}, 0,
      GAME, L"The light of races, Grands Prix and practice. The folders of ENVIRONMENTS are your own presets."},
-    {L"Time Trial environment", L"F1CE_TT_ENV", {{L"Sunset (original)", nullptr}, {L"Early afternoon", L"afternoon"}},
+    {L"Time Trial environment", L"F1CE_TT_ENV", {{L"Sunset (original)", nullptr}, {L"Early afternoon", L"afternoon"}, {L"Custom", L"custom"}},
      0, GAME, L"The light of Time Trial and tests. The folders of ENVIRONMENTS are your own presets."},
     // the offers at the start of a new career (runtime/career_start.cpp)
     {L"Career start", L"F1CE_CAREER_START",

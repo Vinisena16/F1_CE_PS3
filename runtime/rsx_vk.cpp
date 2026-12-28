@@ -22,6 +22,7 @@
 #include "host.h"
 #include "kernel.h"
 #include "overlay.h"
+#include "custom_env.h"
 #include "photo.h"
 #include "rsx.h"
 #include "rsx_common.h"
@@ -2180,6 +2181,7 @@ u32 g_vc_lo = 0, g_vc_hi = 0;
 VkDrawParams g_last_params;
 ptrdiff_t g_params_off = 0;
 u32 g_params_seg = ~0u;
+void look_pass(Surface* s);   // (below, with Photo Mode's passes)
 
 void draw(bool indexed) {
     if (rsx::g_report_want.load(std::memory_order_relaxed)) zpass_service();   // the game waits for a report
@@ -2193,6 +2195,7 @@ void draw(bool indexed) {
     if (g_draw_fast) plan_attrs();
     static std::vector<float> fp_consts;
     Program* p = get_program(fp_consts);
+    if (custom_env::look_due(target->offset, reg(0x0310) & 1, reg(0x0A74) & 1, p->fh)) look_pass(target);
     u64 t1 = dt_usec();
     g_prof.program += t1 - t0;
     if (g_prim < 1 || g_prim > 10) return;
@@ -2460,7 +2463,7 @@ void draw(bool indexed) {
     }
     static const u64 skip_fp = getenv("F1CE_SKIP_FP") ? strtoull(getenv("F1CE_SKIP_FP"), nullptr, 16) : 0;   // debug: one program's draws left out
     if ((skip_fp && (p->fh & 0xFFFFFFFFFFFFull) == skip_fp) || gfx_skip_program(p->fh, reg(0x0310) & 1)) return;   // (hle_gfxopts.cpp)
-    if (photo::hide_draw(target->offset, reg(0x0310) & 1, reg(0x0A74) & 1)) return;
+    if (photo::hide_draw(target->offset, reg(0x0310) & 1, reg(0x0A74) & 1, p->fh)) return;
     if (g_draw_prof) {
         const u64 lab = 1ull << 63 | (u64)(p->vs_id & 0x7FFF) << 48 | (p->fh & 0xFFFFFFFFFFFFull);
         Slot& sl = g_slots[g_slot];
@@ -3193,6 +3196,21 @@ void photo_draw(VkImageView view, VkImageLayout layout, u32 w, u32 h, VkFormat f
     memory_barrier(g_cb);
     g_dyn.valid = false;
     g_dyn.pipe = 0;
+}
+
+// a custom environment's filter over the picture (custom_env.h)
+void look_pass(Surface* s) {
+    if (!s->tex) return;
+    Img* from = feedback_copy(s->tex);   // (ends the pass)
+    const u32 w = s->tex->w, h = s->tex->h;
+    PhotoPc pc{};
+    look_consts(pc.c, w, h);
+    pc.gamma = 1;
+    SamplerKey k{};
+    k.mag = k.min = VK_FILTER_LINEAR; k.mip = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    k.u = k.v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    pc.slot = (int)tex_slot(from, get_sampler(k));
+    photo_draw(s->tex->att, VK_IMAGE_LAYOUT_GENERAL, w, h, s->tex->fmt, look_glsl(), pc.c.win, pc, -1);
 }
 
 // the frame of this flip goes into the average
@@ -3949,6 +3967,7 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     auto it = g_surfaces.find(offset);
     Surface* shown = it != g_surfaces.end() && it->second.tex ? &it->second : nullptr;
     if (shown) shown->last_read = g_frame;
+    if (shown && custom_env::look_due_flip()) look_pass(shown);
     if (host::dump_frame_due() && shown) {   // (the image is read back only for frames that are dumped)
         const u32 pw = scaled(shown->width, shown->scale_x), ph = scaled(shown->height, shown->scale_y);
         std::vector<u32> px((size_t)pw * ph), fl(px.size());

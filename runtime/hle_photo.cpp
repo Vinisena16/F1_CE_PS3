@@ -33,6 +33,15 @@
 // the cars. Test aid: F1CE_PHOTO_SET="<row>=<value>,...;<row>=<value>,..." sets rows when it opens (row names with _ for
 // spaces; RX, RY, RZ: the camera's place from the focus car, looking at it; YAW, PITCH) and takes a picture with each of
 // the groups.
+//
+// The game's own cameras (CAMERA: CHASE to NOSE) are the PlayerCam's: it shows the chosen camera id (hle_camera.cpp), on the
+// focus car, its output is read for a few frames (grab) and the camera then stands there like a tripod. The PlayerCam stays
+// on that id, so the car's onboard parts are drawn for it.
+//
+// Environment Mode (the pause menu's next row) is the same frozen scene and panel with the rows of a custom environment
+// (custom_env.h), seen by the game's own cameras only. The picture is the race's own: single frames, the game's exposure and
+// lens; the filter is drawn where the race has it. F1CE_ENVMODE_SET=<group>: as F1CE_PHOTO_SET, without pictures, the groups 3 s
+// apart (action rows are done: SAVE_FOR_RACES=1).
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -46,6 +55,7 @@
 #include <thread>
 #include <vector>
 
+#include "custom_env.h"
 #include "host.h"
 #include "kernel.h"
 #include "overlay.h"
@@ -54,6 +64,7 @@
 
 bool replay_or_tv();                       // hle_replay.cpp: a replay plays, or F1 TV's Watch a race
 std::string photo_car_name(u32 entity);    // hle_replay.cpp: its team
+void camera_follow_end();                  // hle_camera.cpp: the game's camera goes back to its own car
 
 namespace photo {
 namespace {
@@ -207,7 +218,8 @@ void pose_cars(float t) {
 }
 
 // ------------------------------------------------------------------ settings
-enum CamMode { FREE, ORBIT, TRIPOD };
+enum CamMode { FREE, ORBIT, TRIPOD, GAME };   // GAME + a race camera id
+const char* const kGameCams[] = {"CHASE", "FAR CHASE", "TV POD", "ONBOARD TV", "COCKPIT", "NOSE"};
 enum PanMode { FOLLOW, PAN, STATIC, ZOOM };
 struct Camera {
     V3 pos;
@@ -217,9 +229,11 @@ struct Camera {
     V3 aim;                               // ORBIT: the aim point, from the car's centre (right, up of the picture)
 };
 Camera g_cam;
-int g_cam_mode = FREE, g_pan = FOLLOW, g_focus_mode = 0, g_aperture = 0, g_quality = 1, g_filter = 0;
+int g_cam_mode = FREE, g_pan = FOLLOW, g_focus_mode = 0, g_aperture = 0, g_quality = 1;
 float g_roll_deg = 0, g_speed = 5, g_blur = 40, g_focus_dist = 8;
-float g_strength = 100, g_ev = 0, g_contrast = 100, g_saturation = 100, g_temp = 0, g_vignette = 0, g_grain = 0, g_sharp = 0;
+Filters g_filters;
+int g_grab = 0;           // frames in which the game's camera is still read
+float g_near = 0.2f;      // its near plane
 
 constexpr float kStops[] = {0, 16, 11, 8, 5.6f, 4, 2.8f, 2, 1.4f};   // f-numbers, 0: everything sharp
 constexpr int kSamples[] = {40, 96, 240};
@@ -227,7 +241,7 @@ constexpr int kSamplesPlain = 16;   // nothing but smooth edges to average
 
 struct Filter {
     const char* name;
-    float saturation, contrast, lift[3], gain[3], gamma[3], vignette, grain;
+    float saturation, contrast, lift[3], gain[3], gamma[3], vignette, grain, sepia = 0;
 };
 const Filter kFilters[] = {
     {"NONE", 1, 1, {0, 0, 0}, {1, 1, 1}, {1, 1, 1}, 0, 0},
@@ -240,24 +254,32 @@ const Filter kFilters[] = {
     {"FADED", 0.68f, 0.86f, {0.09f, 0.085f, 0.105f}, {0.99f, 0.98f, 0.96f}, {1, 1, 1}, 0.1f, 0.05f},
     {"BLEACH", 0.42f, 1.38f, {0, 0, 0}, {1.02f, 1.02f, 1.0f}, {1, 1, 1}, 0.15f, 0.1f},
     {"MIDNIGHT", 0.6f, 1.2f, {0, 0.005f, 0.03f}, {0.62f, 0.76f, 1.02f}, {0.92f, 0.96f, 1.05f}, 0.5f, 0.08f},
-    {"SEPIA", 0, 1.02f, {0.05f, 0.03f, 0.01f}, {1.06f, 0.93f, 0.72f}, {1.04f, 1.0f, 0.94f}, 0.3f, 0.15f},
+    {"SEPIA", 0, 1.02f, {0.05f, 0.03f, 0.01f}, {1.06f, 0.93f, 0.72f}, {1.04f, 1.0f, 0.94f}, 0.3f, 0.15f, 1},
     {"SILVER", 0, 1.08f, {0.02f, 0.02f, 0.022f}, {1, 1, 1}, {1.05f, 1.05f, 1.05f}, 0.1f, 0.1f},
     {"NOIR", 0, 1.5f, {0, 0, 0}, {1, 1, 1}, {0.95f, 0.95f, 0.95f}, 0.5f, 0.3f},
 };
 
 float exposure_time() { return g_pan == ZOOM ? 0 : g_blur * g_blur / 10000 / 15; }   // seconds: 100% = 1/15
 
-Look make_look() {
-    const Filter& f = kFilters[g_filter];
-    const float k = g_strength / 100;
+}  // namespace
+const char* filter_name(int i) { return kFilters[std::clamp(i, 0, (int)std::size(kFilters) - 1)].name; }
+int filter_index(const std::string& name) {
+    for (int i = 0; i < (int)std::size(kFilters); i++)
+        if (name == kFilters[i].name) return i;
+    return 0;
+}
+Look make_look(const Filters& s) {
+    const Filter& f = kFilters[s.filter];
+    const float k = s.strength / 100;
     auto mix = [k](float one, float v) { return one + (v - one) * k; };
     Look l;
-    l.contrast = mix(1, f.contrast) * g_contrast / 100;
-    l.saturation = mix(1, f.saturation) * g_saturation / 100;
-    l.vignette = std::min(1.0f, mix(0, f.vignette) + g_vignette / 100);
-    l.grain = std::min(1.0f, mix(0, f.grain) + g_grain / 100);
-    l.sharpen = g_sharp / 100;
-    const float t = g_temp / 100, warm[3] = {1 + 0.18f * t, 1 + 0.01f * t, 1 - 0.18f * t};
+    l.contrast = mix(1, f.contrast) * s.contrast / 100;
+    l.saturation = mix(1, f.saturation) * s.saturation / 100;
+    l.vignette = std::min(1.0f, mix(0, f.vignette) + s.vignette / 100);
+    l.grain = std::min(1.0f, mix(0, f.grain) + s.grain / 100);
+    l.sharpen = s.sharp / 100;
+    l.sepia = mix(0, f.sepia);
+    const float t = s.temp / 100, warm[3] = {1 + 0.18f * t, 1 + 0.01f * t, 1 - 0.18f * t};
     for (int i = 0; i < 3; i++) {
         l.lift[i] = mix(0, f.lift[i]);
         l.gain[i] = mix(1, f.gain[i]) * warm[i];
@@ -265,15 +287,17 @@ Look make_look() {
     }
     return l;
 }
+namespace {
 
 // ------------------------------------------------------------------ state
 std::atomic<bool> g_on{false};
+std::atomic<bool> g_env{false};   // (while it is on) Environment Mode
 int g_water = 0;                  // rain: the game's water drops on the glass
 int g_lod0 = 0;                   // cars at level of detail 0 at any distance, whatever the game's own option says
 std::atomic<bool> g_dry{true};    // for the renderer: not drawn
 std::atomic<bool> g_latch{false}, g_latch_wheel{false}, g_latch_replay{false};   // closed: the game sees no button until all are released
 std::atomic<u64> g_closed{0};           // when
-std::atomic<int> g_request{0};          // 1: toggle (a key), 2: open (the menu's row)
+std::atomic<int> g_request{0};          // 1: toggle (a key), 2: open (the menu's row), 3: open Environment Mode
 std::atomic<bool> g_pause_menu{false};  // the pause menu that has the row is open
 std::atomic<bool> g_lost{false}, g_capture{false};
 std::atomic<int> g_saving{0};
@@ -287,12 +311,18 @@ Frame g_shown;                          // (RSX thread)
 int g_still = 0;                        // frames since something in the picture changed
 std::atomic<u32> g_picture{0};          // counts those changes: frames under way of the picture before are not captured
 bool g_panel = true;
-int g_tab = 0, g_sel[3] = {};
+constexpr int kTabCount = 3, kEnvTabCount = 5;
+int g_tab = 0, g_sel[kEnvTabCount] = {};
 bool g_keyboard = false;                // the hints: for the keyboard, not the pad
 
 // the game's own view of the last frame (while Photo Mode is off)
 struct GameView { V3 pos, f; float half = 0.5f; u32 car = 0; u64 at = 0; } g_view;
 int g_views = 0, g_views_last = 0;      // cameras a frame (2: split screen)
+int g_game_id = -1;                     // the camera id it had, and whether it was a replay's camera
+bool g_game_replay = false;
+std::vector<int> g_env_cams;            // Environment Mode: the ids to choose from, first the one it was opened with
+int g_env_cam = 0;
+std::vector<std::string> g_presets;
 
 bool available() { return !g_online_image && g_views_last == 1 && time_usec() - g_view.at < 1000000; }
 
@@ -300,6 +330,7 @@ const Car* focus_car() { return g_focus < (int)g_cars.size() ? &g_cars[g_focus] 
 constexpr float kCentre = 0.35f;   // the middle of a car above its matrix's origin
 V3 aim_point(const Car& c) { return c.pos + V3{0, kCentre, 0}; }
 
+void start_orbit();
 void look_at(V3 from, V3 at) {
     const V3 d = norm(at - from);
     g_cam.yaw = std::atan2(d.x, d.z);
@@ -317,6 +348,17 @@ void three_quarter_view() {   // the focus car from the front, a little to its s
     g_cam.roll = g_roll_deg = 0;
     g_cam.fov = 45;
     g_cam.zoom = 1;
+}
+void grab() { g_grab = 4; }
+void set_camera(int mode) {   // (g_cam_mode was changed)
+    static int before = FREE;
+    if (mode >= GAME) grab();
+    else {
+        g_grab = 0;
+        if (const Car* c = focus_car(); before >= GAME && c && len(g_cam.pos - aim_point(*c)) < 2.6f) three_quarter_view();
+        if (mode == ORBIT) start_orbit();
+    }
+    before = mode;
 }
 void start_orbit() {   // from where the camera is
     const Car* c = focus_car();
@@ -343,108 +385,249 @@ struct Row {
     bool log = false;                        // steps and slider go by factors
     int* i = nullptr;                        // a choice of n
     std::function<int()> n;
+    std::function<float()> get;              // either kind may be kept elsewhere
+    std::function<void(float)> put;
+    std::function<void()> reset;
     std::function<std::string()> text;
-    std::function<void()> changed;           // after a change; an action when it has neither f nor i
+    std::function<void()> changed;           // after a change; an action when it has no value
     bool look = false;                       // changes only the look, not what is drawn
+    bool choice() const { return (bool)n; }
+    bool number() const { return !n && (f || get); }
+    bool action() const { return !choice() && !number(); }
+    float value() const { return get ? get() : f ? *f : (float)*i; }
+    void store(float v) {
+        if (put) put(v);
+        else if (f) *f = v;
+        else *i = (int)v;
+    }
 };
 std::string fmt(const char* f, double v) {
     char b[48];
     snprintf(b, sizeof b, f, v);
     return b;
 }
-const char* const kTabs[3] = {"CAMERA", "MOTION & FOCUS", "FILTERS"};
+const char* const kTabs[kTabCount] = {"CAMERA", "MOTION & FOCUS", "FILTERS"};
+const char* const kEnvTabs[kEnvTabCount] = {"LIGHT", "SKY & FOG", "EFFECTS", "FILTERS", "SAVE"};
 
-std::vector<Row>& rows(int tab) {
+Row num_row(const char* name, float* f, float lo, float hi, float step, std::function<std::string()> text, bool look = false) {
+    Row r{name};
+    r.f = f; r.lo = lo; r.hi = hi; r.step = step; r.text = std::move(text); r.look = look;
+    return r;
+}
+Row choice_row(const char* name, int* i, std::function<int()> n, std::function<std::string()> text, bool look = false) {
+    Row r{name};
+    r.i = i; r.n = std::move(n); r.text = std::move(text); r.look = look;
+    return r;
+}
+std::function<std::string()> percent_text(const float* f) { return [f] { return fmt("%.0f%%", *f); }; }
+
+std::vector<Row> filter_rows(Filters* s) {
+    std::vector<Row> t;
+    t.push_back(choice_row("FILTER", &s->filter, [] { return (int)std::size(kFilters); }, [s] { return std::string(kFilters[s->filter].name); }, true));
+    t.push_back(num_row("STRENGTH", &s->strength, 0, 100, 5, percent_text(&s->strength), true));
+    t.push_back(num_row("EXPOSURE", &s->ev, -3, 3, 0.1f, [s] { return fmt("%+.1f EV", std::fabs(s->ev) < 0.05f ? 0 : s->ev); }));
+    t.push_back(num_row("CONTRAST", &s->contrast, 50, 150, 5, percent_text(&s->contrast), true));
+    t.push_back(num_row("SATURATION", &s->saturation, 0, 200, 5, percent_text(&s->saturation), true));
+    t.push_back(num_row("TEMPERATURE", &s->temp, -100, 100, 5, [s] { return fmt("%+.0f", s->temp); }, true));
+    t.push_back(num_row("VIGNETTE", &s->vignette, 0, 100, 5, percent_text(&s->vignette), true));
+    t.push_back(num_row("FILM GRAIN", &s->grain, 0, 100, 5, percent_text(&s->grain), true));
+    t.push_back(num_row("SHARPNESS", &s->sharp, 0, 100, 5, percent_text(&s->sharp), true));
+    Row r{"RESET FILTERS"};
+    r.changed = [s] { *s = {}; };
+    t.push_back(r);
+    return t;
+}
+
+void save_environment(bool tt) {
+    const std::string what = tt ? "Time Trial" : "races";
+    if (custom_env::save(tt)) overlay::show_note("Environment saved for " + what + " (Custom in the launcher)", 3500000);
+    else overlay::show_note("The environment for " + what + " could not be saved", 5000000);
+}
+std::vector<Row>& env_rows(int tab) {   // Environment Mode's
+    static std::vector<Row> t[kEnvTabCount];
+    if (t[0].empty()) {
+        using namespace custom_env;
+        Settings& s = cur;
+        // a value of the game's files (custom_light.cpp), shown as `scale` times it; i: which of its numbers, -1 all
+        auto light_row = [](std::vector<Row>& to, const char* name, const char* key, int i, float lo, float hi, float step, const char* f, float scale = 1) {
+            Row r{name};
+            r.lo = lo; r.hi = hi; r.step = step;
+            r.get = [=] { return light(key, i) * scale; };
+            r.put = [=](float v) { set_light(key, i, v / scale); };
+            r.text = [=] { return fmt(f, light(key, i) * scale); };
+            r.reset = [=] { clear_light(key); };
+            to.push_back(r);
+        };
+        auto rgb_rows = [&](std::vector<Row>& to, const char* red, const char* green, const char* blue, const char* key, float hi, float step) {
+            const char* const name[] = {red, green, blue};
+            for (int i = 0; i < 3; i++) light_row(to, name[i], key, i, 0, hi, step, step < 0.1f ? "%.2f" : "%.1f");
+        };
+        auto switch_row = [](std::vector<Row>& to, const char* name, const char* key) {
+            Row r{name};
+            r.n = [] { return 2; };
+            r.get = [=] { return light(key, 0); };
+            r.put = [=](float v) { set_light(key, 0, v); };
+            r.text = [=] { return std::string(light(key, 0) != 0 ? "ON" : "OFF"); };
+            r.reset = [=] { clear_light(key); };
+            to.push_back(r);
+        };
+        Row r = choice_row("CAMERA", &g_env_cam, [] { return (int)g_env_cams.size(); }, [] {
+            const int id = g_env_cam < (int)g_env_cams.size() ? g_env_cams[g_env_cam] : -1;
+            return std::string(id >= 0 ? kGameCams[id] : g_game_replay ? "REPLAY CAMERA" : "CURRENT");
+        });
+        t[0].push_back(r);
+        r = Row{"PRESET"};
+        r.n = [] { return (int)g_presets.size(); };
+        r.get = [] { return (float)(std::find(g_presets.begin(), g_presets.end(), cur.base) - g_presets.begin()); };
+        r.put = [](float v) { set_base(g_presets[(size_t)v]); };
+        r.text = [] { return preset_text(cur.base) + (cur.light.empty() ? "" : " *"); };
+        r.reset = [] { set_base(std::string(cur.base)); };
+        t[0].push_back(r);
+        r = num_row("SUN LEVEL", &s.sun, 0, 200, 5, percent_text(&s.sun));
+        r.reset = [&s] { s.sun = 100; };
+        t[0].push_back(r);
+        r = Row{"SUN HEIGHT"};
+        r.lo = 1; r.hi = 89; r.step = 1;
+        r.get = [] { float h, a; sun_angles(&h, &a); return h; };
+        r.put = [](float v) { float h, a; sun_angles(&h, &a); set_sun_angles(v, a); };
+        r.text = [] { float h, a; sun_angles(&h, &a); return fmt("%.0f DEG", h); };
+        r.reset = [] { clear_light("Lights.Sun Direction"); };
+        t[0].push_back(r);
+        r.name = "SUN DIRECTION";
+        r.lo = -180; r.hi = 180; r.step = 2;
+        r.get = [] { float h, a; sun_angles(&h, &a); return a; };
+        r.put = [](float v) { float h, a; sun_angles(&h, &a); set_sun_angles(h, v); };
+        r.text = [] { float h, a; sun_angles(&h, &a); return fmt("%+.0f DEG", a); };
+        t[0].push_back(r);
+        rgb_rows(t[0], "SUN RED", "SUN GREEN", "SUN BLUE", "Lights.Sun Colour", 25, 0.25f);
+        r = choice_row("SUN EXPOSURE", &s.range, [] { return range_count(); }, [&s] { return range_text(s.range); });
+        r.reset = [&s] { s.range = Settings{}.range; };
+        t[0].push_back(r);
+        rgb_rows(t[0], "AMBIENT RED", "AMBIENT GREEN", "AMBIENT BLUE", "Lights.Ambient Colour", 6, 0.05f);
+
+        light_row(t[1], "SKY BRIGHTNESS", "HDR.Sky Image Brightness", 0, 0, 30, 0.5f, "%.1f");
+        light_row(t[1], "SKY ROTATION", "Sky.Rotation", 0, -180, 360, 2, "%.0f DEG");
+        light_row(t[1], "SKY HEIGHT", "Sky.Y Offset", 0, -2000, 2000, 50, "%.0f");
+        light_row(t[1], "FOG DENSITY", "Atmospherics.Fog density", 0, 0, 100, 0.5f, "%.1f", 10000);
+        rgb_rows(t[1], "FOG RED", "FOG GREEN", "FOG BLUE", "Atmospherics.Fog Colour", 12, 0.1f);
+        light_row(t[1], "REFLECTIONS", "Lights.EnvMap Scalar", 0, 0, 12, 0.25f, "%.2f");
+        light_row(t[1], "REFLECTED SKY", "Lights.EnvMap Sky Image Brightness", 0, 0, 4, 0.05f, "%.2f");
+        light_row(t[1], "REFL. AMBIENT", "Lights.EnvMap Ambient Colour", -1, 0, 2, 0.05f, "%.2f");
+        light_row(t[1], "REFL. HEIGHT", "Sky.Reflection Y Offset", 0, -10000, 0, 250, "%.0f");
+        rgb_rows(t[1], "REFL. RED", "REFL. GREEN", "REFL. BLUE", "Sky.Reflection Tint", 3, 0.05f);
+        light_row(t[1], "SHADE LIGHT", "Ambient occlusion.Brightness", 0, 0, 3, 0.05f, "%.2f");
+        light_row(t[1], "SHADE CONTRAST", "Ambient occlusion.Contrast", 0, 0, 3, 0.05f, "%.2f");
+        light_row(t[1], "DIRECT LIGHT", "Ambient occlusion.Direct Lighting Hack", 0, 0, 1, 0.05f, "%.2f");
+
+        r = choice_row("RAIN DROPLETS", &s.droplets, [] { return 2; }, [&s] { return std::string(s.droplets ? "ON" : "OFF"); });
+        r.reset = [&s] { s.droplets = 1; };
+        t[2].push_back(r);
+        switch_row(t[2], "BLOOM", "Bloom.Enable");
+        light_row(t[2], "BLOOM LEVEL", "Bloom.Colour Scale", 0, 0, 50, 0.5f, "%.1f%%", 100);
+        light_row(t[2], "BLOOM SIZE", "Bloom.Size", -1, 0, 2, 0.05f, "%.2f");
+        switch_row(t[2], "LIGHT RAYS", "Crob Rays.Enable");
+        light_row(t[2], "RAYS LEVEL", "Crob Rays.Colour Scale", -1, 0, 30, 0.5f, "%.1f%%", 100);
+        light_row(t[2], "RAYS LENGTH", "Crob Rays.Distance Scale", 0, 0, 0.5f, 0.01f, "%.2f");
+        light_row(t[2], "RAYS THRESHOLD", "Crob Rays.Colour Threshold", -1, 0.3f, 1.5f, 0.05f, "%.2f");
+        light_row(t[2], "HDR SCENE", "HDR.Fixed Geometry Luminance", 0, 0.1f, 4, 0.05f, "%.2f");
+        light_row(t[2], "HDR SKY", "HDR.Fixed Sky Luminance", 0, 0, 12, 0.25f, "%.2f");
+        light_row(t[2], "HDR SUN", "HDR.Fixed Sun Luminance", 0, 0, 40, 0.5f, "%.1f");
+        light_row(t[2], "HDR SPEED", "HDR.Adaption Rate", 0, 0.05f, 2, 0.05f, "%.2f");
+        light_row(t[2], "PICTURE LIGHT", "Picture.Brightness", 0, 0.9f, 1.1f, 0.005f, "%.3f");
+        light_row(t[2], "PICTURE CONTRAST", "Picture.Contrast", 0, 0.5f, 2, 0.05f, "%.2f");
+        light_row(t[2], "PICTURE COLOUR", "Picture.Saturation", 0, 0, 3, 0.05f, "%.2f");
+        // (no Depth Of Field: 0x3464DC, the race's camera, switches it off every frame)
+
+        t[3] = filter_rows(&s.f);
+        for (Row& q : t[3]) {   // back to the neutral value
+            if (q.action()) continue;
+            const Filters& def = *new Filters;
+            const size_t at = q.f ? (char*)q.f - (char*)&s.f : (char*)q.i - (char*)&s.f;
+            q.reset = [&s, &def, at] { memcpy((char*)&s.f + at, (const char*)&def + at, 4); };
+        }
+        auto action = [](const char* name, void (*f)()) {
+            Row r{name};
+            r.changed = f;
+            t[4].push_back(r);
+        };
+        action("SAVE FOR RACES", [] { save_environment(false); });
+        action("SAVE FOR TIME TRIAL", [] { save_environment(true); });
+        action("UNDO CHANGES", [] { custom_env::reload(); });
+        action("RESET ALL", [] { custom_env::reset(); });
+    }
+    return t[std::clamp(tab, 0, kEnvTabCount - 1)];
+}
+
+std::vector<Row>& photo_rows(int tab) {
     static std::vector<Row> t[3];
     if (t[0].empty()) {
-        auto num = [](const char* name, float* f, float lo, float hi, float step, std::function<std::string()> text, bool look = false) {
-            Row r{name};
-            r.f = f; r.lo = lo; r.hi = hi; r.step = step; r.text = std::move(text); r.look = look;
-            return r;
-        };
-        auto choice = [](const char* name, int* i, std::function<int()> n, std::function<std::string()> text, bool look = false) {
-            Row r{name};
-            r.i = i; r.n = std::move(n); r.text = std::move(text); r.look = look;
-            return r;
-        };
-        auto percent = [](const float* f) { return [f] { return fmt("%.0f%%", *f); }; };
         Row r;
         // CAMERA
-        r = choice("CAMERA", &g_cam_mode, [] { return 3; },
-                   [] { return std::string(g_cam_mode == FREE ? "FREE" : g_cam_mode == ORBIT ? "ORBIT CAR" : "TRIPOD"); });
-        r.changed = [] { if (g_cam_mode == ORBIT) start_orbit(); };
+        r = choice_row("CAMERA", &g_cam_mode, [] { return GAME + (int)std::size(kGameCams); }, [] {
+            return std::string(g_cam_mode >= GAME ? kGameCams[g_cam_mode - GAME] : g_cam_mode == FREE ? "FREE" : g_cam_mode == ORBIT ? "ORBIT CAR" : "TRIPOD");
+        });
+        r.changed = [] { set_camera(g_cam_mode); };
         t[0].push_back(r);
-        t[0].push_back(choice("FOCUS CAR", &g_focus, [] { return (int)g_cars.size(); },
-                              [] { return focus_car() ? focus_car()->name : std::string("-"); }));
-        t[0].push_back(num("FIELD OF VIEW", &g_cam.fov, 10, 110, 1, [] { return fmt("%.0f DEG", g_cam.fov); }));
-        r = num("ZOOM", &g_cam.zoom, 1, 12, 1.05f, [] { return fmt("%.1fX", g_cam.zoom); });
+        r = choice_row("FOCUS CAR", &g_focus, [] { return (int)g_cars.size(); }, [] { return focus_car() ? focus_car()->name : std::string("-"); });
+        r.changed = [] { if (g_cam_mode >= GAME) grab(); };
+        t[0].push_back(r);
+        t[0].push_back(num_row("FIELD OF VIEW", &g_cam.fov, 10, 110, 1, [] { return fmt("%.0f DEG", g_cam.fov); }));
+        r = num_row("ZOOM", &g_cam.zoom, 1, 12, 1.05f, [] { return fmt("%.1fX", g_cam.zoom); });
         r.log = true;
         t[0].push_back(r);
-        r = num("ROLL", &g_roll_deg, -90, 90, 1, [] { return fmt("%+.0f DEG", g_roll_deg); });
+        r = num_row("ROLL", &g_roll_deg, -90, 90, 1, [] { return fmt("%+.0f DEG", g_roll_deg); });
         r.changed = [] { g_cam.roll = g_roll_deg * kDeg; };
         t[0].push_back(r);
-        t[0].push_back(choice("WATER ON LENS", &g_water, [] { return 2; }, [] { return std::string(g_water ? "ON" : "OFF"); }));
-        t[0].push_back(choice("CAR DETAIL", &g_lod0, [] { return 2; }, [] { return std::string(g_lod0 ? "LOD0 ONLY" : "AS IN GAME"); }));
-        r = num("MOVE SPEED", &g_speed, 1, 10, 1, [] { return fmt("%.0f", g_speed); });
+        t[0].push_back(choice_row("WATER ON LENS", &g_water, [] { return 2; }, [] { return std::string(g_water ? "ON" : "OFF"); }));
+        t[0].push_back(choice_row("CAR DETAIL", &g_lod0, [] { return 2; }, [] { return std::string(g_lod0 ? "LOD0 ONLY" : "AS IN GAME"); }));
+        r = num_row("MOVE SPEED", &g_speed, 1, 10, 1, [] { return fmt("%.0f", g_speed); });
         r.look = true;
         t[0].push_back(r);
         r = Row{"GO TO FOCUS CAR"};
-        r.changed = [] { three_quarter_view(); };
+        r.changed = [] {
+            if (g_cam_mode >= GAME) set_camera(g_cam_mode = FREE);
+            three_quarter_view();
+        };
         t[0].push_back(r);
         // MOTION & FOCUS
-        t[1].push_back(choice("PANNING", &g_pan, [] { return 4; }, [] {
+        t[1].push_back(choice_row("PANNING", &g_pan, [] { return 4; }, [] {
             static const char* const n[] = {"FOLLOW CAR", "PAN SHOT", "STATIC", "ZOOM BURST"};
             return std::string(n[g_pan]);
         }));
-        t[1].push_back(num("MOTION BLUR", &g_blur, 0, 100, 5, [] {
+        t[1].push_back(num_row("MOTION BLUR", &g_blur, 0, 100, 5, [] {
             if (g_blur <= 0) return std::string("OFF");
             const float s = exposure_time();
             return s > 0 ? fmt("%.0f%%", g_blur) + fmt("  1/%.0f S", 1 / s) : fmt("%.0f%%", g_blur);
         }));
-        t[1].push_back(choice("APERTURE", &g_aperture, [] { return (int)std::size(kStops); },
+        t[1].push_back(choice_row("APERTURE", &g_aperture, [] { return (int)std::size(kStops); },
                               [] { return g_aperture ? fmt("F/%g", kStops[g_aperture]) : std::string("ALL SHARP"); }));
-        r = choice("FOCUS ON", &g_focus_mode, [] { return 2; }, [] { return std::string(g_focus_mode ? "DISTANCE" : "FOCUS CAR"); });
+        r = choice_row("FOCUS ON", &g_focus_mode, [] { return 2; }, [] { return std::string(g_focus_mode ? "DISTANCE" : "FOCUS CAR"); });
         t[1].push_back(r);
-        r = num("FOCUS DISTANCE", &g_focus_dist, 0.5f, 400, 1.04f, [] { return fmt(g_focus_dist < 10 ? "%.1f M" : "%.0f M", g_focus_dist); });
+        r = num_row("FOCUS DISTANCE", &g_focus_dist, 0.5f, 400, 1.04f, [] { return fmt(g_focus_dist < 10 ? "%.1f M" : "%.0f M", g_focus_dist); });
         r.log = true;
         r.changed = [] { g_focus_mode = 1; };
         t[1].push_back(r);
-        t[1].push_back(choice("QUALITY", &g_quality, [] { return 3; }, [] {
+        t[1].push_back(choice_row("QUALITY", &g_quality, [] { return 3; }, [] {
             static const char* const n[] = {"STANDARD", "HIGH", "ULTRA"};
             return std::string(n[g_quality]);
         }));
-        // FILTERS
-        t[2].push_back(choice("FILTER", &g_filter, [] { return (int)std::size(kFilters); }, [] { return std::string(kFilters[g_filter].name); }, true));
-        t[2].push_back(num("STRENGTH", &g_strength, 0, 100, 5, percent(&g_strength), true));
-        t[2].push_back(num("EXPOSURE", &g_ev, -3, 3, 0.1f, [] { return fmt("%+.1f EV", std::fabs(g_ev) < 0.05f ? 0 : g_ev); }));
-        t[2].push_back(num("CONTRAST", &g_contrast, 50, 150, 5, percent(&g_contrast), true));
-        t[2].push_back(num("SATURATION", &g_saturation, 0, 200, 5, percent(&g_saturation), true));
-        t[2].push_back(num("TEMPERATURE", &g_temp, -100, 100, 5, [] { return fmt("%+.0f", g_temp); }, true));
-        t[2].push_back(num("VIGNETTE", &g_vignette, 0, 100, 5, percent(&g_vignette), true));
-        t[2].push_back(num("FILM GRAIN", &g_grain, 0, 100, 5, percent(&g_grain), true));
-        t[2].push_back(num("SHARPNESS", &g_sharp, 0, 100, 5, percent(&g_sharp), true));
-        r = Row{"RESET FILTERS"};
-        r.changed = [] {
-            g_filter = 0;
-            g_strength = g_contrast = g_saturation = 100;
-            g_ev = g_temp = g_vignette = g_grain = g_sharp = 0;
-        };
-        t[2].push_back(r);
+        t[2] = filter_rows(&g_filters);
     }
     return t[std::clamp(tab, 0, 2)];
 }
+std::vector<Row>& rows(int tab) { return g_env ? env_rows(tab) : photo_rows(tab); }
 
 // what each row does to the picture: true = it has to be drawn anew
 bool adjust(Row& r, int dir, int times) {
-    if (r.f) {
-        const float old = *r.f;
-        if (r.log) *r.f = std::clamp(old * std::pow(r.step, (float)(dir * times)), r.lo, r.hi);
-        else *r.f = std::clamp(std::round((old + dir * times * r.step) / r.step) * r.step, r.lo, r.hi);
-        if (*r.f == old) return false;
-    } else if (r.i) {
+    if (r.number()) {
+        const float old = r.value();
+        const float v = std::clamp(r.log ? old * std::pow(r.step, (float)(dir * times)) : std::round((old + dir * times * r.step) / r.step) * r.step, r.lo, r.hi);
+        if (v == old) return false;
+        r.store(v);
+    } else if (r.choice()) {
         const int n = r.n();
         if (n < 2) return false;
-        *r.i = (*r.i + dir + n) % n;
+        r.store((float)(((int)r.value() + dir + n) % n));
     } else {
         return false;
     }
@@ -452,25 +635,27 @@ bool adjust(Row& r, int dir, int times) {
     return !r.look;
 }
 float fraction(const Row& r) {
-    if (!r.f) return -1;
-    return r.log ? std::log(*r.f / r.lo) / std::log(r.hi / r.lo) : (*r.f - r.lo) / (r.hi - r.lo);
+    if (!r.number()) return -1;
+    return r.log ? std::log(r.value() / r.lo) / std::log(r.hi / r.lo) : (r.value() - r.lo) / (r.hi - r.lo);
 }
 bool set_fraction(Row& r, float x) {
-    if (!r.f) return false;
-    const float old = *r.f;
+    if (!r.number()) return false;
     x = std::clamp(x, 0.0f, 1.0f);
-    *r.f = r.log ? r.lo * std::pow(r.hi / r.lo, x) : std::clamp(std::round((r.lo + x * (r.hi - r.lo)) / r.step) * r.step, r.lo, r.hi);
-    if (*r.f == old) return false;
+    const float v = r.log ? r.lo * std::pow(r.hi / r.lo, x) : std::clamp(std::round((r.lo + x * (r.hi - r.lo)) / r.step) * r.step, r.lo, r.hi);
+    if (v == r.value()) return false;
+    r.store(v);
     if (r.changed) r.changed();
     return !r.look;
 }
 
 int g_sets = 0;   // F1CE_PHOTO_SET groups done
+u64 g_set_at = 0;
 bool apply_settings() {   // the next of them; false: no more
-    const char* e = getenv("F1CE_PHOTO_SET");
+    const char* e = getenv(g_env ? "F1CE_ENVMODE_SET" : "F1CE_PHOTO_SET");
     for (int i = 0; e && i < g_sets; i++) e = strchr(e, ';') ? strchr(e, ';') + 1 : nullptr;
     if (!e) return false;
     g_sets++;
+    g_set_at = time_usec();
     std::string group(e, strcspn(e, ";"));
     e = group.c_str();
     V3 rel;
@@ -483,11 +668,11 @@ bool apply_settings() {   // the next of them; false: no more
         std::string name = item.substr(0, eq);
         std::replace(name.begin(), name.end(), '_', ' ');
         const float v = (float)atof(item.c_str() + eq + 1);
-        for (int t = 0; t < 3; t++)
+        for (int t = 0; t < (g_env ? kEnvTabCount : kTabCount); t++)
             for (Row& r : rows(t)) {
                 if (name != r.name) continue;
-                if (r.f) *r.f = std::clamp(v, r.lo, r.hi);
-                else if (r.i) *r.i = std::clamp((int)v, 0, std::max(0, r.n() - 1));
+                if (r.number()) r.store(std::clamp(v, r.lo, r.hi));
+                else if (r.choice()) r.store((float)std::clamp((int)v, 0, std::max(0, r.n() - 1)));
                 if (r.changed) r.changed();
                 LOG_I("photo: %s = %s", r.name, r.text ? r.text().c_str() : "done");
             }
@@ -525,7 +710,21 @@ void hide_line(bool hide) {
     }
 }
 
-void open() {
+void open(bool env) {
+    if (env != g_env) {
+        g_tab = 0;
+        for (int& s : g_sel) s = 0;
+    }
+    g_env = env;
+    if (env) {
+        const bool standard = g_game_id >= 0 && g_game_id < (int)std::size(kGameCams);
+        g_env_cams = {standard ? g_game_id : -1};
+        for (int i = 0; i < (int)std::size(kGameCams); i++)
+            if (const int id = standard ? (g_game_id + i) % (int)std::size(kGameCams) : i; id != g_env_cams[0]) g_env_cams.push_back(id);
+        if (standard && g_game_replay) g_env_cams.push_back(-1);
+        g_env_cam = 0;
+        g_presets = custom_env::presets();
+    }
     find_cars(g_view.car);
     if (log_on()) check_state(false);
     g_cam = {};
@@ -533,7 +732,7 @@ void open() {
     look_at({}, g_view.f);
     g_cam.fov = std::clamp(g_view.half * 2 / kDeg, 10.0f, 110.0f);
     g_roll_deg = 0;
-    g_cam_mode = FREE;
+    set_camera(g_cam_mode = FREE);
     // from an onboard camera: a view of the car from outside
     if (const Car* c = focus_car(); c && len(g_view.pos - aim_point(*c)) < 2.6f) three_quarter_view();
     g_focus_mode = 0;
@@ -543,15 +742,19 @@ void open() {
     g_prev_buttons = g_prev_keys = ~0u;   // (what is held now does not count)
     g_last_us = time_usec();
     g_sets = 0;
-    g_capture = apply_settings();
+    const bool set = apply_settings();
+    g_capture = set && !env;
+    if (env) custom_env::apply();
     g_on = true;
-    hide_line(true);
+    if (!env) hide_line(true);
     host::pad_rumble(0, 0);
-    LOG_I("photo: on, %zu cars, focus %s", g_cars.size(), focus_car() ? focus_car()->name.c_str() : "none");
+    LOG_I("photo: %s on, %zu cars, focus %s", env ? "Environment Mode" : "Photo Mode", g_cars.size(), focus_car() ? focus_car()->name.c_str() : "none");
 }
 void close() {
     pose_cars(0);
+    camera_follow_end();
     hide_line(false);
+    if (g_env && custom_env::changed()) overlay::show_note("Environment not saved: it lasts until you leave the track", 4500000);
     if (log_on()) check_state(true);
     g_cars.clear();
     g_sub = {};
@@ -600,11 +803,12 @@ bool input(float dt, bool* redraw) {
     if (now_k || ui.tab >= 0 || ui.row >= 0 || k.wheel != 0) g_keyboard = true;
     if ((now_b & (D2_CIRCLE | D1_START)) || (now_k & PK_EXIT)) return false;
     if (g_capture) return true;   // hold still: the picture is being taken
-    if (g_sets && g_saving == 0 && apply_settings()) {
+    if (!g_env && g_sets && g_saving == 0 && apply_settings()) {
         *redraw = g_capture = true;
         return true;
     }
-    if ((now_b & D2_SQUARE) || (now_k & PK_SHOOT)) {
+    if (g_env && g_sets && time_usec() - g_set_at > 2000000) apply_settings();
+    if (!g_env && ((now_b & D2_SQUARE) || (now_k & PK_SHOOT))) {
         g_capture = true;
         LOG_I("photo: shutter");
         return true;
@@ -614,9 +818,10 @@ bool input(float dt, bool* redraw) {
     // ---- the panel
     if (g_panel) {
         int tab = g_tab;
-        if ((now_b & D2_R1) || (now_k & PK_TAB)) tab = (tab + 1) % 3;
-        if (now_b & D2_L1) tab = (tab + 2) % 3;
-        if (ui.tab >= 0) tab = std::min(ui.tab, 2);
+        const int tabs = g_env ? kEnvTabCount : kTabCount;
+        if ((now_b & D2_R1) || (now_k & PK_TAB)) tab = (tab + 1) % tabs;
+        if (now_b & D2_L1) tab = (tab + tabs - 1) % tabs;
+        if (ui.tab >= 0) tab = std::min(ui.tab, tabs - 1);
         g_tab = tab;
         std::vector<Row>& rs = rows(tab);
         int& sel = g_sel[tab];
@@ -636,20 +841,26 @@ bool input(float dt, bool* redraw) {
             if (now - since > 1500000) times = 3;
         }
         if (dy) sel = (sel + dy + n) % n;
+        if (g_env && k.wheel != 0) sel = std::clamp(sel + (k.wheel > 0 ? -1 : 1), 0, n - 1);
         if (dx) *redraw |= adjust(rs[sel], dx, times);
         if (ui.row >= 0 && ui.row < n) {
             sel = ui.row;
             if (ui.frac >= 0) *redraw |= set_fraction(rs[sel], ui.frac);
-            else if (rs[sel].i && ui.dir) *redraw |= adjust(rs[sel], ui.dir, 1);
+            else if (rs[sel].choice() && ui.dir) *redraw |= adjust(rs[sel], ui.dir, 1);
         }
-        const bool action = !rs[sel].f && !rs[sel].i;
+        if (g_env && ((now_b & D2_SQUARE) || (now_k & PK_RESET)) && rs[sel].reset) rs[sel].reset();
+        const bool action = rs[sel].action();
         if (((now_b & D2_CROSS) || (now_k & PK_OK) || (ui.row >= 0 && ui.dir)) && action) {
             rs[sel].changed();
             *redraw |= !rs[sel].look;
         }
     }
+    if (g_env) {   // the game's cameras only
+        if (((now_b & D1_SELECT) || (now_k & PK_NEXT_CAR)) && !g_env_cams.empty()) g_env_cam = (g_env_cam + 1) % (int)g_env_cams.size();
+        return true;
+    }
     if ((now_b & D1_SELECT) || (now_k & PK_NEXT_CAR))
-        for (Row& r : rows(0))
+        for (Row& r : photo_rows(0))
             if (r.i == &g_focus) *redraw |= adjust(r, 1, 1);
 
     // ---- the camera
@@ -678,6 +889,7 @@ bool input(float dt, bool* redraw) {
     if ((now_b & D1_R3) || (now_k & PK_RESET)) {   // level again, no zoom
         g_cam.roll = g_roll_deg = 0;
         g_cam.zoom = 1;
+        if (g_cam_mode >= GAME) grab();   // as the game has it
     }
     float speed = 0.45f * std::pow(1.65f, g_speed);   // 5: 5.5 m/s, 10: 67 m/s
     if ((b & D1_L3) || (k.keys & PK_FAST)) speed *= 4;
@@ -709,7 +921,7 @@ bool input(float dt, bool* redraw) {
         const V3 d = g_cam.pos - q.pos;
         if (d.x * d.x + d.z * d.z < 64) g_cam.pos.y = std::max(g_cam.pos.y, q.pos.y - 0.15f);
     }
-    *redraw |= memcmp(&old, &g_cam, sizeof old) != 0;
+    *redraw |= memcmp(&old, &g_cam, sizeof old) != 0 || g_grab > 0;
     return true;
 }
 
@@ -765,17 +977,20 @@ void next_frame() {
 void update_panel() {
     overlay::PhotoPanel p;
     p.active = true;
+    p.environment = g_env;
+    p.saved = !custom_env::changed();
     p.shown = g_panel;
     p.keyboard = g_keyboard;
     p.tab = g_tab;
     p.sel = g_sel[g_tab];
-    for (const char* t : kTabs) p.tabs.push_back(t);
+    if (g_env) p.tabs.assign(std::begin(kEnvTabs), std::end(kEnvTabs));
+    else p.tabs.assign(std::begin(kTabs), std::end(kTabs));
     for (const Row& r : rows(g_tab)) {
         overlay::PhotoPanel::Row o;
         o.name = r.name;
         o.value = r.text ? r.text() : "";
         o.frac = fraction(r);
-        o.action = !r.f && !r.i;
+        o.action = r.action();
         p.rows.push_back(o);
     }
     p.capturing = g_capture || g_saving > 0;
@@ -813,6 +1028,7 @@ std::string save_path() {
 }  // namespace
 
 bool active() { return g_on.load(std::memory_order_relaxed); }
+bool environment() { return active() && g_env.load(std::memory_order_relaxed); }
 void request_toggle() { g_request = 1; }
 
 void car_substep(u32 car) {
@@ -836,7 +1052,7 @@ bool ticks(PPUContext& c) {
     g_views = 0;
     const int request = g_request.exchange(0);
     if (!g_on) {
-        bool want = request == 2 || (request == 1 && g_pause_menu);
+        bool want = request >= 2 || (request == 1 && g_pause_menu);
         static bool l3 = true;
         if (available() && replay_or_tv()) {
             const bool held = (host::pad_state().digital1 & D1_L3) != 0;
@@ -846,7 +1062,7 @@ bool ticks(PPUContext& c) {
             l3 = true;
         }
         if (!want || !available()) return false;
-        open();
+        open(request == 3);
     } else if (request == 1) {
         close();
         return false;
@@ -860,10 +1076,19 @@ bool ticks(PPUContext& c) {
         return false;
     }
     if (!g_focus_mode) g_focus_dist = std::clamp(auto_focus_dist(), 0.5f, 400.0f);
+    if (g_env) {
+        custom_env::light_apply(c);
+        custom_env::apply();
+        g_frame = {};
+        g_sub = {};
+        update_panel();
+        c.r[31] = 0;
+        return true;
+    }
     if (redraw) g_still = 0, g_picture++;
     next_frame();
     {
-        const Look l = make_look();
+        const Look l = make_look(g_filters);
         std::lock_guard lk(g_m);
         g_look = l;
     }
@@ -885,6 +1110,7 @@ bool ticks(PPUContext& c) {
 // out: the PlayerCam output (hle_camera.cpp)
 void view(u32 out) {
     g_views++;
+    custom_env::view();
     if (!g_on) {
         g_view.pos = ldv(out + 0xB0);
         g_view.f = ldv(out + 0xA0);
@@ -893,6 +1119,19 @@ void view(u32 out) {
         g_view.car = ctl && mem::readable(ctl, 0x28) ? ld32(ctl + 0x24) : 0;
         g_view.at = time_usec();
         return;
+    }
+    if (g_env) return;
+    if (g_grab > 0 && g_cam_mode >= GAME) {   // the game's camera, which stands from now on
+        g_grab--;
+        const V3 r = ldv(out + 0x80), f = ldv(out + 0xA0);
+        g_cam.pos = ldv(out + 0xB0);
+        look_at({}, f);
+        const Axes level = axes(g_cam.yaw, g_cam.pitch, 0);
+        g_cam.roll = std::atan2(dot(r, level.u), dot(r, level.r));
+        g_roll_deg = g_cam.roll / kDeg;
+        g_cam.fov = std::clamp(ldf32(out + 0x100) * 2 / kDeg, 10.0f, 110.0f);
+        g_cam.zoom = 1;
+        g_near = ldf32(out + 0x104);
     }
     Axes a = axes(g_cam.yaw, g_cam.pitch, g_cam.roll);
     V3 pos = g_cam.pos;
@@ -922,13 +1161,28 @@ void view(u32 out) {
     stf32(out + 0xE0, a.r.z); stf32(out + 0xE4, a.u.z); stf32(out + 0xE8, a.f.z);
     stf32(out + 0xF0, -dot(pos, a.r)); stf32(out + 0xF4, -dot(pos, a.u)); stf32(out + 0xF8, -dot(pos, a.f));
     stf32(out + 0x100, half_fov(zoom));
-    stf32(out + 0x104, 0.2f);
+    stf32(out + 0x104, g_cam_mode >= GAME ? g_near : 0.2f);
+}
+
+int camera_id() {
+    if (!g_on) return CAM_GAME;
+    if (g_env) return g_env_cam > 0 && g_env_cam < (int)g_env_cams.size() ? g_env_cams[g_env_cam] : CAM_GAME;
+    return g_cam_mode >= GAME ? g_cam_mode - GAME : 0;
+}
+u32 camera_car() {
+    const Car* c = focus_car();
+    return g_on && !g_env && g_cam_mode >= GAME && c ? c->car : 0;
+}
+void note_camera(int id, bool replay) {
+    if (g_on) return;
+    g_game_id = id;
+    g_game_replay = replay;
 }
 
 // Row vectors: clip = v * P. A shift of the picture by s is s * w on x and y; the lens' offset is taken back at the focus
 // distance, so what lies there does not move.
 void projection(u32 m) {
-    if (!g_on) return;
+    if (!g_on || g_env) return;
     const float R = lens_radius(), d = std::max(g_focus_dist, 0.3f);
     const float sx = 2 * g_frame.jx / (1280 * rsx::res_scale_x()) + g_sub.lx * R / d * ldf32(m);
     const float sy = 2 * g_frame.jy / (720 * rsx::res_scale_y()) + g_sub.ly * R / d * ldf32(m + 0x14);
@@ -946,6 +1200,10 @@ void projection(u32 m) {
 // car), and held while the samples are taken. EXPOSURE changes it, so bright and dark parts keep their detail.
 void exposure(double& target, double& adapted, float geometry, float range) {
     static double before = 0, held = 0;   // before: the game's, put back at the end
+    if (g_on && g_env) {   // the game's own, reached at once
+        adapted += (target - adapted) * 0.5;
+        return;
+    }
     if (!g_on) {
         if (before > 0) adapted = before;
         before = held = 0;
@@ -955,7 +1213,7 @@ void exposure(double& target, double& adapted, float geometry, float range) {
     if (g_frame.state == Frame::LIVE || held <= 0) {
         double l = target;
         if (geometry > 0) l = std::min(l, geometry * (range > 0 ? std::min(range, 2.0f) : 2.0));
-        l /= std::exp2(g_ev);
+        l /= std::exp2(g_filters.ev);
         held = held > 0 ? held + (l - held) * 0.5 : l;
     }
     target = adapted = held;
@@ -966,7 +1224,8 @@ bool lua(const std::string& name, bool& value) {
     const std::string what = name.substr(11);
     if (what == "available") value = available();
     else if (what == "enter") g_request = 2, value = true;
-    else if (what == "active") value = g_on || g_request == 2;
+    else if (what == "environment") g_request = 3, value = true;
+    else if (what == "active") value = g_on || g_request >= 2;
     else if (what == "menu") g_pause_menu = value = true;
     else if (what == "menu_closed") g_pause_menu = false, value = true;
     else return false;
@@ -989,9 +1248,15 @@ bool replay_latch(u32 buttons) {
     return g_latch_replay;
 }
 
-void queue_flip(u64 n) { g_tags[n & 15] = g_on ? g_frame : Frame{}; }
+void queue_flip(u64 n) {
+    g_tags[n & 15] = g_on ? g_frame : Frame{};
+    custom_env::queue_flip(n);
+}
 
-void begin_flip(u64 n) { g_shown = g_tags[n & 15]; }
+void begin_flip(u64 n) {
+    g_shown = g_tags[n & 15];
+    custom_env::begin_flip(n);
+}
 const Frame& frame() { return g_shown; }
 bool skip_present() {
     static u64 last = 0;
@@ -1000,11 +1265,12 @@ bool skip_present() {
     last = now;
     return false;
 }
-bool turbo() { return g_on && g_frame.state != Frame::HOLD; }
+bool turbo() { return g_on && !g_env && g_frame.state != Frame::HOLD; }
 
-bool dry_lens() { return g_on && g_dry; }
-bool lod0_only() { return g_on && g_lod0; }
-bool hide_draw(u32 offset, bool blend, bool depth_test) {
+bool dry_lens() { return g_on && !g_env ? g_dry.load() : custom_env::dry_lens(); }
+bool lod0_only() { return g_on && !g_env && g_lod0; }
+bool hide_draw(u32 offset, bool blend, bool depth_test, u64 fh) {
+    if (g_env && custom_env::streaks(fh)) return false;   // (the picture as in the race)
     return g_on && blend && !depth_test && rsx::is_display(offset);
 }
 void lost() { g_lost = true; }
