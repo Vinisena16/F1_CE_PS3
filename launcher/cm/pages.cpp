@@ -1035,15 +1035,24 @@ void rims_detail(Json& t) {
     ImGui::Dummy(ImVec2(0, 8 * S));
     group_title("Pictures");
     card_grid_begin(260);
-    for (const auto& [key, title] : {std::pair{"rim", "Rim"}, std::pair{"rim_blurred", "Rim, spinning (blurred)"}, std::pair{"rim_normal", "Rim normal map"}}) {
-        const Json* r = info->get(key);
-        if (!r) {
-            card({title, "", ""});
-            continue;
-        }
-        const std::string shared = names(r->get("shared"));
-        card({title, pack_path(r->str("rel")), shared.empty() ? "Used by this car only" : "Shared with: " + shared});
-    }
+    // the pictures (cm_backend.py, season_pack.wheel_cards): rims, then the sidewall, then the treads
+    const Json* cards = info->get("cards");
+    auto wheel_cards = [&](bool treads) {
+        if (cards)
+            for (const Json& c : cards->a) {
+                const std::string title = c.str("title"), rel = c.str("rel"), extra = c.str("note");
+                if ((title.rfind("Tyre tread", 0) == 0) != treads) continue;
+                if (rel.empty()) {
+                    card({title, "", ""});
+                    continue;
+                }
+                const Json* sh = c.get("shared");
+                const std::string users = !sh || sh->a.empty() ? "Used by this car only"
+                                          : sh->a.size() >= 10 ? "Shared by every 2006 car" : "Shared with: " + names(sh);
+                card({title, pack_path(rel), users + (extra.empty() ? "" : ". " + extra)});
+            }
+    };
+    wheel_cards(false);
     std::vector<std::string> side;
     if (const Json* sv = info->get("side"))
         for (const Json& x : sv->a) side.push_back(x.s);
@@ -1052,12 +1061,10 @@ void rims_detail(Json& t) {
         if (lower(f).find("blur0") != std::string::npos) { s0 = f; break; }
     if (s0.empty() && !side.empty()) s0 = side[0];
     const std::string users = names(info->get("side_users"));
-    card({"Tyre sidewall", s0.empty() ? "" : pack_path(s0),
-          side.empty() ? "" : std::to_string(side.size()) + " versions (Blur0-3); " + (users.empty() ? "Used by this car only" : "Shared with: " + users)});
-    for (const auto& [key, title] : {std::pair{"tread_dry", "Tyre tread (dry)"}, std::pair{"tread_wet", "Tyre tread (wet)"}}) {
-        const std::string f = info->str(key);
-        card({title, f.empty() ? "" : pack_path(f), f.empty() ? "" : "shared by every car"});
-    }
+    if (!maker.empty())   // (a classic car's sidewall is one picture with its rim: above)
+        card({"Tyre sidewall", s0.empty() ? "" : pack_path(s0),
+              side.empty() ? "" : std::to_string(side.size()) + " versions (Blur0-3); " + (users.empty() ? "Used by this car only" : "Shared with: " + users)});
+    wheel_cards(true);
     card_grid_end();
 }
 

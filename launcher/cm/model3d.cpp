@@ -492,11 +492,11 @@ void reset_camera() {
 
 // ---------------------------------------------------------------- the driver in the car
 // The cache (cm_backend.py driver_model, made once from the game files, next to the launcher): the in-car driver
-// seated, his body, helmet shapes, vents, each team's steering wheel and the classic cars' heads, in the driver's own
+// seated, his body, helmet shapes, vents, each team's steering wheel and the classic cars' heads and bodies, in the driver's own
 // space (origin = the car's driverposition node). Shown with the pack's pictures: the team's in-car overalls and
 // arms, its steering wheel, the first driver's helmet.
 std::string driver_dir() { return join(A.launcher_dir, "content_manager_driver"); }
-const int DRIVER_MODEL_VERSION = 1;   // (cm_backend.py)
+const int DRIVER_MODEL_VERSION = 2;   // (cm_backend.py)
 bool driver_info(Json& info) {
     std::string t;
     return read_file(join(driver_dir(), "driver.json"), t) && parse(t, info) && info.get("version") &&
@@ -518,6 +518,9 @@ std::vector<Part> driver_parts(const std::string& team) {
         return p;
     };
     std::vector<Part> out;
+    // the body: a classic car's driver has his own (with its own overalls), else the 2006 one in the team's
+    const Json* bodies = info.get("bodies");
+    const bool classic = bodies && bodies->get(team);
     const std::string arms = first_file({"CARS/" + team + "/driver/InCarArmsHiRes.png", "CARS/" + team + "/driver/InCarArms.png"}),
                       suit = first_file({"CARS/" + team + "/driver/InCarOverallsHiRes.png", "CARS/" + team + "/driver/InCarOveralls.png"});
     Rules body;
@@ -525,7 +528,7 @@ std::vector<Part> driver_parts(const std::string& team) {
         const std::string i = lower(image);
         return i.find("arms") != std::string::npos ? arms : i.find("lowbody") != std::string::npos ? suit : std::string();
     };
-    out.push_back(part("Body.glb", body));
+    out.push_back(classic ? part(bodies->str(team), {}) : part("Body.glb", body));
     // the head: a classic car's own, else the first driver's helmet shape, vent and paint
     const Json* heads = info.get("heads");
     if (heads && heads->get(team)) {
@@ -1179,7 +1182,7 @@ Part tyre_part(const std::string& id, int level, std::string* sub) {
     std::string rim, side, tread;
     if (const Json* teams = A.season.rims.get("teams"); teams && teams->get(id)) {
         const Json& info = *teams->get(id);
-        if (const Json* r = info.get("rim")) rim = r->str("rel");
+        rim = info.str("rim");
         if (const Json* sd = info.get("side"))
             for (const Json& f : sd->a)
                 if (side.empty() || lower(f.s).find("blur0") != std::string::npos) side = f.s;

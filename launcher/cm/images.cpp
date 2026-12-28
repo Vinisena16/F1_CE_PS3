@@ -60,6 +60,16 @@ bool decode(const std::string& path, Pixels& out, std::string& err) {
     return true;
 }
 
+// a normal map as the game stores it (X in the alpha, no red: season_pack.py exports it so) is shown as the usual
+// blue one; an ordinary one is left as it is
+void show_normal(const std::string& path, Pixels& p) {
+    const std::string st = lower(stem(path));
+    if (st.size() < 2 || st.compare(st.size() - 2, 2, "_n") != 0) return;
+    for (size_t i = 0; i < p.px.size(); i += 4)
+        if (p.px[i]) return;
+    for (size_t i = 0; i < p.px.size(); i += 4) p.px[i] = p.px[i + 3], p.px[i + 3] = 255;
+}
+
 // a 2x2 box filter (gtf.mip_chain's: a 1 pixel wide side uses its one pixel twice)
 Pixels half(const Pixels& p) {
     Pixels o;
@@ -96,6 +106,7 @@ void worker() {
         }
         Done d{key, mtime(path), std::make_shared<Pixels>(), 0, 0, {}};
         if (decode(path, *d.px, d.err)) {
+            show_normal(path, *d.px);
             d.w = d.px->w;
             d.h = d.px->h;
             while (!full && std::max(d.px->w, d.px->h) > THUMB) *d.px = half(*d.px);

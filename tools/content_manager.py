@@ -1296,6 +1296,9 @@ class App(tk.Tk):
 
     def load_manifest(self):
         self.manifest = self.load_json('template.json') or {}
+        if n := season_pack.drop_unused_textures(self.pack, self.manifest):
+            (self.pack / 'template.json').write_text(json.dumps(self.manifest, indent=1), newline='\n')
+            self.log(f'{self.pack.name}: {n} rim pictures the game never uses removed (WHEELS/Alloys/*_Blurred_N)')
         self.roles = self.manifest.get('teams')
         if self.roles is None and self.manifest:
             # packs made before 2026-11-14: find the livery roles in the game's models now
@@ -1320,6 +1323,9 @@ class App(tk.Tk):
             (self.pack / 'template.json').write_text(json.dumps(self.manifest, indent=1), newline='\n')
             self.status_var.set('Ready')
             self.log(f'{self.pack.name}: {n} reflection masks added (cars that had one reflectivity all over)')
+        # the rims the database spells in another case than the files (Red Bull, Toro Rosso): packs made before 2026-12-28
+        for team, roles in (self.roles or {}).items():
+            roles.update(season_pack.wheel_roles(self.ents or {'cars': []}, team, self.manifest.get('files', {})))
 
     def pack_rel(self, path):
         try:

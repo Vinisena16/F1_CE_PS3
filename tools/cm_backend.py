@@ -193,7 +193,7 @@ def usrdir(game):
 
 
 ORIGINALS = {}      # usrdir -> the game's entities export (read once)
-ROLES = {}          # pack folder -> the livery / wheel roles of its teams (from open, for rims)
+FILES = {}          # pack folder -> the pack paths template.json lists (from open, for rims)
 
 
 def original_of(usr):
@@ -232,6 +232,9 @@ def cmd_open(a):
     if ents and entities.migrate(ents):
         log.append('DATABASE/entities.json: older field names updated (saved with the next Save)')
     manifest = load_json(pack / 'template.json') or {}
+    if n := season_pack.drop_unused_textures(pack, manifest):
+        (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
+        log.append(f'{pack.name}: {n} rim pictures the game never uses removed (WHEELS/Alloys/*_Blurred_N)')
     roles = manifest.get('teams')
     if roles is None and manifest:
         # packs made before 2026-11-14: the livery roles found in the game's models now
@@ -254,7 +257,7 @@ def cmd_open(a):
         (pack / 'template.json').write_text(json.dumps(manifest, indent=1), newline='\n')
         log.append(f'{pack.name}: {n} track map dots added (CARS/<team>/ui/MapIcon.png)')
     roles = roles or {}
-    ROLES[str(pack)] = roles
+    FILES[str(pack)] = list(manifest.get('files', {}))
     dyn = load_json(pack / 'DATABASE' / 'dynamics.json')
     if dyn and season_pack.dynamics.migrate(dyn):
         log.append('DATABASE/dynamics.json: older field names updated (saved with the next Save)')
@@ -331,20 +334,19 @@ def cmd_open(a):
 
 
 def cmd_rims(a):
-    """Per team: the rim files and who shares them, the tyre maker (sidewall set) and its users, the treads."""
+    """Per team: the rim and tread pictures and who shares them (cards), the tyre maker (sidewall set) and its users;
+    rim and tread_dry: what the 3D tyres show."""
     pack = Path(a['pack'])
-    roles = ROLES.get(str(pack), {})
     ents = {'cars': a.get('cars') or []}
     teams = a.get('teams') or []
+    # found again from the cars as they are now: template.json keeps what the pack was made with (and before
+    # 2026-12-28 without the rims the database spells in another case: Red Bull, Toro Rosso)
+    roles = {t: season_pack.wheel_roles(ents, t, FILES.get(str(pack), [])) for t in teams}
     makers = season_pack.tyre_makers(pack)
     out = {}
     for tid in teams:
-        r = roles.get(tid, {})
-        t = {}
-        for key in ('rim', 'rim_blurred', 'rim_normal'):
-            rel = r.get(key)
-            if rel:
-                t[key] = {'rel': rel, 'shared': [x for x in teams if x != tid and roles.get(x, {}).get(key) == rel]}
+        r = roles[tid]
+        t = {'cards': season_pack.wheel_cards(tid, r, roles), 'rim': r.get('rim')}
         car = season_pack.car_of(ents, tid)
         # the classic cars' wheels are part of the car model: no tyre maker to choose
         maker = season_pack.tyre_maker_of(car, makers) if car and car.get('wheels_wad') else None
@@ -354,9 +356,7 @@ def cmd_rims(a):
         t['side'] = side
         t['side_users'] = [x for x in teams if x != tid and maker and
                            season_pack.tyre_maker_of(season_pack.car_of(ents, x) or {}, makers) == maker]
-        tread = r.get('tread') or []
-        for key, word in (('tread_dry', 'dry_blur0_ca'), ('tread_wet', 'wet_blur0_ca')):
-            t[key] = next((x for x in tread if word in x.lower()), None)
+        t['tread_dry'] = next((x for x in r.get('tread') or [] if 'dry_blur0_ca' in x.lower()), None)
         out[tid] = t
     return {'makers': {n: season_pack.SIDEWALLS + p for n, p in makers.items()},
             'builtin': list(season_pack.TYRE_MAKERS), 'teams': out}
@@ -513,7 +513,7 @@ def cmd_engine_decode(a):
     return {'file': str(tmp)}
 
 
-DRIVER_MODEL_VERSION = 1
+DRIVER_MODEL_VERSION = 2       # (model3d.cpp has it too)
 
 
 def cmd_driver_model(a):
@@ -525,24 +525,36 @@ def cmd_driver_model(a):
     out.mkdir(parents=True, exist_ok=True)
     (out / 'driver.json').unlink(missing_ok=True)
 
-    def write(archive, path, name):
-        scene = game.scene(archive, path)
-        if scene is None:
+    def write(archive, path, name, anim=None):
+        data = game.unpack(archive, path)
+        if data is None:
             return None
+        try:
+            scene = season_pack.sg.SceneGraph(data, inline=True)     # (the Alfa Romeo 158's are the other mesh kind)
+        except ValueError as e:
+            print(f'{path}: skipped ({e})', file=sys.stderr)
+            return None
+        if anim:        # full left ... full right: the middle is straight ahead
+            season_pack.sg.set_pose(scene, anim, len(next(iter(anim.values()))) // 2)
         season_pack.sg.cmd_gltf(scene, out / f'{name}.glb', pose=True)
         return f'{name}.glb'
     write('offline.wad', 'Animations/Driver/Body/Body.sg', 'Body')
     for n in ['Helmet0', 'Helmet1', 'Helmet2'] + [f'Vent{k}' for k in range(6)]:
         write('offline.wad', f'Animations/Driver/Helmet/{n}.sg', n)
-    info = {'version': DRIVER_MODEL_VERSION, 'wheels': {}, 'dashes': {}, 'heads': {}}
+    info = {'version': DRIVER_MODEL_VERSION, 'wheels': {}, 'dashes': {}, 'heads': {}, 'bodies': {}}
     for team, files in season_pack.STEERING_MODELS.items():
         for archive, path, _ in files:
             kind = 'dashes' if 'Dash' in path else 'wheels'
-            if f := write(archive, path, ('Dash_' if kind == 'dashes' else 'Wheel_') + team):
+            folder, anim = path.rsplit('/', 1)[0], None
+            if '/Classics/' in path:    # their files' own skeleton can be in the middle of a turn (Cooper, Alfa Romeo)
+                data = game.unpack(archive, f'{folder}/Steer.anim')
+                anim = data and season_pack.sg.read_anim(data)
+            if f := write(archive, path, ('Dash_' if kind == 'dashes' else 'Wheel_') + team, anim):
                 info[kind][team] = f
-            if '/Classics/' in path and kind == 'wheels':     # the classic cars' drivers wear their own head
-                if f := write(archive, path.rsplit('/', 1)[0] + '/Head.sg', 'Head_' + team):
-                    info['heads'][team] = f
+            if '/Classics/' in path and kind == 'wheels':     # the classic cars' drivers have their own head and body
+                for part, key in (('Head', 'heads'), ('Body', 'bodies')):
+                    if f := write(archive, f'{folder}/{part}.sg', f'{part}_{team}', anim):
+                        info[key][team] = f
     (out / 'driver.json').write_text(json.dumps(info, indent=1), encoding='utf-8', newline='\n')
     return info
 

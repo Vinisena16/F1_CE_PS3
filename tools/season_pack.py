@@ -105,7 +105,7 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     (the rigid one-bone kind: in-car and garage helmets; not the classic heads);
                                     <shape>.glb next to it, as the car's
   DRIVERS/<id>/ui/*.png             pre-race photo, driver select picture
-  WHEELS/Alloys/*.png               wheel rims (colour _CA, normal _N, _Blurred_ for spinning wheels); a car names its
+  WHEELS/Alloys/*.png               wheel rims (colour _CA, normal _N, _Blurred_CA for spinning wheels); a car names its
                                     rims in the database, several cars share some (Alloy_Default: Honda, MF1, Super
                                     Aguri): template.json "teams" lists each team's
   WHEELS/SideWalls/*.png, Tred/     tyre sidewalls (per tyre maker: _BS Bridgestone, _M Michelin; <classic>_SideWall:
@@ -595,6 +595,8 @@ def encode_texture(job):
     if src.suffix == '.png':
         w, h, px = gtf.shrink(*merged_pixels(pack, rel, mrel, mask_changed), limit)
         kind = 'A8R8G8B8' if menu and w * h <= MENU_UNCOMPRESSED else None
+        if like.kind == 'DXT5' and Path(rel).stem.lower().endswith('_n'):
+            px = gtf.packed_normal(px)      # (every DXT5 _n texture of the game has X in the alpha)
         return gtf.gtf_from_rgba(w, h, gtf.flip_rows(w, h, px), like, kind)
     return sg.texture_from_file(src, like, flip=True, limit=limit)
 
@@ -916,30 +918,107 @@ def build_driver_positions(game, pack, outputs, selected):
             print(f'{team}: driver position ' + ', '.join(f'{k} {new[k]:g} (game {orig[k]:g})' for k in changed))
 
 
+def unused_texture(path):
+    """Whether a texture (pack or wad path) is one the game never loads: the spinning rims' normal maps, on the disc for
+    Default, McLaren and Williams (it makes only the _Blurred_CA name and keeps the rim's one normal map)."""
+    lo = path.lower()
+    return 'wheels/alloys/' in lo and lo.rsplit('.', 1)[0].endswith('_blurred_n')
+
+
+def drop_unused_textures(pack, manifest):
+    """Takes the unused textures out of a pack made before 2026-12-28 (template.json, and the PNG unless it was edited:
+    then it stays, build ignores it). Returns how many; the caller writes template.json."""
+    rels = [rel for rel in manifest.get('files', {}) if unused_texture(rel)]
+    for rel in rels:
+        info, png = manifest['files'].pop(rel), Path(pack) / rel
+        if png.exists() and sha1(png) == info.get('sha1'):
+            png.unlink()
+    for roles in (manifest.get('teams') or {}).values():
+        roles.pop('rim_blurred_normal', None)
+    return len(rels)
+
+
 def wheel_roles(ents, team, files):
-    """The wheel files a team's car names (entities cars: rims colour / normal, tyre sidewall and tread)."""
+    """The wheel files a team's car names (entities cars: rims colour / normal, tyre sidewall and tread). The game
+    finds files whatever their case, and the database spells some otherwise (Alloy_RedBull_CA, the file
+    Alloy_Redbull_CA): the names returned are the files'."""
     car = car_of(ents, team)
     if car is None:
         return {}
+    by_lower = {f.lower(): f for f in files if f.startswith('WHEELS/')}
+
     def rel_of(p):
-        return 'WHEELS/' + '/'.join(p.replace('\\', '/').split('/')[3:]).rsplit('.', 1)[0] + '.png' if p else None
+        rel = 'WHEELS/' + '/'.join(p.replace('\\', '/').split('/')[3:]).rsplit('.', 1)[0] + '.png' if p else None
+        return rel and by_lower.get(rel.lower(), rel)
     out = {}
     colour, normal = rel_of(car.get('rim_colour_texture')), rel_of(car.get('rim_normal_texture'))
     for key, rel in (('rim', colour), ('rim_normal', normal)):
         if rel and rel in files:
             out[key] = rel
     if colour:
-        blurred = colour.replace('_CA.png', '_Blurred_CA.png')
-        if blurred in files:
-            out['rim_blurred'] = blurred
-        bn = colour.replace('_CA.png', '_Blurred_N.png')
-        if bn in files:
-            out['rim_blurred_normal'] = bn
+        spinning = by_lower.get(colour.lower().replace('_ca.png', '_blurred_ca.png'))
+        if spinning and spinning != colour:
+            out['rim_blurred'] = spinning
     for key, field in (('sidewall', 'tyre_sidewall_texture'), ('tread', 'tyre_tread_texture')):
         base = rel_of((car.get(field) or '') + '.x') if car.get(field) else None
         if base:
             stem = base.rsplit('.', 1)[0].lower()
             out[key] = sorted(f for f in files if f.lower().startswith(stem))
+    return out
+
+
+# the classic cars' wheel pictures in their own models (CARS/<team>/livery/<name>.png): the rim and the tyre side are one
+# picture; in races their sidewall set (WHEELS/SideWalls/<car>_SideWall_Blur0-3) is drawn in its place
+CLASSIC_WHEELS = {
+    'Lotus72e': {'wheel': 'lotus72_wheel_1', 'wheel_normal': 'lotus72_wheel_n', 'tread': 'lotus72_tread',
+                 'tread_normal': 'lotus72_tread_n'},
+    'CooperClimax': {'wheel': 'cooperclimax_tyreside', 'badge': 'cooperwheelbadge', 'tread': 'cooperclimax_tred'},
+    'RenaultRS01': {'wheel': 'renaultrs01_tyre_wall', 'wheel_normal': 'renaultrs01_tyre_wall_n',
+                    'tread': 'renaultrs01_tyre_tred', 'tread_normal': 'renaultrs01_tyre_tred_n'},
+    'HondaRA272': {'wheel_normal': 'hondara272_wheel_1_n', 'tread': 'lotustread', 'tread_normal': 'hondara272_tread_n'},
+    'Lotus49c': {'wheel': 'lotus49c_wheel_ca', 'tread': 'lotus49c_tred_ca', 'tread_normal': 'lotus49c_tred_n'},
+    'WilliamsFW18': {'wheel': 'williamsfw18_tyre_ca', 'wheel_normal': 'williamsfw18_tyre_n',
+                     'tread': 'williamsfw18_tred_s', 'tread_normal': 'williamsfw18_tred_n'},
+    'WilliamsFW06': {'wheel': 'williamsfw06_tyre_ca', 'wheel_normal': 'williamsfw06_tyre_n', 'rim': 'uber_alloy',
+                     'tread': 'williamsfw06_tred_s', 'tread_normal': 'williamsfw06_tred_n'},
+    'Alfa158': {'wheel': 'alfaromeo158_wheeltexture', 'wheel_normal': 'alfaromeo158_wheeltexture_n',
+                'tread': 'alfaromeo158_tyretred_ca', 'tread_normal': 'alfaromeo158_tyretred_n'}}
+NORMAL_NOTE = 'A normal map (bumps), green = up; an ordinary RGB one works'
+
+
+def wheel_cards(team, roles, teams_roles):
+    """The rim and tyre pictures of a team for the Content Manager (its wheel_roles; teams_roles: every team's):
+    [{title, rel or None, shared: the other teams that use the file, note}]."""
+    def shared(key, rel):
+        return [t for t, r in teams_roles.items() if t != team and rel and r.get(key) == rel]
+
+    def card(title, rel, note='', users=()):
+        return {'title': title, 'rel': rel, 'note': note, 'shared': list(users)}
+    out = []
+    if team in CLASSIC_WHEELS:
+        for n, rel in enumerate(roles.get('sidewall') or []):
+            out.append(card('Wheel in races: rim and tyre side' if not n else f'Wheel in races, spinning ({n})', rel,
+                            '' if not n else 'The higher the number, the faster the wheel turns'))
+        own = {k: f'CARS/{team}/livery/{v}.png' for k, v in CLASSIC_WHEELS[team].items()}
+        for key, title, note in (('wheel', "The car model's own wheel", 'The garage car; races draw the pictures above'),
+                                 ('wheel_normal', 'Wheel normal map', NORMAL_NOTE), ('rim', 'Rim colour', ''),
+                                 ('badge', 'Wheel nut badge', ''), ('tread', 'Tyre tread', ''),
+                                 ('tread_normal', 'Tyre tread bump map', NORMAL_NOTE)):
+            if key in own:
+                out.append(card(title, own[key], note))
+        return out
+    for key, title, note in (('rim', 'Rim', ''), ('rim_blurred', 'Rim, spinning (blurred)', ''),
+                             ('rim_normal', 'Rim normal map', 'Also used when spinning. ' + NORMAL_NOTE)):
+        rel = roles.get(key)
+        out.append(card(title, rel, note, shared(key, rel)))
+    tread = {Path(f).stem.lower(): f for f in roles.get('tread') or []}
+    for kind, word in (('dry', 'dry'), ('intermediate', 'inter'), ('wet', 'wet')):
+        for end, title, note in (('ca', f'Tyre tread ({kind})', ''), ('n', f'Tyre tread bump map ({kind})', NORMAL_NOTE)):
+            rel = next((f for s, f in tread.items() if s.endswith(f'_{word}_blur0_{end}')), None)
+            spinning = sum(s.endswith(f'_{end}') and f'_{word}_blur' in s for s in tread) - 1
+            if spinning > 0:
+                note += ('. ' if note else '') + f'Spinning: Blur1-{spinning}, next to it'
+            out.append(card(title, rel, note, shared('tread', roles.get('tread'))))
     return out
 
 
@@ -1235,6 +1314,8 @@ def standalone_sources(game, ents):
         parts = lo[:-4].split('/')
         orig = n.replace('\\', '/')[:-4].split('/')
         rel = None
+        if unused_texture(lo):
+            continue
         if lo.startswith('models/textureswaps/wheels/'):
             rel = 'WHEELS/' + '/'.join(orig[3:])
         elif lo == 'animations/driver/lcddisplaysource.gtf':
@@ -2066,6 +2147,7 @@ def cmd_build(usrdir, pack, only=None):
     cache = build_cache.Cache(pack / build_cache.FOLDER, build_cache.tools_digest())
     game = Game(usrdir, cache)
     manifest = json.loads((pack / 'template.json').read_text())
+    drop_unused_textures(pack, manifest)
     if only:
         # the garage sheets (PATCHES) are made from the CREW folders
         only = set(only) | ({'PATCHES'} if any(o.split('/')[0] == 'CREW' for o in only) else set())

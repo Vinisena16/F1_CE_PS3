@@ -629,6 +629,18 @@ def gtf_from_rgba(w, h, rgba: bytes, like: Gtf = None, kind=None) -> bytes:
     return bytes(hdr) + data + bytes([0xEE]) * (padded - size)
 
 
+def packed_normal(rgba: bytes):
+    """The pixels of a normal map as the game stores them: X in the alpha, Y (green, up as in OpenGL) and Z (blue) in
+    place, red 0. An ordinary one (X in the red, opaque) is converted, the game's own layout is returned as it is."""
+    red = rgba[0::4]
+    if min(rgba[3::4], default=0) < 255 or not any(red):
+        return rgba
+    px = bytearray(rgba)
+    px[3::4] = red
+    px[0::4] = bytes(len(red))
+    return bytes(px)
+
+
 def half(w, h, rgba: bytes):
     """(w, h, RGBA) at half the size (at least 1x1), a 2x2 box filter."""
     nw, nh = max(1, w // 2), max(1, h // 2)

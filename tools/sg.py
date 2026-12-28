@@ -203,6 +203,55 @@ class Mesh:
             return list(struct.iter_unpack(f'>{off}x{count}{code}{rest}x', self.image[base:base + n * stride]))
         return [struct.unpack_from(f'>{count}{code}', self.image, base + v * stride + off) for v in range(n)]
 
+    def influences(self, batch, nv):
+        """[(bone, weight)] of each vertex of a batch of a skinned mesh."""
+        return skin_influences(self.image, struct.unpack_from('>I', self.image, struct.unpack_from(
+            '>I', self.image, 0x30)[0] + 4 * batch)[0], nv)
+
+
+class InlineMesh:
+    """Geometry of a Mesh node of storage kind 0 (the Alfa Romeo 158 driver's body, head and steering wheel): the
+    vertex arrays one after the other instead of a GPU image. Only to look at (SceneGraph inline=True): the import and
+    the build write the other kind. After the header's first 40 bytes: u32 vertices, u32 stride (interleaved, not
+    used), u32 attributes, per attribute u32 hash, u8 offset, u8 components, u8 type, u8 0; each attribute's array,
+    packed; u32 indices, u32 index size (2), the triangle list; then as the other kind's header ends: u32 first index,
+    u32 indices, u16 4."""
+    SIZES = {**ATTR_SIZES, 7: 1}
+    WEIGHTS, BONES = 0x44571D09, 0x5EB2752A     # 3 weights + how many bones (the 4th weight: the rest); 4 bone indices
+
+    def __init__(self, r):
+        self.header = r.bytes(40)
+        self.image = b''
+        n, _, nattr = r.u32(), r.u32(), r.u32()
+        layout = [(r.u32(), r.bytes(4)) for _ in range(nattr)]
+        self.attrs, raw = {}, {}
+        for h, (_, count, ty, _) in layout:
+            code = {2: 'f', 3: 'e', 1: 'B', 4: 'h', 5: 'H', 7: 'B'}.get(ty)
+            if code is None:
+                raise ValueError(f'attribute type {ty} not handled')
+            raw[h] = list(struct.iter_unpack(f'>{count}{code}', r.bytes(n * count * self.SIZES[ty])))
+            if h in ATTR_NAMES:
+                self.attrs[ATTR_NAMES[h]] = raw[h]
+        ni, size = r.u32(), r.u32()
+        if size != 2:
+            raise ValueError(f'index size {size} not handled')
+        idx = struct.unpack(f'>{ni}H', r.bytes(2 * ni))
+        self.tris = list(zip(idx[0::3], idx[1::3], idx[2::3]))
+        r.bytes(10)
+        self.nverts, self.ntris = n, len(self.tris)
+        self.batches = [(0, n, 0, self.ntris)]
+        self._weights, self._bones = raw.get(self.WEIGHTS), raw.get(self.BONES)
+        self.skinned = bool(self._weights and self._bones)
+
+    def influences(self, batch, nv):
+        out = []
+        for w, b in zip(self._weights, self._bones):
+            k = max(1, min(4, round(w[3])))
+            ws = [*w[:3], 1.0 - sum(w[:3])][:k]
+            total = sum(ws) or 1.0
+            out.append([(bone, x / total) for bone, x in zip(b, ws)])
+        return out
+
 
 class Material:
     def __init__(self, name, offset):
@@ -218,8 +267,9 @@ class Texture:
 
 
 class SceneGraph:
-    def __init__(self, data: bytes):
-        self.data = data
+    def __init__(self, data: bytes, inline=False):
+        """inline: also read the meshes of storage kind 0 (InlineMesh, only to look at), else a ValueError."""
+        self.data, self.inline = data, inline
         r = Reader(data)
         ver, _ = r.u16(), r.u16()
         if ver != 1:
@@ -252,9 +302,12 @@ class SceneGraph:
             node = self._transform_body(r, kind, at)
             hdr_at = r.p
             header = r.bytes(42)
+            if struct.unpack_from('>I', header, 28)[0] == 0 and self.inline:
+                r.p = hdr_at
+                return self._inline_mesh(r, node, at)
             if struct.unpack_from('>I', header, 28)[0] != 2:
-                # 2 = prebuilt GPU image (every car, helmet, driver); the front-end avatar body (and the tracks?) use
-                # another layout with an inline attribute list, not decoded yet
+                # 2 = prebuilt GPU image (every car and helmet, the drivers but one); the Alfa Romeo 158 driver, the
+                # front-end avatar body (and the tracks?) use 0, an inline attribute list (InlineMesh)
                 raise ValueError(f'mesh {node.name} at {at:#x}: storage kind '
                                  f'{struct.unpack_from(">I", header, 28)[0]} not handled')
             material = r.string()
@@ -288,6 +341,19 @@ class SceneGraph:
             return node
         raise ValueError(f'node type {kind!r} at {at:#x} not handled')
 
+    def _inline_mesh(self, r, node, at):
+        try:
+            mesh = InlineMesh(r)
+        except struct.error as e:
+            raise ValueError(f'mesh {node.name} at {at:#x} not decoded ({e})')
+        mesh.material = r.string()
+        mesh.bounds = r.f32s(6)
+        mesh.bones = [(r.string(), r.f32s(16)) for _ in range(r.u32())]
+        if any(r.u32() for _ in range(3)):       # (nothing here in the files seen; the morph targets' count last)
+            raise ValueError(f'mesh {node.name} at {at:#x}: data after the bones not handled')
+        node.mesh, node.morphs = mesh, []
+        return node
+
     def _find_materials(self):
         """UberShader nodes: string 'UberShader', u16 1, u16 ?, string name, parameters. A sampler parameter is
         u32 length + texture node name, u32 length + "Sampler<Slot>Texture", u32 hash."""
@@ -314,7 +380,8 @@ class SceneGraph:
 
     def _find_textures(self):
         """Texture nodes: string 'Texture', u16 1, u16 1, string name, u32 length + path (no hash), u32 kind:
-        0x25 = u32 size + a GTF file of that size follows, 6 = no data (placeholder)."""
+        0x25 = u32 size + a GTF file of that size follows, 6 = no data (placeholder), 5 = u32 size + a DDS file (the
+        files with InlineMesh geometry; read with inline only)."""
         d = self.data
         out = []
         for m in re.finditer(rb'\x00\x00\x00\x07Texture', d[self.resources_at:]):
@@ -331,6 +398,8 @@ class SceneGraph:
                     n = r.u32()
                     tex.gtf_at, tex.gtf_end = r.p, r.p + n
                     tex.gtf = gtf.Gtf(d[r.p:r.p + n])
+                elif kind == 5 and self.inline:
+                    tex.gtf = gtf.Gtf(gtf.build_from_dds(r.bytes(r.u32())))
                 out.append(tex)
             except (ValueError, struct.error, UnicodeDecodeError):
                 continue
@@ -550,6 +619,71 @@ def skin_influences(img, bh, nv):
     return out[:nv]
 
 
+def read_anim(data: bytes):
+    """A skeleton animation (.anim): {bone: [local matrix (12 floats) per frame]}. u32 hash, u32 size, then chunks (u32
+    hash, u32 size, data, padded to 4): the header (u16 2, u16 bones, u16 frames, u16 ?, f32 seconds per frame, ...),
+    the bone names (each ending in 0), a float per bone (the range of its scale), 6 floats per bone (the range of its
+    translation per axis, its middle), the keys, and 10 u32 per bone: where the keys of its rotation x y z w (/ 8191),
+    scale x y z and translation x y z start. A channel's keys: the first value (s16, little endian here only), then per
+    byte 0x80 n: the same n times more, 0x81: a new s16, else a signed step."""
+    chunks, p = {}, 8
+    while p + 8 <= len(data):
+        h, n = struct.unpack_from('>II', data, p)
+        chunks[h] = data[p + 8:p + 8 + n]
+        p = (p + 8 + n + 3) & ~3
+    try:
+        header, names, scales, middles, keys, starts = (chunks[h] for h in (
+            0x204FF69D, 0x3300F3C6, 0xE3ECAD5E, 0x9C5D3737, 0x265B259E, 0x48D8983A))
+    except KeyError as e:
+        raise ValueError(f'not an animation this reads (no chunk {e.args[0]:#x})')
+    bones, frames = struct.unpack_from('>HH', header, 2)
+    scales, starts = struct.unpack(f'>{bones}f', scales), struct.unpack(f'>{10 * bones}I', starts)
+    middles = struct.unpack(f'>{6 * bones}f', middles)
+
+    def channel(at):
+        v = struct.unpack_from('<h', keys, at)[0]
+        out, at = [v], at + 2
+        while len(out) < frames:
+            b, at = keys[at], at + 1
+            if b == 0x80:
+                out += [v] * keys[at]
+                at += 1
+                continue
+            if b == 0x81:
+                v, at = struct.unpack_from('<h', keys, at)[0], at + 2
+            else:
+                v += b - 256 if b > 127 else b
+            out.append(v)
+        return out[:frames]
+    out = {}
+    for i, name in enumerate(names.split(b'\0')[:bones]):
+        ch = [channel(at) for at in starts[10 * i:10 * i + 10]]
+        size, mid = middles[6 * i:6 * i + 3], middles[6 * i + 3:6 * i + 6]
+        out[name.decode('latin1')] = [
+            [c * k[4 + r] * scales[i] for r, row in enumerate(_quat_rows(k[:4])) for c in row] +
+            [m + v * s for m, v, s in zip(mid, k[7:], size)] for k in zip(*ch)]
+    return out
+
+
+def _quat_rows(q):
+    """The rotation (rows of a row-vector matrix) of a quaternion x y z w of any length."""
+    ln = math.sqrt(sum(c * c for c in q)) or 1.0
+    x, y, z, w = (c / ln for c in q)
+    return [(1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)),
+            (2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)),
+            (2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y))]
+
+
+def set_pose(sg, anim, frame):
+    """Puts the skeleton of a scene in a frame of an animation (read_anim), the root bone where it is."""
+    def walk(n):
+        for c in n.children:
+            if c.name in anim:
+                c.matrix = anim[c.name][frame]
+            walk(c)
+    walk(sg.root if sg.root.name in anim else next((c for c in sg.root.children if c.name in anim), sg.root))
+
+
 def posed(sg):
     """{id(mesh node): (positions, normals)} in the scene's space with every skinned mesh skinned to the scene's own
     skeleton in its rest pose (the in-car driver files carry the seated skeleton: Body.sg, helmets on 'neck',
@@ -578,10 +712,9 @@ def posed(sg):
             mats.append(mat_mul(homes[id(node)], mat_mul(list(ib[0:3]) + list(ib[4:7]) + list(ib[8:11]) +
                                                          list(ib[12:15]),
                                                          world.get(name, [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]))))
-        rd = lambda o: struct.unpack_from('>I', m.image, o)[0]  # noqa: E731
         pos, nrm = [], []
         for b, (first, nv, _, _) in enumerate(m.batches):
-            inf = skin_influences(m.image, rd(rd(0x30) + 4 * b), nv)
+            inf = m.influences(b, nv)
             for v in range(nv):
                 blend = [0.0] * 12
                 for bi, w in inf[v] if v < len(inf) else [(0, 1.0)]:
