@@ -24,6 +24,8 @@ void toggle_fps();
 void toggle_laptimes();
 // Cycles the 22-car Timing Tower (F1CE_TIMING_TOWER=0/1/2: Off / Auto on sector / Always on; F8 in-game).
 void toggle_timing_tower();
+// Toggles the Pre-race Weather Forecast card (F1CE_WEATHER_FORECAST=1; F12 in-game).
+void toggle_weather_forecast();
 // A short line of text at the top of the window for a while (e.g. the display gamma while F10 changes it). Any thread.
 void show_note(const std::string& text, u64 duration_us = 2000000);
 // Black over the whole game picture while on (the launcher's START QUICK RACE hides the boot screens until the race
