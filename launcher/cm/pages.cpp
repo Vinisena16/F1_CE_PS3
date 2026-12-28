@@ -940,7 +940,7 @@ void rims_detail(Json& t) {
     const std::string id = t.str("id");
     detail_header(team_name(t), "Rims and tyres");
     note("The rims and tyres a car uses are named in the database; several cars share some files (the \"Shared with\" line), so a "
-         "change there changes every car listed. \"Blurred\" versions are drawn when the wheels spin fast. The garage car uses "
+         "change there changes every car listed (give a car its own rims first to paint only that one). \"Blurred\" versions are drawn when the wheels spin fast. The garage car uses "
          "the same wheel textures.");
     const Json& rims = A.season.rims;
     const Json* info = rims.get("teams") ? rims.get("teams")->get(id) : nullptr;
@@ -959,6 +959,56 @@ void rims_detail(Json& t) {
             }
         return s;
     };
+    if (!info->str("maker").empty()) {   // (a classic car's rims are part of its model)
+        group_title("Rims", "The rim pictures the car uses. \"Own rims\" copies them for this car alone (still, spinning and normal "
+                            "map), so painting them changes no other car; choose one of the game's sets to go back.");
+        std::vector<std::string> sets;
+        if (const Json* m = rims.get("rim_sets"))
+            for (const auto& [n, v] : m->o) sets.push_back(n);
+        const std::string now = info->str("rims");
+        int cur = (int)(std::find(sets.begin(), sets.end(), now) - sets.begin());
+        if (cur >= (int)sets.size()) cur = -1;
+        Grid g = grid_begin(1, 300);
+        g.col_w = std::min(g.col_w, 340 * S);
+        grid_cell(g);
+        if (field_combo("##rims", "Rims", sets, cur, cur < 0 ? std::string("(other files)") : std::string()) && cur >= 0 && sets[cur] != now) {
+            if (Json* car = car_of(id)) {
+                for (const auto& [k, v] : rims.get("rim_sets")->get(sets[cur])->o) (*car)[k] = v;
+                log(team_name(t) + ": " + sets[cur] + " rims (Save and Build to apply)");
+                mark_dirty();
+                request_rims();
+            }
+        }
+        grid_end(g);
+        Row row;
+        if (row("ownrims", "Own rims for this car", Btn::DARK, "Copies the rim pictures this car shares into files of its own",
+                info->get("rims_shared") && info->get("rims_shared")->b && !A.season.rims_loading)) {
+            Json req = Json::object();
+            req["cmd"] = Json::string("own_rims");
+            req["pack"] = Json::string(pack()->path);
+            req["team"] = Json::string(id);
+            req["cars"] = A.season.ents.get("cars") ? *A.season.ents.get("cars") : Json::array();
+            const int index = A.cur;
+            backend::request(req, [id, index](const Reply& r) {
+                if (index != A.cur) return;
+                for (const std::string& l : r.log) log(l);
+                if (!r.ok) return message("Own rims", r.error);
+                const Json* tr = find_row("teams", id);
+                const std::string team = tr ? team_name(*tr) : id;
+                const Json* made = r.result.get("files");
+                log(team + ": own rims WHEELS/Alloys/Alloy_" + r.result.str("name") + "_CA, _Blurred_CA (spinning) and _N (normal map) " +
+                    (made && !made->a.empty() ? "copied from the ones it used" : "made earlier are used again") +
+                    ". Paint them, then Save and Build");
+                if (Json* car = car_of(id); car && r.result.get("fields")) {
+                    for (const auto& [k, v] : r.result.get("fields")->o) (*car)[k] = v;
+                    mark_dirty();
+                }
+                request_rims();
+                toast(team + " has its own rims");
+            });
+        }
+        ImGui::Dummy(ImVec2(0, 8 * S));
+    }
     group_title("Tyre maker", "The sidewall set the car's tyres show. A new tyre maker starts as a copy of one; paint its four "
                               "pictures (Blur1-3 are drawn as the wheels spin faster).");
     std::vector<std::string> makers;

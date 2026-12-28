@@ -467,7 +467,8 @@ std::string build_target() {
 void build_only() {
     const std::string t = build_target();
     if (t.empty() || A.loading || A.task) return;
-    if (save()) run_task({"build", pack()->path, "--only", t}, [] { reload_pack(); });
+    // (which rims and tyre maker a car has is a database edit)
+    if (save()) run_task({"build", pack()->path, "--only", t == "WHEELS" ? "WHEELS,DATABASE" : t}, [] { reload_pack(); });
 }
 // a zip of the pack for other players: Build, then only the files the game reads (season_pack.py share)
 void share_pack() {
@@ -975,6 +976,9 @@ void frame() {
         static std::string only_tip;
         only_tip = target.empty()
                        ? "Builds only the selected team's, driver's, steering wheel's or crew's folder (or the rims): select one first."
+                       : target == "WHEELS"
+                       ? "Saves, then builds only WHEELS/ and the database (much faster). The files built earlier from the rest of the "
+                         "pack stay as they are."
                        : "Saves, then builds only " + target + "/ (much faster). The files built earlier from the rest of the pack "
                          "stay as they are; database edits (names, line-up, ratings) need the full Build.";
         if (button("buildonly", ol, Btn::GHOST, ow, "SHIFT+F5", can_build && !target.empty(), only_tip.c_str())) build_only();

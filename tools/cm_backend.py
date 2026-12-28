@@ -11,6 +11,7 @@ Commands:
   open      {game, pack}            a season pack's database and template, as the window shows them (older packs
                                     updated like the Python Content Manager did), the game's line-up and its problems
   rims      {pack, cars, teams}     rims / tyre files and tyre makers of each team (the cars as edited now)
+  own_rims  {pack, cars, team}      rims of its own for a car: copies of the pictures it uses now
   new_maker {pack, name, like}      a custom tyre maker: a copy of a maker's sidewall PNGs
   backdrop  {game, base}            the pre-race backdrop made from the game's photos: <base>.png and <base>.json
   helmet_model {game, dir}          the player profiles' helmet (Helmet0) as <dir>/Helmet0.glb, for the livery editor
@@ -341,8 +342,10 @@ def cmd_rims(a):
     teams = a.get('teams') or []
     # found again from the cars as they are now: template.json keeps what the pack was made with (and before
     # 2026-12-28 without the rims the database spells in another case: Red Bull, Toro Rosso)
-    roles = {t: season_pack.wheel_roles(ents, t, FILES.get(str(pack), [])) for t in teams}
+    files = season_pack.pack_wheel_files(pack, FILES.get(str(pack), []))
+    roles = {t: season_pack.wheel_roles(ents, t, files) for t in teams}
     makers = season_pack.tyre_makers(pack)
+    sets = season_pack.rim_sets(pack)
     out = {}
     for tid in teams:
         r = roles[tid]
@@ -351,6 +354,10 @@ def cmd_rims(a):
         # the classic cars' wheels are part of the car model: no tyre maker to choose
         maker = season_pack.tyre_maker_of(car, makers) if car and car.get('wheels_wad') else None
         t['maker'] = maker
+        # the rim set the car uses (none: files of no set), and whether another car uses one of its pictures
+        t['rims'] = season_pack.rim_set_of(car, sets) if maker else None
+        t['rims_shared'] = bool(maker and r.get('rim')) and any(
+            r.get(k) and r.get(k) == o.get(k) for x, o in roles.items() if x != tid for k in ('rim', 'rim_normal'))
         side = ([f.relative_to(pack).as_posix() for f in season_pack.sidewall_files(pack, makers[maker])]
                 if maker in makers else r.get('sidewall') or [])
         t['side'] = side
@@ -359,7 +366,13 @@ def cmd_rims(a):
         t['tread_dry'] = next((x for x in r.get('tread') or [] if 'dry_blur0_ca' in x.lower()), None)
         out[tid] = t
     return {'makers': {n: season_pack.SIDEWALLS + p for n, p in makers.items()},
-            'builtin': list(season_pack.TYRE_MAKERS), 'teams': out}
+            'builtin': list(season_pack.TYRE_MAKERS), 'rim_sets': sets, 'teams': out}
+
+
+def cmd_own_rims(a):
+    pack = Path(a['pack'])
+    name, made = season_pack.own_rims(pack, {'cars': a.get('cars') or []}, a['team'], FILES.get(str(pack), []))
+    return {'name': name, 'files': [f.name for f in made], 'fields': season_pack.rim_sets(pack)[name]}
 
 
 def cmd_new_maker(a):
@@ -581,7 +594,7 @@ def cmd_track_revert(a):
     return res
 
 
-COMMANDS = {'open': cmd_open, 'rims': cmd_rims, 'new_maker': cmd_new_maker, 'backdrop': cmd_backdrop,
+COMMANDS = {'open': cmd_open, 'rims': cmd_rims, 'own_rims': cmd_own_rims, 'new_maker': cmd_new_maker, 'backdrop': cmd_backdrop,
             'helmet_model': cmd_helmet_model, 'driver_model': cmd_driver_model, 'commentary': cmd_commentary,
             'clip_play': cmd_clip_play, 'engine_play': cmd_engine_play, 'engine_decode': cmd_engine_decode, 'music': cmd_music, 'play': cmd_play, 'stop': cmd_stop,
             'track_import': cmd_track_import, 'track_revert': cmd_track_revert,

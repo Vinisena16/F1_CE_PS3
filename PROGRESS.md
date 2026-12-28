@@ -1441,3 +1441,8 @@ in seconds) and a Watch a race session: paused frames differ only by a sub-pixel
 - Vulkan pitfall: the push constant range (104 bytes) is part of every pipeline's layout. Changing it makes the whole pipeline cache useless and the next start compiles everything again (over a minute); new values go into free components.
 - SEPIA, in Photo Mode too, came out grey: the saturation step followed the tint. `Look::sepia` colours what the saturation step leaves; the other filters are unchanged.
 - Never touched: rain, wetness, motion blur, crowd values.
+
+## Content Manager: rims of its own for a car (2026-12-28)
+
+- Honda, Midland and Super Aguri share the game's `Alloy_Default` rims. The Rims & tyres page has a "Rims" choice and "Own rims for this car": copies of the pictures the car uses (`WHEELS/Alloys/Alloy_<team>_CA`, `_Blurred_CA`, `_N`), named in the car's record and added to the game by Build (`season_pack.py own_rims`, `own_rim_sources`). It works for every 2006 car that shares a rim picture (Ferrari, Toyota, Red Bull and Toro Rosso share a normal map).
+- "Build WHEELS" also builds the database, where a car's rims and tyre maker are named.

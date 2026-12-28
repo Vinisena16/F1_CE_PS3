@@ -107,7 +107,9 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
   DRIVERS/<id>/ui/*.png             pre-race photo, driver select picture
   WHEELS/Alloys/*.png               wheel rims (colour _CA, normal _N, _Blurred_CA for spinning wheels); a car names its
                                     rims in the database, several cars share some (Alloy_Default: Honda, MF1, Super
-                                    Aguri): template.json "teams" lists each team's
+                                    Aguri): template.json "teams" lists each team's; a car's own ones are new files
+                                    Alloy_<name>_CA / _Blurred_CA / _N.png next to them (own_rims), added to the game
+                                    by build
   WHEELS/SideWalls/*.png, Tred/     tyre sidewalls (per tyre maker: _BS Bridgestone, _M Michelin; <classic>_SideWall:
                                     a classic car's own set, the rim face included) and treads
                                     the tyre maker of a car = its sidewall set, entities.json cars
@@ -158,7 +160,8 @@ same name used as it is, i.e. upside down; any size, encoded in the original's f
   CARS/<team>/stream.wad/Models/<Model>/<Model>_fe.sg     garage / menu model, when it embeds the texture too or
                                                           the OBJ changed parts it shares with the race model
   <folder>/<archive>.wad/<path>                           stand-alone textures, in every archive that has a copy
-                                                          (and the custom tyre makers' new sidewall textures)
+                                                          (and the custom tyre makers' new sidewall textures, the
+                                                          cars' own rims)
   WHEELS/model/<archive>.wad/models/wheels/...            edited wheel models
   STEERING/<team>/offline.wad/Animations/Driver/...       steering wheels / dashes (edited textures or model)
   CARS/<team>/offline.wad/Models/<Model>/AttachPoints.sg  the driver's place in the car (driver_positions.json)
@@ -240,6 +243,16 @@ SIDEWALLS = 'Models/TextureSwaps/Wheels/SideWalls/'
 GRID_GROUPS = {'Renault': 1.0, 'McLaren': 1.0, 'Ferrari': 1.0, 'Toyota': 3.0, 'Williams': 2.0, 'Honda': 2.0,
                'RedBull': 3.0, 'BMW': 2.0, 'Midland': 4.0, 'ToroRosso': 4.0, 'SuperAguri': 4.0}
 GRID_BY_POSITION = [1.0, 1.0, 1.0, 3.0, 2.0, 2.0, 3.0, 2.0, 4.0, 4.0, 4.0]
+# rims: a car names its colour and normal map in entities.json cars rim_colour_texture / rim_normal_texture (the game
+# makes the spinning one's name from the colour's: _CA -> _blurred_ca). The game's own sets as its cars name them:
+# {name: (colour, normal) file stems}; any other Alloy_<name>_CA in a pack's WHEELS/Alloys is a set made there (own_rims)
+ALLOYS = 'Models/TextureSwaps/Wheels/Alloys/'
+GAME_RIMS = {'Default': ('Alloy_Default', 'Alloy_Default'), 'Renault': ('Alloy_Renault', 'Alloy_Renault'),
+             'McLaren': ('Alloy_Mclaren', 'Alloy_Mclaren'), 'Ferrari': ('Alloy_Ferrari', 'Alloy_Default'),
+             'Toyota': ('Alloy_Toyota', 'Alloy_Default'), 'Williams': ('Alloy_Williams', 'Alloy_Williams'),
+             'Red Bull': ('Alloy_RedBull', 'Alloy_RedBull'), 'BMW Sauber': ('Alloy_BMWSauber', 'Alloy_BMWSauber'),
+             'Toro Rosso': ('Alloy_Tororosso', 'Alloy_RedBull')}
+RIM_FILES = ('_CA', '_Blurred_CA', '_N')
 TYRE_MAKERS = {'Bridgestone': 'Default_SideWall_BS', 'Michelin': 'Default_SideWall_M'}
 SIDEWALL_LEVELS = 4
 # the race model's detail levels (CarParts.sg branches), each exported to its own model file
@@ -965,6 +978,108 @@ def wheel_roles(ents, team, files):
             stem = base.rsplit('.', 1)[0].lower()
             out[key] = sorted(f for f in files if f.lower().startswith(stem))
     return out
+
+
+def own_rim_stems(pack):
+    """The rim sets made in the pack: ['Alloy_<name>'] (WHEELS/Alloys colour pictures of no game set)."""
+    game = {stem.lower() for stems in GAME_RIMS.values() for stem in stems}
+    out = {}
+    for f in sorted((Path(pack) / 'WHEELS' / 'Alloys').glob('Alloy_*_CA.*')):
+        stem = f.stem[:-len('_CA')]
+        if f.suffix.lower() in ('.png', '.dds') and not stem.lower().endswith('_blurred') and stem.lower() not in game:
+            out.setdefault(stem.lower(), stem)
+    return list(out.values())
+
+
+def own_rim_file(pack, stem, end):
+    """The picture of an own rim set (end: RIM_FILES), None when it is missing."""
+    base = Path(pack) / 'WHEELS' / 'Alloys' / f'{stem}{end}'
+    return next((f for ext in ('.dds', '.png') if (f := base.with_name(base.name + ext)).exists()), None)
+
+
+def rim_sets(pack):
+    """{name: {rim_colour_texture, rim_normal_texture}}: the game's rims and the pack's own ones."""
+    def fields(colour, normal):
+        return {'rim_colour_texture': f'{ALLOYS}{colour}_CA.gtf', 'rim_normal_texture': f'{ALLOYS}{normal}_N.gtf'}
+    out = {name: fields(*stems) for name, stems in GAME_RIMS.items()}
+    for stem in own_rim_stems(pack):
+        normal = stem if own_rim_file(pack, stem, '_N') else 'Alloy_Default'
+        out.setdefault(stem[len('Alloy_'):], fields(stem, normal))
+    return out
+
+
+def rim_set_of(car, sets):
+    """The name of the rim set a car uses, None when its two files are of no set."""
+    def key(c):
+        return tuple((c.get(k) or '').replace('\\', '/').lower() for k in ('rim_colour_texture', 'rim_normal_texture'))
+    return next((n for n, f in sets.items() if key(f) == key(car)), None)
+
+
+def pack_wheel_files(pack, files):
+    """files (template.json's) and the pictures of the pack's own rims, for wheel_roles."""
+    return [*files, *(f'WHEELS/Alloys/{stem}{end}.png' for stem in own_rim_stems(pack) for end in RIM_FILES
+                      if own_rim_file(pack, stem, end))]
+
+
+def own_rims(pack, ents, team, files):
+    """Rims of its own for a team's car: copies of the pictures it uses now (edits included) as WHEELS/Alloys/
+    Alloy_<team>_CA / _Blurred_CA / _N; pictures made earlier are kept. Returns (set name, [files copied]); the caller
+    puts rim_sets(pack)[name] in the car."""
+    car = car_of(ents, team)
+    roles = wheel_roles(ents, team, pack_wheel_files(pack, files))
+    if car is None or not roles.get('rim'):
+        raise ValueError(f'{team}: no rim pictures to copy (part of the car model, or not in this pack)')
+    taken = {stem.lower() for stems in GAME_RIMS.values() for stem in stems}
+    taken |= {Path((c.get('rim_colour_texture') or '').replace('\\', '/')).stem.lower().removesuffix('_ca')
+              for c in ents['cars'] if c is not car}
+    stem = next(s for n in range(1, 99) if (s := f'Alloy_{team}' + ('' if n == 1 else '_Own' if n == 2 else f'_Own{n - 1}'))
+                .lower() not in taken)
+    made = []
+    for end, key in zip(RIM_FILES, ('rim', 'rim_blurred', 'rim_normal')):
+        if not roles.get(key) or own_rim_file(pack, stem, end):
+            continue
+        for ext in ('.png', '.dds'):
+            src = (Path(pack) / roles[key]).with_suffix(ext)
+            if src.exists():
+                made.append(src.with_name(f'{stem}{end}{ext}'))
+                made[-1].write_bytes(src.read_bytes())
+    if not own_rim_file(pack, stem, '_CA'):
+        raise ValueError(f'{Path(pack) / roles["rim"]} is missing: create the pack again')
+    return stem[len('Alloy_'):], made
+
+
+def own_rim_sources(game, pack, files):
+    """The pack's own rims for cmd_build, in the form of template.json's files: new entries of every archive that has the
+    game's rims, encoded like the default ones ('like'), or the game's own file for a copy nobody edited ('copy_of')."""
+    original = {}       # checksum of a rim picture as the template wrote it -> its game file
+    for rel, info in files.items():
+        if rel.startswith('WHEELS/Alloys/') and info.get('targets'):
+            original[info['sha1']] = info['targets'][0][1]
+    out = {}
+    for stem in own_rim_stems(pack):
+        for end in RIM_FILES:
+            src = own_rim_file(pack, stem, end)
+            if src is None and end == '_Blurred_CA':
+                src = own_rim_file(pack, stem, '_CA')
+                print(f'WARNING: {stem}{end}.png is missing: {src.name} is used for the spinning wheels too')
+            if src is None:
+                continue
+            like = f'{ALLOYS}Alloy_Default{end}.gtf'
+            out[f'WHEELS/Alloys/{stem}{end}.png'] = {
+                'sha1': None, 'source': f'WHEELS/Alloys/{src.stem}.png', 'like': like, 'copy_of': original.get(sha1(src)),
+                'targets': [(archive, f'{ALLOYS}{stem}{end}.gtf', None) for archive in game.where(like)]}
+    return out
+
+
+def check_rims(pack):
+    """Warns about cars that name own rims whose pictures are gone."""
+    ents = Path(pack) / 'DATABASE' / 'entities.json'
+    known = {stem.lower() for stems in GAME_RIMS.values() for stem in stems} | {s.lower() for s in own_rim_stems(pack)}
+    for car in read_entities(ents).get('cars', []) if ents.exists() else []:
+        stem = Path((car.get('rim_colour_texture') or '').replace('\\', '/')).stem[:-len('_CA')]
+        if stem and stem.lower() not in known:
+            print(f'WARNING: {car["id"]}: its rims WHEELS/Alloys/{stem}_CA.png are missing (choose others in the Content '
+                  f'Manager, Rims and tyres)')
 
 
 # the classic cars' wheel pictures in their own models (CARS/<team>/livery/<name>.png): the rim and the tyre side are one
@@ -2202,16 +2317,26 @@ def cmd_build(usrdir, pack, only=None):
     sg.MAX_TEXTURE = car_limit if 0 < car_limit < sg.TEXTURE_CEILING else sg.TEXTURE_CEILING
     print(f'car textures: at most {sg.MAX_TEXTURE}x{sg.MAX_TEXTURE}' +
           (' (pack.ini max_texture_size)' if sg.MAX_TEXTURE < sg.TEXTURE_CEILING else ''))
+    pictures = dict(manifest['files'])
+    if selected('WHEELS/Alloys') and 'teams' in manifest:
+        pictures.update(own_rim_sources(game, pack, manifest['files']))
+        check_rims(pack)
     # the originals of the changed pictures, unpacked together
     game.preload([(archive, path) for rel, info in manifest['files'].items() if selected(rel) and info.get('targets')
                   and ((pack / rel).with_suffix('.dds').exists() or
                        (pack / rel).exists() and sha1(pack / rel) != info['sha1'])
                   for archive, path, _ in info['targets']], 'reading the game files')
-    for rel, info in manifest['files'].items():
+    for rel, info in pictures.items():
         if (info.get('alpha_of') or info.get('new_mask') or info.get('garage') or info.get('map_icon') or
                 (sheet_out and rel == MAP_ICON_SHEET[2]) or not selected(rel)):
             continue        # merged into the map it was taken from / added to its material / the garage sheets / the dots
-        src = pack / rel
+        if info.get('copy_of'):
+            outputs.update({f'{group_of(rel)}/{archive}/{path}': game.get(archive, info['copy_of'])
+                            for archive, path, _ in info['targets']})
+            print(f'{rel}: own rims (not edited yet)')
+            continue
+        srel = info.get('source', rel)
+        src = pack / srel
         dds = src.with_suffix('.dds')
         mrel = masks.get(rel)
         mask_changed = bool(mrel) and (pack / mrel).exists() and sha1(pack / mrel) != manifest['files'][mrel]['sha1']
@@ -2234,7 +2359,7 @@ def cmd_build(usrdir, pack, only=None):
                 size = f' ({w}x{h} -> {nw}x{nh})'
         for archive, path, key in info['targets']:
             if key is None:
-                like = gtf.Gtf(game.get(archive, path))
+                like = gtf.Gtf(game.get(archive, info.get('like', path)))
             else:
                 like = sg.find_texture(game.scene(archive, path), key).gtf
             # what the encoding takes from the original: one job per format (race and garage copies share one)
@@ -2242,7 +2367,7 @@ def cmd_build(usrdir, pack, only=None):
             fmt = (rel, like.kind, like.mips > 1, like.remap, menu)
             if fmt not in jobs:
                 key_of = cache.key('picture', src.suffix, sha1(src), mask_changed and sha1(pack / mrel), limit, *fmt[1:])
-                jobs[fmt] = (cache, key_of, (pack, rel, mrel, mask_changed, src, like, limit, menu))
+                jobs[fmt] = (cache, key_of, (pack, srel, mrel, mask_changed, src, like, limit, menu))
             placed.append((fmt, group, archive, path, key))
         print(f'{rel}: changed' + (f' (alpha from {Path(mrel).name})' if mask_changed else '') + size)
     new_masks = {}          # pack path -> (new_mask info, encode_new_mask job) of the edited masks of liveries
