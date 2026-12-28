@@ -105,7 +105,7 @@ u32 find_player_ctrl() {
 bool is_replaying() {
     if (!mem::readable(kPlayerMgrPtr, 4)) return false;
     const u32 sess = ld32(kPlayerMgrPtr);
-    if (!sess || (sess & 3) || !mem::readable(sess + 0x2C, 4)) return false;
+    if (!sess || (sess & 3) || !mem::readable(sess + 0x28, 4)) return false;
     return ld32(sess + 0x28) != 0;
 }
 
@@ -342,6 +342,11 @@ void push_aid_toast(const char* tag, const std::string& val, bool green, u64 dur
     overlay::set_mfd_state(g_mfd.ov);
 }
 
+constexpr size_t kMaxCachedAiStops = 8;
+constexpr u8 kPitChoiceUnset = 0;
+constexpr u8 kPitChoiceHard = 1;
+constexpr u8 kPitChoiceSoft = 2;
+
 struct TyreRuleState {
     u32 track_logic = 0;
     u32 race_seed = 0;
@@ -355,6 +360,7 @@ struct TyreRuleState {
     bool ai_used_hard[22] = {};
     bool ai_used_soft[22] = {};
     u8 ai_cur_comp[22] = {};   // 0=Hard, 1=Soft
+    u8 ai_pit_choice[22][kMaxCachedAiStops] = {};  // kPitChoice* (keeps replay pit stops deterministic)
     int ai_start_soft_cnt = 0;
     int ai_start_hard_cnt = 0;
 };
@@ -1556,27 +1562,38 @@ bool tyre_mount_hook(PPUContext& c) {
                               g_rule.ai_start_soft_cnt, g_rule.ai_start_hard_cnt);
                     }
                 } else if (lr == 0x121A34u) {
-                    // AI dry pit stop: guarantee both Soft and Hard are used by the final stop
+                    // AI dry pit stop: guarantee both Soft and Hard are used by the final stop.
+                    // Memorize each (slot, stops_done) choice so replay rewinds replay the exact same compound.
                     const u8 stops_done = mem::readable(car + 0x8D, 1) ? ld8(car + 0x8D) : 0;
-                    const bool final_stop = (stops_done + 1 >= total_stops);
-                    if (final_stop) {
-                        if (!g_rule.ai_used_soft[slot]) dry_comp = 1u;
-                        else if (!g_rule.ai_used_hard[slot]) dry_comp = 0u;
-                        else dry_comp = 1u;   // sprint to the flag on Soft if both already used
+                    const bool replaying = is_replaying();
+                    if (stops_done < kMaxCachedAiStops && g_rule.ai_pit_choice[slot][stops_done] != kPitChoiceUnset) {
+                        dry_comp = (g_rule.ai_pit_choice[slot][stops_done] == kPitChoiceSoft) ? 1u : 0u;
                     } else {
-                        // Intermediate stop (2/3-stoppers): alternate from current compound
-                        dry_comp = (g_rule.ai_cur_comp[slot] == 1u) ? 0u : 1u;
+                        const bool final_stop = (stops_done + 1 >= total_stops);
+                        if (final_stop) {
+                            if (!g_rule.ai_used_soft[slot]) dry_comp = 1u;
+                            else if (!g_rule.ai_used_hard[slot]) dry_comp = 0u;
+                            else dry_comp = 1u;   // sprint to the flag on Soft if both already used
+                        } else {
+                            // Intermediate stop (2/3-stoppers): alternate from current compound
+                            dry_comp = (g_rule.ai_cur_comp[slot] == 1u) ? 0u : 1u;
+                        }
+                        if (!replaying && stops_done < kMaxCachedAiStops) {
+                            g_rule.ai_pit_choice[slot][stops_done] = (dry_comp == 1u) ? kPitChoiceSoft : kPitChoiceHard;
+                        }
                     }
                     c.r[5] = dry_comp;
                     c.r[6] = 0;
                     modified = true;
-                    g_rule.ai_cur_comp[slot] = (u8)dry_comp;
-                    if (dry_comp == 1) g_rule.ai_used_soft[slot] = true;
-                    else g_rule.ai_used_hard[slot] = true;
-                    LOG_I("tyre_rule: AI slot %u pit #%u/%u -> %s (used S=%d H=%d)",
-                          slot, (u32)stops_done + 1, (u32)total_stops,
-                          dry_comp ? "SOFT" : "HARD",
-                          g_rule.ai_used_soft[slot] ? 1 : 0, g_rule.ai_used_hard[slot] ? 1 : 0);
+                    if (!replaying) {
+                        g_rule.ai_cur_comp[slot] = (u8)dry_comp;
+                        if (dry_comp == 1) g_rule.ai_used_soft[slot] = true;
+                        else g_rule.ai_used_hard[slot] = true;
+                        LOG_I("tyre_rule: AI slot %u pit #%u/%u -> %s (used S=%d H=%d)",
+                              slot, (u32)stops_done + 1, (u32)total_stops,
+                              dry_comp ? "SOFT" : "HARD",
+                              g_rule.ai_used_soft[slot] ? 1 : 0, g_rule.ai_used_hard[slot] ? 1 : 0);
+                    }
                 }
             }
         } else if (human) {
