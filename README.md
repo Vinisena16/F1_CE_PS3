@@ -111,10 +111,6 @@ look wrong after a driver update, the launcher's General page has a Clean shader
 With the default settings you get the original game with a few improvements, such as the handling fixes and the onboard
 TV camera. Everything below is set in the launcher or in the game's own menus, and *Original* restores the PS3 behaviour.
 
-> [!NOTE]
-> Photo Mode, Environment Mode, and the Content Manager's engine editor, Generate LODs and own rims were added after
-> version 0.8. They are in the source code now and will be in the next release.
-
 ### Launcher
 
 One window for every setting, by mouse, keyboard or gamepad, with a dark and a light theme. **START QUICK RACE** goes
