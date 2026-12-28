@@ -342,6 +342,20 @@ Combo g_combos[] = {
       {L"On (Pre-race + F12)", L"1"}}, 0, FRAMERATE,
      L"Shows the race's multi-phase weather forecast (Start / Mid / Late & rain risk) on the pre-race / grid "
      L"screen. Press F12 anytime in-session to toggle it."},
+    {L"TV race classification", L"F1CE_TV_CLASSIFICATION",
+     {{L"Off", nullptr},
+      {L"Every 3 laps (Shift+F8)", L"3"},
+      {L"Every 5 laps (Shift+F8)", L"5"},
+      {L"Every 10 laps (Shift+F8)", L"10"},
+      {L"Manual only (Shift+F8)", L"manual"}}, 0, FRAMERATE,
+     L"Classic 2006 F1 TV broadcast bottom 2-column classification (8 drivers per page, cycling P1-8 / P9-16 / "
+     L"P17-22 with Gaps & Pit Stops) appearing periodically every N laps or on demand with Shift+F8."},
+    {L"TV classification duration", L"F1CE_TV_CLASSIFICATION_SECS",
+     {{L"3s per page", L"3"},
+      {L"5s per page (Default)", nullptr},
+      {L"8s per page", L"8"},
+      {L"10s per page", L"10"}}, 1, FRAMERATE,
+     L"How long each 8-driver page (P1-8, P9-16, P17-22) of the 2006 TV race classification stays on screen."},
     // in-game cameras (runtime/hle_camera.cpp): the second TV pod camera of the view cycle as a broadcast T-cam, and
     // the right stick turning the chase cameras
     {L"Onboard TV camera", L"F1CE_TVCAM",

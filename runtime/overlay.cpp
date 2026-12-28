@@ -3,6 +3,8 @@
 // thread, once per presented frame; the save threads wait for its answer.
 #include "overlay.h"
 
+bool is_f1tv_mode();
+
 #include "host.h"
 #include "kernel.h"
 #include "mods.h"
@@ -27,6 +29,78 @@ bool replay_paused();   // hle_replay.cpp: a replay paused by the director
 
 namespace overlay {
 namespace {
+// ------------------------------------------------------------------ game memory addresses, offsets & UI helpers
+namespace addr {
+constexpr u32 kTimingListPtr       = 0x100DB3B8u;   // active race/session timing list pointer (tl)
+constexpr u32 kFrameDtAddr         = 0x10041BA8u;   // simulation frame delta time (float, seconds)
+constexpr u32 kSessionTickAddr     = 0x100DB35Cu;   // simulation tick counter
+constexpr u32 kSettingsPtr         = 0x101108A4u;   // player settings struct pointer
+constexpr u32 kEntrantTablePtr     = 0x708FACu;     // runtime entrant table (TOC)
+constexpr u32 kCareerProfileFlag   = 0x70A94Cu;     // non-zero when a career profile is loaded
+constexpr u32 kCareerProfilePtr    = 0x70A950u;     // loaded career profile struct pointer
+constexpr u32 kMinValidPtr         = 0x10000u;
+constexpr u32 kCareerDriverHash    = 0xA006D293u;   // driver id_hash for career player
+
+constexpr int kTeamCount           = 11;
+constexpr int kSeatsPerTeam        = 2;
+constexpr int kMaxCars             = 22;
+constexpr u32 kTeamStride          = 12u;
+constexpr u32 kSeatStride          = 4u;
+
+// Timing list (tl) offsets & session flags
+constexpr u32 kTlTrackInfoOff      = 0x7F0u;
+constexpr u32 kTlSessionFlagsOff   = 0x808u;        // 2056
+constexpr u32 kTlWeatherPtrOff     = 0x80Cu;
+constexpr u32 kTlTotalLapsOff      = 0x1A24u;
+constexpr u32 kTlHumanSlotTableOff = 0x1A5Cu;
+constexpr u32 kTlCarsTableOff      = 0x1AC8u;
+constexpr u32 kWeatherWetnessOff   = 0x24u;
+
+constexpr u64 kSFlagRaceBit         = 1ull << 61;
+constexpr u64 kSFlagRaceSessionMask = 0xE000000000000000ull;
+constexpr u64 kSFlagF1TvMask        = 0xF800000000000000ull;
+constexpr u64 kSFlagF1TvValue       = 1ull << 59;
+
+// Car entity offsets & status masks
+constexpr u32 kCarPhysPtrOff        = 0x1Cu;        // 28
+constexpr u32 kCarProgressOff       = 0x54u;
+constexpr u32 kCarLapOff            = 0x5Cu;
+constexpr u32 kCarPosOff            = 0x5Eu;
+constexpr u32 kCarControlFlagsOff   = 0x64u;
+constexpr u32 kCarHumanBit          = 2u;
+constexpr u32 kCarStatusFlagsOff    = 0x68u;        // 104
+constexpr u32 kCarDnfBit            = 0x08000000u;
+constexpr u32 kCarFinishedOrDnfMask = 0x0C000000u;
+constexpr u32 kCarPitStateShift     = 28u;
+constexpr u32 kCarSlotOff           = 0x6Cu;
+constexpr u32 kCarStopsDoneOff      = 0x8Du;
+constexpr u32 kCarBestLapOff        = 0xC8u;        // 0xC4 + 4
+constexpr u32 kCarMinReadSize       = 0xCCu;
+
+// Physics struct offsets
+constexpr u32 kPhysSpeedMsOff       = 0x3C0u;
+constexpr u32 kPhysTyreTypeOff      = 2489u;
+constexpr u32 kPhysTyreCompoundOff  = 2490u;
+
+// Settings / entrant / driver / career profile offsets
+constexpr u32 kSettingsPlayerNameOff = 0x6A80u;
+constexpr u32 kEntrantBasePtrOff     = 12u;
+constexpr u32 kEntrantStride         = 0x510u;
+constexpr u32 kEntrantDriverPtrOff   = 20u;
+constexpr u32 kDriverPoolPtrOff      = 0xCu;
+constexpr u32 kDriverIdHashOff       = 0xD8u;
+constexpr u32 kDriverStrField3Char   = 0xF0u;
+constexpr u32 kDriverStrFieldMid     = 0xECu;
+constexpr u32 kDriverStrFieldFull    = 0xE8u;
+constexpr u32 kProfileCodeOff1       = 0x3A8u;
+constexpr u32 kProfileCodeOff2       = 0x3F1u;
+constexpr u32 kProfileSurnameOff1    = 0x388u;
+constexpr u32 kProfileSurnameOff2    = 0x3D1u;
+}  // namespace addr
+
+inline float ui_scale(float W, float H) { return std::min(W / 1280.0f, H / 720.0f); }
+inline float snap_px(float v) { return std::floor(v + 0.5f); }
+
 // ------------------------------------------------------------------ software rasteriser for ImGui draw data
 struct SoftTex { int w = 0, h = 0; const u8* px = nullptr; };   // RGBA8, straight alpha
 
@@ -308,7 +382,7 @@ int run(State st) {
     return g_st.result;
 }
 
-void finish(int result) {   // (g_m held)
+void finish_locked(int result) {   // requires g_m
     LOG_I("overlay: dialog %llu answered %d", (unsigned long long)g_st.serial, result);
     g_st.result = result;
     g_st.done = true;
@@ -368,13 +442,13 @@ Buttons pressed(u64 serial) {
 
 int visible_rows = 4;   // of the last layout
 
-void update(const Buttons& b) {   // (g_m held)
+void update_locked(const Buttons& b) {   // requires g_m
     State& s = g_st;
     if (b.up || b.down || b.left || b.right || b.ok || b.back)
         LOG_I("overlay: input%s%s%s%s%s%s at %.1f s", b.up ? " up" : "", b.down ? " down" : "", b.left ? " left" : "",
               b.right ? " right" : "", b.ok ? " ok" : "", b.back ? " back" : "", host::input_time());
     if (s.kind == Kind::Message) {
-        if (b.ok || b.back) finish(0);
+        if (b.ok || b.back) finish_locked(0);
         return;
     }
     const int n = (int)s.items.size();
@@ -382,7 +456,7 @@ void update(const Buttons& b) {   // (g_m held)
         if (b.left || b.right || b.up || b.down) s.answer ^= 1;
         if (b.back) s.asking = false;
         else if (b.ok) {
-            if (s.answer == 0) finish(s.sel);
+            if (s.answer == 0) finish_locked(s.sel);
             else s.asking = false;
         }
         return;
@@ -391,14 +465,14 @@ void update(const Buttons& b) {   // (g_m held)
     if (b.down) s.sel = std::min(n - 1, s.sel + 1);
     if (b.left) s.sel = std::max(0, s.sel - visible_rows);
     if (b.right) s.sel = std::min(n - 1, s.sel + visible_rows);
-    if (b.back) { finish(-1); return; }
+    if (b.back) { finish_locked(-1); return; }
     if (b.ok && n) {
         const Item& it = s.items[s.sel];
         if (s.mode == SaveMode::Delete || (s.mode == SaveMode::Save && !it.e.is_new)) {
             s.asking = true;
             s.answer = s.mode == SaveMode::Delete ? 1 : 0;   // (deleting defaults to "No")
         } else {
-            finish(s.sel);
+            finish_locked(s.sel);
         }
     }
 }
@@ -492,9 +566,9 @@ void draw_box(ImDrawList* dl, float W, float H, float S, const std::string& msg,
     }
 }
 
-void draw(ImDrawList* dl, float W, float H) {
+void draw_dialog_locked(ImDrawList* dl, float W, float H) {   // requires g_m
     State& s = g_st;
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
     dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), IM_COL32(0, 0, 0, 150));
     if (s.kind == Kind::Message) {
         draw_box(dl, W, H, S, s.text, nullptr, false, 0);
@@ -598,26 +672,25 @@ struct BarLayout {
 };
 BarLayout bar_layout(float W, float H) {
     BarLayout L;
-    L.S = std::min(W / 1280.0f, H / 720.0f);
+    L.S = ui_scale(W, H);
     const float S = L.S, cw = 1280 * S, x0 = (W - cw) / 2;
-    auto px = [](float v) { return std::floor(v + 0.5f); };   // (cell edges on whole pixels: crisp bevels)
     // (below the game's own replay captions: the driver's name box ends at y 630 of 720)
-    L.y0 = px(H - (H - 720 * S) / 2 - 76 * S);
-    L.r1 = px(L.y0 + 28 * S);
-    L.r2 = px(L.r1 + 4 * S);
-    L.r3 = L.y1 = px(L.r2 + 22 * S);
-    L.l = px(x0 + 40 * S);
-    L.r = px(x0 + cw - 40 * S);
-    L.pl = px(L.l + 38 * S);
-    L.pr = px(L.pl + 92 * S);
-    L.dl = px(L.r - 200 * S);
+    L.y0 = snap_px(H - (H - 720 * S) / 2 - 76 * S);
+    L.r1 = snap_px(L.y0 + 28 * S);
+    L.r2 = snap_px(L.r1 + 4 * S);
+    L.r3 = L.y1 = snap_px(L.r2 + 22 * S);
+    L.l = snap_px(x0 + 40 * S);
+    L.r = snap_px(x0 + cw - 40 * S);
+    L.pl = snap_px(L.l + 38 * S);
+    L.pr = snap_px(L.pl + 92 * S);
+    L.dl = snap_px(L.r - 200 * S);
     // (a fixed width for the time code, so the timeline does not move with its digits)
-    L.cr = px(L.dl - 6 * S);
-    L.cl = px(L.cr - text_w(F.medium, 16 * S, "88:88.8 / 88:88.8") - 28 * S);
-    L.ul = px(L.pr + 6 * S);
-    L.ur = px(L.cl - 6 * S);
-    L.tl = px(L.ul + 16 * S);
-    L.tr = px(L.ur - 16 * S);
+    L.cr = snap_px(L.dl - 6 * S);
+    L.cl = snap_px(L.cr - text_w(F.medium, 16 * S, "88:88.8 / 88:88.8") - 28 * S);
+    L.ul = snap_px(L.pr + 6 * S);
+    L.ur = snap_px(L.cl - 6 * S);
+    L.tl = snap_px(L.ul + 16 * S);
+    L.tr = snap_px(L.ur - 16 * S);
     L.ty = (L.y0 + L.r1) / 2;
     return L;
 }
@@ -627,8 +700,8 @@ bool on_timeline(const BarLayout& L, float x, float y) {
 bool on_play(const BarLayout& L, float x, float y) { return x >= L.l && x <= L.pl && y >= L.y0 && y <= L.r1; }
 bool on_bar(const BarLayout& L, float x, float y) { return x >= L.l && x <= L.r && y >= L.y0 && y <= L.y1; }
 
-// the mouse of this frame (g_m held): presses and releases on the bar become g_bar_input
-void bar_mouse(float W, float H) {
+// the mouse of this frame (requires g_m): presses and releases on the bar become g_bar_input
+void bar_mouse_locked(float W, float H) {   // requires g_m
     const host::MouseState m = host::mouse_state();
     const BarLayout L = bar_layout(W, H);
     const bool down = (m.buttons & 1) != 0, in = m.x >= 0;
@@ -651,7 +724,7 @@ void bar_mouse(float W, float H) {
 }
 
 // shown for the pad (a director button lately), while the mouse moves over the window or rests on the bar, while dragging
-bool bar_visible(float W, float H) {
+bool bar_visible_locked(float W, float H) {   // requires g_m
     if (!g_bar.active) return false;
     if (g_bar.shown || g_bm.drag) return true;
     const host::MouseState m = host::mouse_state();
@@ -715,7 +788,7 @@ void yt_knob(ImDrawList* dl, ImVec2 c, float R, float S) {
     dl->AddCircleFilled(ImVec2(c.x, c.y + 0.6f * S), R * 0.42f, IM_COL32(51, 51, 51, 255), 24);        // centre
 }
 
-void draw_bar(ImDrawList* dl, float W, float H) {
+void draw_bar_locked(ImDrawList* dl, float W, float H) {   // requires g_m
     const ReplayBar& b = g_bar;
     const BarLayout L = bar_layout(W, H);
     const float S = L.S, tl = L.tl, tr = L.tr, ty = L.ty, r = L.r;
@@ -804,28 +877,27 @@ struct PhotoLayout {
     float tab_x(int i, int n) const { return std::floor(x0 + (x1 - x0) * i / n + 0.5f); }
     float row_y(int i) const { return row0 + rowh * i; }
 };
-PhotoLayout photo_layout(float W, float H) {
+PhotoLayout photo_layout_locked(float W, float H) {   // requires g_m
     PhotoLayout L;
-    L.S = std::min(W / 1280.0f, H / 720.0f);
+    L.S = ui_scale(W, H);
     const float S = L.S;
-    auto px = [](float v) { return std::floor(v + 0.5f); };
-    L.x1 = px((W + 1280 * S) / 2 - 28 * S);
-    L.x0 = px(L.x1 - 372 * S);
-    L.y0 = px((H - 720 * S) / 2 + 96 * S);
-    L.tabs0 = px(L.y0 + 32 * S);
-    L.tabs1 = px(L.tabs0 + 24 * S);
-    L.row0 = px(L.tabs1 + 6 * S);
-    L.rowh = px(29 * S);
-    L.vx = px(L.x0 + 158 * S);
-    L.sx0 = px(L.vx + 12 * S);
-    L.sx1 = px(L.x1 - 12 * S);
-    L.foot = L.row0 + L.rowh * (float)std::clamp((int)g_photo.rows.size(), 7, kPhotoRows) + px(4 * S);
+    L.x1 = snap_px((W + 1280 * S) / 2 - 28 * S);
+    L.x0 = snap_px(L.x1 - 372 * S);
+    L.y0 = snap_px((H - 720 * S) / 2 + 96 * S);
+    L.tabs0 = snap_px(L.y0 + 32 * S);
+    L.tabs1 = snap_px(L.tabs0 + 24 * S);
+    L.row0 = snap_px(L.tabs1 + 6 * S);
+    L.rowh = snap_px(29 * S);
+    L.vx = snap_px(L.x0 + 158 * S);
+    L.sx0 = snap_px(L.vx + 12 * S);
+    L.sx1 = snap_px(L.x1 - 12 * S);
+    L.foot = L.row0 + L.rowh * (float)std::clamp((int)g_photo.rows.size(), 7, kPhotoRows) + snap_px(4 * S);
     return L;
 }
 
-void photo_mouse(float W, float H) {   // (g_m held)
+void photo_mouse_locked(float W, float H) {   // requires g_m
     const host::MouseState m = host::mouse_state();
-    const PhotoLayout L = photo_layout(W, H);
+    const PhotoLayout L = photo_layout_locked(W, H);
     const bool in = m.x >= 0, down = in && (m.buttons & 1);
     const float x = m.x * W, y = m.y * H;
     const int n = (int)g_photo.rows.size(), shown = std::min(n, kPhotoRows);
@@ -859,23 +931,22 @@ void photo_mouse(float W, float H) {   // (g_m held)
     g_pm.y = y;
 }
 
-void draw_photo(ImDrawList* dl, float W, float H) {
+void draw_photo_locked(ImDrawList* dl, float W, float H) {   // requires g_m
     const PhotoPanel& p = g_photo;
     if (!p.shown) return;
-    const PhotoLayout L = photo_layout(W, H);
+    const PhotoLayout L = photo_layout_locked(W, H);
     const float S = L.S;
-    auto px = [](float v) { return std::floor(v + 0.5f); };
     const ImU32 INKC = IM_COL32(26, 26, 26, 255), SOFT = IM_COL32(176, 176, 176, 255), HOT = IM_COL32(255, 51, 51, 255);
     // title, with what the picture is doing
-    cell_light(dl, L.x0, L.y0, L.x1, px(L.y0 + 28 * S), S);
-    band(dl, L.x0, L.x0 + px(5 * S), L.y0, px(L.y0 + 28 * S), IM_COL32(211, 47, 47, 255));
+    cell_light(dl, L.x0, L.y0, L.x1, snap_px(L.y0 + 28 * S), S);
+    band(dl, L.x0, L.x0 + snap_px(5 * S), L.y0, snap_px(L.y0 + 28 * S), IM_COL32(211, 47, 47, 255));
     cap_text(dl, 19 * S, L.x0 + 16 * S, L.y0 + 14 * S, INKC, p.environment ? "ENVIRONMENT MODE" : "PHOTO MODE", S);
     const std::string state = p.environment ? (p.saved ? "SAVED" : "NOT SAVED") : p.capturing ? "TAKING THE PHOTO" : p.progress >= 1 ? "READY" : p.progress > 0 ? "EXPOSING" : "LIVE VIEW";
     cap_text(dl, 14 * S, L.x1 - 12 * S - cap_w(14 * S, state, S), L.y0 + 14 * S, p.progress >= 1 || p.capturing || (p.environment && !p.saved) ? IM_COL32(211, 47, 47, 255) : IM_COL32(110, 110, 110, 255), state, S);
     // tabs
     const int nt = (int)p.tabs.size();
     for (int i = 0; i < nt; i++) {
-        const float a = L.tab_x(i, nt), b = L.tab_x(i + 1, nt) - (i + 1 < nt ? px(2 * S) : 0);
+        const float a = L.tab_x(i, nt), b = L.tab_x(i + 1, nt) - (i + 1 < nt ? snap_px(2 * S) : 0);
         if (i == p.tab) cell_slate(dl, a, L.tabs0, b, L.tabs1, S);
         else cell_dark(dl, a, L.tabs0, b, L.tabs1, S);
         cap_text(dl, 14 * S, (a + b - cap_w(14 * S, p.tabs[i], S)) / 2, (L.tabs0 + L.tabs1) / 2, i == p.tab ? WHITE : SOFT, p.tabs[i], S);
@@ -883,17 +954,17 @@ void draw_photo(ImDrawList* dl, float W, float H) {
     // rows
     const int nr = (int)p.rows.size(), shown = std::min(nr, kPhotoRows), first = std::clamp(g_pm.first, 0, nr - shown);
     if (shown < nr) {   // where in the list
-        const float h = L.rowh * shown - px(2 * S), x = L.x1 + px(3 * S), w = px(3 * S);
+        const float h = L.rowh * shown - snap_px(2 * S), x = L.x1 + snap_px(3 * S), w = snap_px(3 * S);
         band(dl, x, x + w, L.row0, L.row0 + h, IM_COL32(38, 38, 38, 240));
-        band(dl, x, x + w, px(L.row0 + h * first / nr), px(L.row0 + h * (first + shown) / nr), HOT);
+        band(dl, x, x + w, snap_px(L.row0 + h * first / nr), snap_px(L.row0 + h * (first + shown) / nr), HOT);
     }
     for (int i = first; i < first + shown; i++) {
         const PhotoPanel::Row& r = p.rows[i];
-        const float a = L.row_y(i - first), b = a + L.rowh - px(2 * S), cy = (a + b) / 2;
+        const float a = L.row_y(i - first), b = a + L.rowh - snap_px(2 * S), cy = (a + b) / 2;
         const bool sel = i == p.sel;
         if (sel) cell_light(dl, L.x0, a, L.x1, b, S);
         else cell_dark(dl, L.x0, a, L.x1, b, S);
-        if (sel) band(dl, L.x0, L.x0 + px(4 * S), a, b, IM_COL32(211, 47, 47, 255));
+        if (sel) band(dl, L.x0, L.x0 + snap_px(4 * S), a, b, IM_COL32(211, 47, 47, 255));
         const ImU32 ink = sel ? INKC : WHITE;
         if (r.action) {
             cap_text(dl, 15 * S, (L.x0 + L.x1 - cap_w(15 * S, r.name, S)) / 2, cy, ink, r.name, S);
@@ -901,11 +972,11 @@ void draw_photo(ImDrawList* dl, float W, float H) {
         }
         cap_text(dl, 15 * S, L.x0 + 14 * S, cy, ink, r.name, S);
         if (r.frac >= 0) {   // slider under the value
-            const float ty = px(b - 7 * S), th = std::max(2.0f, px(2.5f * S)), k = px(L.sx0 + (L.sx1 - L.sx0) * std::clamp(r.frac, 0.0f, 1.0f));
+            const float ty = snap_px(b - 7 * S), th = std::max(2.0f, snap_px(2.5f * S)), k = snap_px(L.sx0 + (L.sx1 - L.sx0) * std::clamp(r.frac, 0.0f, 1.0f));
             cap_text(dl, 14 * S, (L.vx + L.x1 - cap_w(14 * S, r.value, S)) / 2, cy - 4 * S, ink, r.value, S);
             band(dl, L.sx0, L.sx1, ty, ty + th, sel ? IM_COL32(150, 150, 150, 255) : IM_COL32(100, 100, 100, 255));
             band(dl, L.sx0, k, ty, ty + th, HOT);
-            band(dl, k - px(2 * S), k + px(2 * S), ty - px(3 * S), ty + th + px(3 * S), ink);
+            band(dl, k - snap_px(2 * S), k + snap_px(2 * S), ty - snap_px(3 * S), ty + th + snap_px(3 * S), ink);
         } else {
             dl->PushClipRect(ImVec2(L.vx, a), ImVec2(L.x1, b), true);
             const float w = std::min(cap_w(15 * S, r.value, S), L.x1 - L.vx - 44 * S), mid = (L.vx + L.x1) / 2, d = 5 * S;
@@ -918,9 +989,9 @@ void draw_photo(ImDrawList* dl, float W, float H) {
     }
     // the exposure's progress and the controls
     float y = L.foot;
-    band(dl, L.x0, L.x1, y, y + px(4 * S), IM_COL32(38, 38, 38, 240));
-    band(dl, L.x0, px(L.x0 + (L.x1 - L.x0) * p.progress), y, y + px(4 * S), HOT);
-    y += px(8 * S);
+    band(dl, L.x0, L.x1, y, y + snap_px(4 * S), IM_COL32(38, 38, 38, 240));
+    band(dl, L.x0, snap_px(L.x0 + (L.x1 - L.x0) * p.progress), y, y + snap_px(4 * S), HOT);
+    y += snap_px(8 * S);
     static const std::pair<const char*, const char*> kPad[] = {
         {"SQUARE", "take photo"}, {"TRIANGLE", "hide panel"}, {"CIRCLE", "exit"},     {"L1 / R1", "tab"},
         {"STICKS", "move, look"}, {"L2 / R2", "down, up"},    {"L3", "move faster"}, {"R3", "level, no zoom"},
@@ -936,7 +1007,7 @@ void draw_photo(ImDrawList* dl, float W, float H) {
         {"R", "reset value"}, {"H", "hide panel"}, {"ESC", "exit"}, {"TAB", "tab"}, {"F", "next camera"}, {"WHEEL", "scroll"}};
     const auto* hint = p.environment ? p.keyboard ? kEnvKeys : kEnvPad : p.keyboard ? kKeys : kPad;
     const int nh = (int)(p.environment ? p.keyboard ? std::size(kEnvKeys) : std::size(kEnvPad) : p.keyboard ? std::size(kKeys) : std::size(kPad)), lines = (nh + 1) / 2;
-    const float hs = 13 * S, lh = 17 * S, y1 = px(y + lines * lh + 8 * S);
+    const float hs = 13 * S, lh = 17 * S, y1 = snap_px(y + lines * lh + 8 * S);
     cell_dark(dl, L.x0, y, L.x1, y1, S);
     for (int i = 0; i < nh; i++) {
         float hx = i % 2 ? (L.x0 + L.x1) / 2 + 4 * S : L.x0 + 12 * S;
@@ -996,8 +1067,13 @@ std::string g_note;                   // (g_m)
 std::atomic<u64> g_note_until{0};
 std::atomic<bool> g_cover{false};    // set_cover
 
-void draw_note(ImDrawList* dl, float W, float H) {
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+void show_note_locked(const std::string& text, u64 duration_us = 2000000) {   // requires g_m
+    g_note = text;
+    g_note_until = time_usec() + duration_us;
+}
+
+void draw_note_locked(ImDrawList* dl, float W, float H) {   // requires g_m
+    const float S = ui_scale(W, H);
     const float sz = 16 * S, tw = text_w(F.medium, sz, g_note.c_str());
     const float x0 = (W - tw) * 0.5f - 12 * S, x1 = (W + tw) * 0.5f + 12 * S, y0 = 14 * S, y1 = y0 + 26 * S;
     f1_grad_rect(dl, ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(34, 37, 44, 228), IM_COL32(14, 16, 20, 238));
@@ -1006,7 +1082,7 @@ void draw_note(ImDrawList* dl, float W, float H) {
 }
 
 void draw_fps(ImDrawList* dl, float W, float H) {
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
     char num[16], ms[24];
     if (g_fps_valid) {
         snprintf(num, sizeof(num), "%d", g_fps_disp);
@@ -1066,35 +1142,35 @@ void update_speed(u64 now) {
         g_speed = cur;
         return;
     }
-    if (!mem::readable(0x100DB3B8, 4) || !mem::readable(0x10041BA8, 4)) {
+    if (!mem::readable(addr::kTimingListPtr, 4) || !mem::readable(addr::kFrameDtAddr, 4)) {
         g_speed = cur;
         return;
     }
-    const u32 tl = ld32(0x100DB3B8);
-    if (!tl || !mem::readable(tl + 0x1AC8, 11 * 12)) {
+    const u32 tl = ld32(addr::kTimingListPtr);
+    if (!tl || !mem::readable(tl + addr::kTlCarsTableOff, addr::kTeamCount * addr::kTeamStride)) {
         g_speed = cur;
         return;
     }
-    const float dt = std::bit_cast<float>(ld32(0x10041BA8));
+    const float dt = std::bit_cast<float>(ld32(addr::kFrameDtAddr));
     if (!(dt > 0.005f && dt < 0.05f)) {
         g_speed = cur;
         return;
     }
-    for (int t = 0; t < 11; t++) {
-        for (int s = 0; s < 2; s++) {
-            const u32 car = ld32(tl + 0x1AC8 + (u32)(t * 12 + s * 4));
+    for (int t = 0; t < addr::kTeamCount; t++) {
+        for (int s = 0; s < addr::kSeatsPerTeam; s++) {
+            const u32 car = ld32(tl + addr::kTlCarsTableOff + (u32)(t * addr::kTeamStride + s * addr::kSeatStride));
             if (!car || !mem::readable(car + 0x70, 4)) continue;
-            bool is_human = (ld32(car + 0x64) & 2u) != 0;
+            bool is_human = (ld32(car + addr::kCarControlFlagsOff) & addr::kCarHumanBit) != 0;
             if (!is_human) {
-                const u32 slot = ld32(car + 0x6C);
-                if (slot < 22 && mem::readable(tl + 0x1A5C + 4 * slot, 4) && ld32(tl + 0x1A5C + 4 * slot) == 0)
+                const u32 slot = ld32(car + addr::kCarSlotOff);
+                if (slot < (u32)addr::kMaxCars && mem::readable(tl + addr::kTlHumanSlotTableOff + 4 * slot, 4) && ld32(tl + addr::kTlHumanSlotTableOff + 4 * slot) == 0)
                     is_human = true;
             }
             if (!is_human) continue;
-            if ((ld32(car + 0x68) & 0x0C000000u) != 0) break; // finished or DNF
-            const u32 phys = mem::readable(car + 28, 4) ? ld32(car + 28) : 0;
-            if (!phys || !mem::readable(phys + 0x3C0, 4)) break;
-            const float spd_ms = std::bit_cast<float>(ld32(phys + 0x3C0));
+            if ((ld32(car + addr::kCarStatusFlagsOff) & addr::kCarFinishedOrDnfMask) != 0) break; // finished or DNF
+            const u32 phys = mem::readable(car + addr::kCarPhysPtrOff, 4) ? ld32(car + addr::kCarPhysPtrOff) : 0;
+            if (!phys || !mem::readable(phys + addr::kPhysSpeedMsOff, 4)) break;
+            const float spd_ms = std::bit_cast<float>(ld32(phys + addr::kPhysSpeedMsOff));
             if (!std::isfinite(spd_ms) || spd_ms < -5.0f || spd_ms > 160.0f) break;
             const float scale = (speed_mode() == 2) ? 2.2369363f : 3.6f;
             cur.visible = true;
@@ -1109,7 +1185,7 @@ void update_speed(u64 now) {
 
 void draw_speed(ImDrawList* dl, float W, float H) {
     if (!g_speed.visible) return;
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
     char num[16];
     snprintf(num, sizeof(num), "%d", g_speed.value);
     const char* unit = (speed_mode() == 2) ? "mph" : "Km/h";
@@ -1173,65 +1249,65 @@ void sample_laptimes(u64 now) {
     if (g_lap_sample_at && now - g_lap_sample_at < 500000) return;
     g_lap_sample_at = now;
     LapSnapshot cur;
-    if (!mem::readable(0x100DB3B8, 4) || !mem::readable(0x10041BA8, 4)) {
+    if (!mem::readable(addr::kTimingListPtr, 4) || !mem::readable(addr::kFrameDtAddr, 4)) {
         g_lap = cur;
         return;
     }
-    const u32 tl = ld32(0x100DB3B8);
-    if (!tl || !mem::readable(tl + 0x7F0, 4) || !mem::readable(tl + 0x1AC8, 11 * 12)) {
+    const u32 tl = ld32(addr::kTimingListPtr);
+    if (!tl || !mem::readable(tl + addr::kTlTrackInfoOff, 4) || !mem::readable(tl + addr::kTlCarsTableOff, addr::kTeamCount * addr::kTeamStride)) {
         g_lap = cur;
         return;
     }
-    const u32 ti = ld32(tl + 0x7F0);
+    const u32 ti = ld32(tl + addr::kTlTrackInfoOff);
     if (!ti || !mem::readable(ti, 0x20)) {
         g_lap = cur;
         return;
     }
-    const float dt = std::bit_cast<float>(ld32(0x10041BA8));
+    const float dt = std::bit_cast<float>(ld32(addr::kFrameDtAddr));
     if (!(dt > 0.005f && dt < 0.05f)) {
         g_lap = cur;
         return;
     }
     cur.in_session = true;
     cur.dt = dt;
-    if (mem::readable(tl + 0x80C, 4)) {
-        const u32 w = ld32(tl + 0x80C);
-        if (w && mem::readable(w + 0x24, 4))
-            cur.wetness = std::clamp(std::bit_cast<float>(ld32(w + 0x24)), 0.0f, 1.0f);
+    if (mem::readable(tl + addr::kTlWeatherPtrOff, 4)) {
+        const u32 w = ld32(tl + addr::kTlWeatherPtrOff);
+        if (w && mem::readable(w + addr::kWeatherWetnessOff, 4))
+            cur.wetness = std::clamp(std::bit_cast<float>(ld32(w + addr::kWeatherWetnessOff)), 0.0f, 1.0f);
     }
 
-    for (int t = 0; t < 11; t++) {
-        for (int s = 0; s < 2; s++) {
-            const u32 car = ld32(tl + 0x1AC8 + (u32)(t * 12 + s * 4));
-            if (!car || !mem::readable(car + 0xCC, 4)) continue;
+    for (int t = 0; t < addr::kTeamCount; t++) {
+        for (int s = 0; s < addr::kSeatsPerTeam; s++) {
+            const u32 car = ld32(tl + addr::kTlCarsTableOff + (u32)(t * addr::kTeamStride + s * addr::kSeatStride));
+            if (!car || !mem::readable(car + addr::kCarMinReadSize, 4)) continue;
             // Opt-in benchmark trace of consecutive lap crossings. Kept separate
             // from the fastest-lap display so averages can include ordinary laps.
             if (getenv("F1CE_TIMING_LOG")) {
                 struct Crossing { u32 car = 0, tick = 0; int lap = 0; };
-                static Crossing crossings[22];
-                Crossing& previous = crossings[t * 2 + s];
-                const int lap = (s16)ld16(car + 0x5C);
-                const u32 tick = ld32(0x100DB35C);
+                static Crossing crossings[addr::kMaxCars];
+                Crossing& previous = crossings[t * addr::kSeatsPerTeam + s];
+                const int lap = (s16)ld16(car + addr::kCarLapOff);
+                const u32 tick = ld32(addr::kSessionTickAddr);
                 if (previous.car != car || lap < previous.lap || tick < previous.tick)
                     previous = {car, tick, lap};
                 if (lap != previous.lap) {
                     if (lap == previous.lap + 1 && previous.lap >= 2) {
-                        const u32 phys = ld32(car + 28);
-                        const int type = phys ? ld8(phys + 2489) : -1;
-                        const int compound = phys ? ld8(phys + 2490) : -1;
+                        const u32 phys = ld32(car + addr::kCarPhysPtrOff);
+                        const int type = phys ? ld8(phys + addr::kPhysTyreTypeOff) : -1;
+                        const int compound = phys ? ld8(phys + addr::kPhysTyreCompoundOff) : -1;
                         LOG_I("timing: team=%d seat=%d lap=%d seconds=%.3f wet=%.3f type=%d compound=%d status=%08x best=%d",
                               t, s, previous.lap, (tick - previous.tick) * dt, cur.wetness,
-                              type, compound, ld32(car + 104), (s16)ld16(car + 0xC8));
+                              type, compound, ld32(car + addr::kCarStatusFlagsOff), (s16)ld16(car + addr::kCarBestLapOff));
                     }
                     previous = {car, tick, lap};
                 }
             }
-            const s16 best = (s16)ld16(car + 0xC4 + 4);
+            const s16 best = (s16)ld16(car + addr::kCarBestLapOff);
             if (best <= 0) continue;
-            bool is_human = (ld32(car + 0x64) & 2u) != 0;
+            bool is_human = (ld32(car + addr::kCarControlFlagsOff) & addr::kCarHumanBit) != 0;
             if (!is_human) {
-                const u32 slot = ld32(car + 0x6C);
-                if (slot < 22 && mem::readable(tl + 0x1A5C + 4 * slot, 4) && ld32(tl + 0x1A5C + 4 * slot) == 0)
+                const u32 slot = ld32(car + addr::kCarSlotOff);
+                if (slot < (u32)addr::kMaxCars && mem::readable(tl + addr::kTlHumanSlotTableOff + 4 * slot, 4) && ld32(tl + addr::kTlHumanSlotTableOff + 4 * slot) == 0)
                     is_human = true;
             }
             if (is_human) {
@@ -1269,7 +1345,7 @@ void sample_laptimes(u64 now) {
 
 void draw_laptimes(ImDrawList* dl, float W, float H) {
     if (!g_lap.in_session) return;
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
     const ImU32 GREEN = IM_COL32(124, 224, 138, 255);
     const ImU32 AMBER = IM_COL32(244, 198, 96, 255);
     const ImU32 SILVER = IM_COL32(220, 224, 232, 255);
@@ -1347,10 +1423,12 @@ struct TowerRow {
     int pos = 0;
     int slot = -1;
     char code[8] = "---";
+    char name[24] = "";
     char gap[16] = "";
     char leader_gap[16] = "";
     char interval[16] = "";
     char stops[16] = "";
+    u8 stops_num = 0;
     bool is_human = false;
     bool is_ahead = false;
     bool is_dnf = false;
@@ -1359,6 +1437,9 @@ struct TowerRow {
 
 struct TowerState {
     bool in_race = false;
+    bool is_race_mode = false;
+    int leader_lap = 0;
+    int total_laps = 0;
     int count = 0;
     TowerRow rows[22]{};
     u64 auto_until_us = 0;
@@ -1379,27 +1460,45 @@ constexpr const char* kFallback2006Code[22] = {
     "BUT", "COU", "KLI", "HEI", "VIL", "MON", "ALB", "LIU", "SPE", "SAT", "IDE"
 };
 
-struct DriverIdCode { const char* id; const char* code; };
-constexpr DriverIdCode kDriverCodes[22] = {
-    {"falonso", "ALO"}, {"gfisichella", "FIS"}, {"kraikkonen", "RAI"}, {"jmontoya", "MOY"},
-    {"mschumacher", "MSC"}, {"fmassa", "MAS"}, {"jtrulli", "TRU"}, {"rschumacher", "RSC"},
-    {"mwebber", "WEB"}, {"nrosberg", "ROS"}, {"jbutton", "BUT"}, {"rbarrichello", "BAR"},
-    {"dcoulthard", "COU"}, {"cklien", "KLI"}, {"nheidfeld", "HEI"}, {"jvilleneuve", "VIL"},
-    {"calbers", "ALB"}, {"tmonteiro", "MON"}, {"vliuzzi", "LIU"}, {"sspeed", "SPE"},
-    {"tsato", "SAT"}, {"yide", "IDE"}
+struct DriverIdCode { const char* id; const char* code; const char* name; };
+constexpr DriverIdCode kDriverCodes[27] = {
+    {"falonso", "ALO", "Alonso"}, {"gfisichella", "FIS", "Fisichella"}, {"kraikkonen", "RAI", "Raikkonen"},
+    {"jmontoya", "MOY", "Montoya"}, {"mschumacher", "MSC", "M Schumacher"}, {"fmassa", "MAS", "Massa"},
+    {"jtrulli", "TRU", "Trulli"}, {"rschumacher", "RSC", "R Schumacher"}, {"mwebber", "WEB", "Webber"},
+    {"nrosberg", "ROS", "Rosberg"}, {"jbutton", "BUT", "Button"}, {"rbarrichello", "BAR", "Barrichello"},
+    {"dcoulthard", "COU", "Coulthard"}, {"cklien", "KLI", "Klien"}, {"nheidfeld", "HEI", "Heidfeld"},
+    {"jvilleneuve", "VIL", "Villeneuve"}, {"calbers", "ALB", "Albers"}, {"tmonteiro", "MON", "Monteiro"},
+    {"vliuzzi", "LIU", "Liuzzi"}, {"sspeed", "SPE", "Speed"}, {"tsato", "SAT", "Sato"}, {"yide", "IDE", "Ide"},
+    {"rkubica", "KUB", "Kubica"}, {"pdelarosa", "DLR", "De la Rosa"}, {"rdoornbos", "DOO", "Doornbos"},
+    {"syamamoto", "YAM", "Yamamoto"}, {"fmontagny", "MNY", "Montagny"}
 };
 
 const char* code_for_driver_hash(u32 id_hash) {
     const auto& custom = mods::driver_codes();
     auto it = custom.find(id_hash);
     if (it != custom.end()) return it->second.c_str();
-    static const std::array<u32, 22> hashes = [] {
-        std::array<u32, 22> h{};
-        for (int i = 0; i < 22; ++i) h[i] = mods::name_hash(kDriverCodes[i].id);
+    static const std::array<u32, 27> hashes = [] {
+        std::array<u32, 27> h{};
+        for (int i = 0; i < 27; ++i) h[i] = mods::name_hash(kDriverCodes[i].id);
         return h;
     }();
-    for (int i = 0; i < 22; ++i) {
+    for (int i = 0; i < 27; ++i) {
         if (hashes[i] == id_hash) return kDriverCodes[i].code;
+    }
+    return nullptr;
+}
+
+const char* name_for_driver_hash(u32 id_hash) {
+    const auto& custom = mods::driver_names();
+    auto it = custom.find(id_hash);
+    if (it != custom.end()) return it->second.c_str();
+    static const std::array<u32, 27> hashes = [] {
+        std::array<u32, 27> h{};
+        for (int i = 0; i < 27; ++i) h[i] = mods::name_hash(kDriverCodes[i].id);
+        return h;
+    }();
+    for (int i = 0; i < 27; ++i) {
+        if (hashes[i] == id_hash) return kDriverCodes[i].name;
     }
     return nullptr;
 }
@@ -1411,12 +1510,12 @@ void read_driver_code(u32 slot, u32 team_seat, bool is_human, char out[8]) {
 
     if (is_human && !show_driver) return;
 
-    if (is_human && mem::readable(0x101108A4, 4)) {
-        const u32 settings = ld32(0x101108A4);
-        if (settings && mem::readable(settings + 0x6A80, 16)) {
-            const u32 len = ld32(settings + 0x6A80);
-            const u32 ptr = ld32(settings + 0x6A80 + 12);
-            if (len >= 1 && len <= 32 && ptr >= 0x10000 && mem::readable(ptr, len)) {
+    if (is_human && mem::readable(addr::kSettingsPtr, 4)) {
+        const u32 settings = ld32(addr::kSettingsPtr);
+        if (settings && mem::readable(settings + addr::kSettingsPlayerNameOff, 16)) {
+            const u32 len = ld32(settings + addr::kSettingsPlayerNameOff);
+            const u32 ptr = ld32(settings + addr::kSettingsPlayerNameOff + 12);
+            if (len >= 1 && len <= 32 && ptr >= addr::kMinValidPtr && mem::readable(ptr, len)) {
                 int k = 0;
                 for (u32 i = 0; i < len && k < 3; ++i) {
                     const char ch = (char)ld8(ptr + i);
@@ -1433,25 +1532,25 @@ void read_driver_code(u32 slot, u32 team_seat, bool is_human, char out[8]) {
     }
 
     // Read the driver record bound to this car's runtime entrant struct (TOC 0x708FAC -> +12 -> slot*0x510 -> +20)
-    if (slot < 22 && mem::readable(0x708FAC, 4)) {
-        const u32 tbl = ld32(0x708FAC);
-        if (tbl && mem::readable(tbl + 12, 4)) {
-            const u32 base = ld32(tbl + 12);
-            const u32 entrant = base + slot * 0x510u;
-            if (base >= 0x10000 && mem::readable(entrant + 20, 4)) {
-                const u32 drv = ld32(entrant + 20);
-                if (drv >= 0x10000 && mem::readable(drv + 0xD8, 4)) {
-                    const u32 id_hash = ld32(drv + 0xD8);
+    if (slot < (u32)addr::kMaxCars && mem::readable(addr::kEntrantTablePtr, 4)) {
+        const u32 tbl = ld32(addr::kEntrantTablePtr);
+        if (tbl && mem::readable(tbl + addr::kEntrantBasePtrOff, 4)) {
+            const u32 base = ld32(tbl + addr::kEntrantBasePtrOff);
+            const u32 entrant = base + slot * addr::kEntrantStride;
+            if (base >= addr::kMinValidPtr && mem::readable(entrant + addr::kEntrantDriverPtrOff, 4)) {
+                const u32 drv = ld32(entrant + addr::kEntrantDriverPtrOff);
+                if (drv >= addr::kMinValidPtr && mem::readable(drv + addr::kDriverIdHashOff, 4)) {
+                    const u32 id_hash = ld32(drv + addr::kDriverIdHashOff);
                     if (const char* exact = code_for_driver_hash(id_hash)) {
                         snprintf(out, 8, "%s", exact);
                         return;
                     }
-                    if (id_hash == 0xA006D293u) {
+                    if (id_hash == addr::kCareerDriverHash) {
                         snprintf(out, 8, "YOU");
-                        if (mem::readable(0x70A94C, 8) && ld8(0x70A94C) != 0) {
-                            const u32 prof = ld32(0x70A950);
-                            if (prof >= 0x10000 && mem::readable(prof + 0x3A0, 0x60)) {
-                                for (u32 poff : {0x3A8u, 0x3F1u, 0x388u}) {
+                        if (mem::readable(addr::kCareerProfileFlag, 8) && ld8(addr::kCareerProfileFlag) != 0) {
+                            const u32 prof = ld32(addr::kCareerProfilePtr);
+                            if (prof >= addr::kMinValidPtr && mem::readable(prof + 0x3A0, 0x60)) {
+                                for (u32 poff : {addr::kProfileCodeOff1, addr::kProfileCodeOff2, addr::kProfileSurnameOff1}) {
                                     char ptmp[8]{};
                                     int pk = 0;
                                     bool pvalid = true;
@@ -1471,27 +1570,27 @@ void read_driver_code(u32 slot, u32 team_seat, bool is_human, char out[8]) {
                             }
                         }
                     }
-                    if (mem::readable(drv + 0xC, 4)) {
-                        const u32 pool = ld32(drv + 0xC);
-                        for (u32 fld : {0xF0u, 0xECu, 0xE8u}) {
+                    if (mem::readable(drv + addr::kDriverPoolPtrOff, 4)) {
+                        const u32 pool = ld32(drv + addr::kDriverPoolPtrOff);
+                        for (u32 fld : {addr::kDriverStrField3Char, addr::kDriverStrFieldMid, addr::kDriverStrFieldFull}) {
                             if (!mem::readable(drv + fld, 4)) continue;
                             const u32 off = ld32(drv + fld);
-                            if (pool < 0x10000 || off >= 0x10000 || !mem::readable(pool + off, 4)) continue;
+                            if (pool < addr::kMinValidPtr || off >= addr::kMinValidPtr || !mem::readable(pool + off, 4)) continue;
                             char tmp[8]{};
                             int k = 0;
                             bool valid = true;
-                            for (int i = 0; i < (fld == 0xF0u ? 4 : 16); ++i) {
+                            for (int i = 0; i < (fld == addr::kDriverStrField3Char ? 4 : 16); ++i) {
                                 const char ch = (char)ld8(pool + off + (u32)i);
                                 if (!ch) break;
-                                if ((ch >= 'A' && ch <= 'Z') || (fld != 0xF0u && ch >= 'a' && ch <= 'z')) {
+                                if ((ch >= 'A' && ch <= 'Z') || (fld != addr::kDriverStrField3Char && ch >= 'a' && ch <= 'z')) {
                                     if (k < 3) tmp[k++] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 'a' + 'A') : ch;
-                                    else if (fld == 0xF0u) { valid = false; break; }
-                                } else if (fld == 0xF0u) {
+                                    else if (fld == addr::kDriverStrField3Char) { valid = false; break; }
+                                } else if (fld == addr::kDriverStrField3Char) {
                                     valid = false;
                                     break;
                                 }
                             }
-                            if (valid && k == 3 && (fld != 0xF0u || ld8(pool + off + 3) == 0)) {
+                            if (valid && k == 3 && (fld != addr::kDriverStrField3Char || ld8(pool + off + 3) == 0)) {
                                 snprintf(out, 8, "%s", tmp);
                                 return;
                             }
@@ -1503,31 +1602,90 @@ void read_driver_code(u32 slot, u32 team_seat, bool is_human, char out[8]) {
     }
 }
 
+// Forward declarations for 2006 TV Race Classification (uses TowerState data without altering Timing Tower behavior)
+bool tv_class_needed();
+bool tv_class_active(u64 now);
+void tv_class_on_lap(u64 now, u32 tl, bool is_race_mode, int leader_lap);
+
+void read_driver_broadcast_name(u32 slot, bool is_human, const char* fallback_code, char out[24]) {
+    snprintf(out, 24, "%s", (fallback_code && *fallback_code) ? fallback_code : "---");
+    // For the human player, prefer their Career / Profile driver name when present, else clean fallback_code (e.g. VIN / YOU).
+    if (is_human && mem::readable(addr::kSettingsPtr, 4)) {
+        const u32 settings = ld32(addr::kSettingsPtr);
+        if (settings && mem::readable(settings + addr::kSettingsPlayerNameOff, 16)) {
+            const u32 len = ld32(settings + addr::kSettingsPlayerNameOff);
+            const u32 ptr = ld32(settings + addr::kSettingsPlayerNameOff + 12);
+            if (len >= 2 && len <= 22 && ptr >= addr::kMinValidPtr && mem::readable(ptr, len)) {
+                char tmp[24]{};
+                size_t k = 0;
+                for (u32 i = 0; i < len && k + 1 < sizeof(tmp); ++i) {
+                    const char ch = (char)ld8(ptr + i);
+                    if (!ch) break;
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == ' ' || ch == '-' || ch == '.')
+                        tmp[k++] = ch;
+                }
+                if (k >= 2) { snprintf(out, 24, "%s", tmp); return; }
+            }
+        }
+    }
+    if (slot >= (u32)addr::kMaxCars || !mem::readable(addr::kEntrantTablePtr, 4)) return;
+    const u32 tbl = ld32(addr::kEntrantTablePtr);
+    if (!tbl || !mem::readable(tbl + addr::kEntrantBasePtrOff, 4)) return;
+    const u32 base = ld32(tbl + addr::kEntrantBasePtrOff);
+    const u32 entrant = base + slot * addr::kEntrantStride;
+    if (base < addr::kMinValidPtr || !mem::readable(entrant + addr::kEntrantDriverPtrOff, 4)) return;
+    const u32 drv = ld32(entrant + addr::kEntrantDriverPtrOff);
+    if (drv < addr::kMinValidPtr || !mem::readable(drv + addr::kDriverIdHashOff, 4)) return;
+    const u32 id_hash = ld32(drv + addr::kDriverIdHashOff);
+    if (id_hash == addr::kCareerDriverHash) {
+        // Career player: read full surname from loaded profile struct (0x70A950 + 0x388 / 0x3D1).
+        if (mem::readable(addr::kCareerProfileFlag, 8) && ld8(addr::kCareerProfileFlag) != 0) {
+            const u32 prof = ld32(addr::kCareerProfilePtr);
+            if (prof >= addr::kMinValidPtr && mem::readable(prof + addr::kProfileSurnameOff1, 0x60)) {
+                for (u32 poff : {addr::kProfileSurnameOff1, addr::kProfileSurnameOff2}) {
+                    char tmp[24]{};
+                    size_t k = 0;
+                    for (u32 i = 0; i < 22 && k + 1 < sizeof(tmp); ++i) {
+                        const u8 b = ld8(prof + poff + i);
+                        if (!b) break;
+                        if (b >= 0x20 && b < 0x7F) tmp[k++] = (char)b;
+                    }
+                    if (k >= 2) { snprintf(out, 24, "%s", tmp); return; }
+                }
+            }
+        }
+        return;
+    }
+    if (const char* exact = name_for_driver_hash(id_hash)) {
+        snprintf(out, 24, "%s", exact);
+    }
+}
+
 void sample_timing_tower(u64 now) {
-    if (g_tower_mode.load() == 0) return;
+    if (g_tower_mode.load() == 0 && !tv_class_needed()) return;
     if (g_tower.sample_at && now - g_tower.sample_at < 33000) return;
     g_tower.sample_at = now;
 
-    if (!mem::readable(0x100DB3B8, 4) || !mem::readable(0x10041BA8, 4) || !mem::readable(0x100DB35C, 4)) {
+    if (!mem::readable(addr::kTimingListPtr, 4) || !mem::readable(addr::kFrameDtAddr, 4) || !mem::readable(addr::kSessionTickAddr, 4)) {
         g_tower.in_race = false;
         g_tower.count = 0;
         return;
     }
-    const u32 tl = ld32(0x100DB3B8);
-    if (!tl || !mem::readable(tl + 0x7F0, 4) || !mem::readable(tl + 0x1AC8, 11 * 12)) {
+    const u32 tl = ld32(addr::kTimingListPtr);
+    if (!tl || !mem::readable(tl + addr::kTlTrackInfoOff, 4) || !mem::readable(tl + addr::kTlCarsTableOff, addr::kTeamCount * addr::kTeamStride)) {
         g_tower.in_race = false;
         g_tower.count = 0;
         return;
     }
-    const u64 sflags = mem::readable(tl + 2056, 8) ? ld64(tl + 2056) : 0;
-    const u32 total_laps = mem::readable(tl + 0x1A24, 4) ? ld32(tl + 0x1A24) : 0;
-    const bool is_race_bit = (sflags & (1ull << 61)) != 0;
-    const bool is_race_session = (sflags & 0xE000000000000000ull) != 0;
+    const u64 sflags = mem::readable(tl + addr::kTlSessionFlagsOff, 8) ? ld64(tl + addr::kTlSessionFlagsOff) : 0;
+    const u32 total_laps = mem::readable(tl + addr::kTlTotalLapsOff, 4) ? ld32(tl + addr::kTlTotalLapsOff) : 0;
+    const bool is_race_bit = (sflags & addr::kSFlagRaceBit) != 0;
+    const bool is_race_session = (sflags & addr::kSFlagRaceSessionMask) != 0;
     // F1 TV (Watch Race) sets bit 59 with bits 63..60 clear (sflags top nibble 0x08..0x0F) and a real race lap count
     // (2..200), whereas Qualifying/Practice sets bit 60 (0x1D...) and Time Trial has total_laps == 0/4000.
-    const bool is_f1tv_race = ((sflags & 0xF800000000000000ull) == (1ull << 59)) && total_laps >= 2 && total_laps <= 200;
-    const float dt = std::bit_cast<float>(ld32(0x10041BA8));
-    const u32 tick = ld32(0x100DB35C);
+    const bool is_f1tv_race = ((sflags & addr::kSFlagF1TvMask) == addr::kSFlagF1TvValue) && total_laps >= 2 && total_laps <= 200;
+    const float dt = std::bit_cast<float>(ld32(addr::kFrameDtAddr));
+    const u32 tick = ld32(addr::kSessionTickAddr);
     if (!(dt > 0.005f && dt < 0.05f)) {
         g_tower.in_race = false;
         g_tower.count = 0;
@@ -1538,7 +1696,7 @@ void sample_timing_tower(u64 now) {
         g_tower = {};
         g_tower.tl = tl;
         g_tower.sample_at = now;
-        for (int i = 0; i < 22; ++i) g_tower.last_cp[i] = -1;
+        for (int i = 0; i < addr::kMaxCars; ++i) g_tower.last_cp[i] = -1;
     }
     g_tower.last_tick = tick;
     g_tower.in_race = true;
@@ -1558,31 +1716,31 @@ void sample_timing_tower(u64 now) {
         u8 stops_done = 0;
         s16 best_ticks = 0;
     };
-    CarSnap snaps[22]{};
+    CarSnap snaps[addr::kMaxCars]{};
     int human_idx = -1;
 
-    for (int t = 0; t < 11; ++t) {
-        for (int s = 0; s < 2; ++s) {
-            const u32 car = ld32(tl + 0x1AC8 + (u32)(t * 12 + s * 4));
-            if (!car || !mem::readable(car + 0xCC, 4)) continue;
-            const u32 slot = ld32(car + 0x6C);
-            if (slot >= 22) continue;
+    for (int t = 0; t < addr::kTeamCount; ++t) {
+        for (int s = 0; s < addr::kSeatsPerTeam; ++s) {
+            const u32 car = ld32(tl + addr::kTlCarsTableOff + (u32)(t * addr::kTeamStride + s * addr::kSeatStride));
+            if (!car || !mem::readable(car + addr::kCarMinReadSize, 4)) continue;
+            const u32 slot = ld32(car + addr::kCarSlotOff);
+            if (slot >= (u32)addr::kMaxCars) continue;
             const int idx = (int)slot;
             CarSnap& cs = snaps[idx];
             cs.valid = true;
             cs.slot = idx;
-            cs.team_seat = t * 2 + s;
-            cs.pos = (int)(s8)ld8(car + 0x5E) + 1;
-            cs.lap = (int)(s16)ld16(car + 0x5C);
-            const float prog_raw = std::bit_cast<float>(ld32(car + 0x54));
+            cs.team_seat = t * addr::kSeatsPerTeam + s;
+            cs.pos = (int)(s8)ld8(car + addr::kCarPosOff) + 1;
+            cs.lap = (int)(s16)ld16(car + addr::kCarLapOff);
+            const float prog_raw = std::bit_cast<float>(ld32(car + addr::kCarProgressOff));
             cs.prog = std::isfinite(prog_raw) ? std::clamp(prog_raw, 0.0f, 0.9999f) : 0.0f;
             cs.total_p = (double)cs.lap + (double)cs.prog;
-            const u32 c104 = ld32(car + 0x68);
-            cs.is_dnf = (c104 & 0x08000000u) != 0;
+            const u32 c104 = ld32(car + addr::kCarStatusFlagsOff);
+            cs.is_dnf = (c104 & addr::kCarDnfBit) != 0;
             cs.is_in_pit = !pit::on_track(pit::zone_of(c104));
-            cs.stops_done = ld8(car + 0x8D);
-            cs.best_ticks = (s16)ld16(car + 0xC8);
-            cs.is_human = (ld32(car + 0x64) & 2u) != 0;
+            cs.stops_done = ld8(car + addr::kCarStopsDoneOff);
+            cs.best_ticks = (s16)ld16(car + addr::kCarBestLapOff);
+            cs.is_human = (ld32(car + addr::kCarControlFlagsOff) & addr::kCarHumanBit) != 0;
             if (cs.is_human) human_idx = idx;
 
             if (!cs.is_dnf && cs.lap >= 0) {
@@ -1630,7 +1788,7 @@ void sample_timing_tower(u64 now) {
         return a < b;
     });
 
-    const bool tv_mode = (human_idx < 0) || is_f1tv_race;
+    const bool tv_mode = (human_idx < 0) || is_f1tv_race || ::is_f1tv_mode();
     const int ref_idx = (!tv_mode && human_idx >= 0) ? human_idx : (cnt > 0 ? order[0] : -1);
     bool sector_crossed = false;
     if (ref_idx >= 0) {
@@ -1648,10 +1806,18 @@ void sample_timing_tower(u64 now) {
     }
 
     const int tmode = g_tower_mode.load();
-    const bool will_draw = (tmode == 2) || (tmode == 1 && now < g_tower.auto_until_us);
+    const bool is_race_mode = !quali_sheet;
+    const int leader_lap = (cnt > 0) ? snaps[order[0]].lap : 0;
+    g_tower.is_race_mode = is_race_mode;
+    g_tower.leader_lap = leader_lap;
+    g_tower.total_laps = (int)total_laps;
+    tv_class_on_lap(now, tl, is_race_mode, leader_lap);
+
+    const bool tvc_on = tv_class_active(now);
+    const bool will_draw = (tmode == 2) || (tmode == 1 && now < g_tower.auto_until_us) || tvc_on;
     // In On-sector mode, snapshot once on sector crossing (0 periodic CPU/GPU hitches while driving).
     // In Always-on mode, refresh at 0.5 Hz (every 2 s) to halve full-screen Vulkan staging uploads (14.7 MB @ 1440p).
-    const bool ui_due = (tmode == 1)
+    const bool ui_due = (tmode == 1 && !tvc_on)
                             ? (sector_crossed || g_tower.count != cnt)
                             : (will_draw && (!g_tower.ui_at || now - g_tower.ui_at >= 2000000));
     g_tower.in_race = (cnt >= 2);
@@ -1682,7 +1848,9 @@ void sample_timing_tower(u64 now) {
         tr.is_dnf = quali_sheet ? (cs.best_ticks <= 0) : cs.is_dnf;
         tr.is_in_pit = !quali_sheet && !cs.is_dnf && cs.is_in_pit;
         tr.is_ahead = (!quali_sheet && !tv_mode && ref_idx >= 0) && (tr.pos < snaps[ref_idx].pos);
+        tr.stops_num = cs.stops_done;
         read_driver_code((u32)cs.slot, (u32)cs.team_seat, tr.is_human && !tv_mode, tr.code);
+        read_driver_broadcast_name((u32)cs.slot, tr.is_human && !tv_mode, tr.code, tr.name);
 
         if (quali_sheet) {
             if (cs.best_ticks <= 0) {
@@ -1900,7 +2068,7 @@ int visible_tower_rows(int out_idx[22], int watched_slot) {
     return limit;
 }
 
-void tower_mouse(float W, float H) {
+void tower_mouse_locked(float W, float H) {   // requires g_m (may call show_note_locked)
     load_tower_config();
     if (!g_tower.in_race || g_tower.count <= 0) {
         g_tower_ui.dragging_move = false;
@@ -1911,7 +2079,7 @@ void tower_mouse(float W, float H) {
         g_tower_ui.prev_down = false;
         return;
     }
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
     if (S <= 0.0f) return;
     int vis_idx[22];
     const int vis_count = visible_tower_rows(vis_idx, ::replay_watched_slot());
@@ -1968,9 +2136,7 @@ void tower_mouse(float W, float H) {
                                                                  : "PIT STOPS";
                 char note[48];
                 snprintf(note, sizeof(note), "Timing Tower: %s", mode_name);
-                // g_m is already locked inside overlay::frame(); write directly to avoid self-deadlock.
-                g_note = note;
-                g_note_until = time_usec() + 1300000;
+                show_note_locked(note, 1300000);
             } else if (move_dist < 4.0f && g_tower_ui.drag_start_mx >= x0 && g_tower_ui.drag_start_mx < gap_x0) {
                 const int row_idx = (int)((g_tower_ui.drag_start_my - y0) / row_px);
                 if (row_idx >= 0 && row_idx < vis_count) {
@@ -1978,8 +2144,7 @@ void tower_mouse(float W, float H) {
                     if (::replay_watch_slot(tr.slot)) {
                         char note[48];
                         snprintf(note, sizeof(note), "Camera: %s", tr.code);
-                        g_note = note;
-                        g_note_until = time_usec() + 1200000;
+                        show_note_locked(note, 1200000);
                     }
                 }
             } else if (move_dist >= 4.0f) {
@@ -1994,8 +2159,7 @@ void tower_mouse(float W, float H) {
                 snprintf(note, sizeof(note), "Timing Tower: ALL (%d rows)", g_tower.count);
             else
                 snprintf(note, sizeof(note), "Timing Tower: %d rows", g_tower_ui.max_rows);
-            g_note = note;
-            g_note_until = time_usec() + 1300000;
+            show_note_locked(note, 1300000);
         }
         g_tower_ui.dragging_move = false;
         g_tower_ui.dragging_resize = false;
@@ -2021,7 +2185,7 @@ void tower_mouse(float W, float H) {
 
 void draw_timing_tower(ImDrawList* dl, float W, float H) {
     if (!g_tower.in_race || g_tower.count <= 0) return;
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
     const float U = S * g_tower_ui.scale;
     const float row_h = 14.0f * U;
     const float pos_w = 20.0f * U;
@@ -2329,14 +2493,306 @@ void draw_weather_forecast(ImDrawList* dl, float W, float H, bool lap_on, bool m
     f1_frame(dl, ImVec2(x0, y0), ImVec2(x1, y1), S);
 }
 
+// ------------------------------------------------------------------ 2006 TV Race Classification (F1CE_TV_CLASSIFICATION / Shift+F8)
+struct TvClassState {
+    int interval = 0;            // 0 = manual/off, >0 = auto-show every N laps
+    bool env_enabled = false;    // true when F1CE_TV_CLASSIFICATION is set (numeric or "manual")
+    bool inited = false;
+    u32 last_tl = 0;
+    int last_trigger_lap = -1;
+    int auto_count = 0;          // alternates 0=Gaps, 1=Pit Stops on automatic triggers
+    std::atomic<u64> start_us{0};
+    std::atomic<int> mode{0};    // 0=Gaps to Leader, 1=Pit Stops
+};
+TvClassState g_tvc;
+
+void init_tv_class_once() {
+    if (g_tvc.inited) return;
+    g_tvc.inited = true;
+    if (g_online_image) return;
+    const char* e = getenv("F1CE_TV_CLASSIFICATION");
+    if (!e || !*e) return;
+    if (SDL_strcasecmp(e, "manual") == 0) {
+        g_tvc.env_enabled = true;
+        g_tvc.interval = 0;
+        LOG_I("overlay: 2006 TV race classification enabled (manual Shift+F8)");
+        return;
+    }
+    const int iv = atoi(e);
+    if (iv >= 1 && iv <= 50) {
+        g_tvc.env_enabled = true;
+        g_tvc.interval = iv;
+        LOG_I("overlay: 2006 TV race classification enabled (every %d laps, Shift+F8)", iv);
+    }
+}
+
+bool tv_class_needed() {
+    init_tv_class_once();
+    return g_tvc.env_enabled || g_tvc.start_us.load(std::memory_order_relaxed) != 0;
+}
+
+u64 tvc_total_us();
+
+bool tv_class_active(u64 now) {
+    const u64 st = g_tvc.start_us.load(std::memory_order_relaxed);
+    return st != 0 && now >= st && (now - st) < tvc_total_us();
+}
+
+void tv_class_on_lap(u64 now, u32 tl, bool is_race_mode, int leader_lap) {
+    init_tv_class_once();
+    if (tl != g_tvc.last_tl) {
+        g_tvc.last_tl = tl;
+        g_tvc.last_trigger_lap = -1;
+        g_tvc.auto_count = 0;
+        g_tvc.start_us.store(0, std::memory_order_relaxed);
+    }
+    if (!is_race_mode || g_tvc.interval <= 0 || leader_lap < g_tvc.interval) return;
+    if ((leader_lap % g_tvc.interval) == 0 && leader_lap != g_tvc.last_trigger_lap) {
+        g_tvc.last_trigger_lap = leader_lap;
+        g_tvc.mode.store(g_tvc.auto_count & 1, std::memory_order_relaxed);
+        g_tvc.auto_count++;
+        g_tvc.start_us.store(now, std::memory_order_relaxed);
+    }
+}
+
+struct TvClassUi {
+    bool loaded = false;
+    float x = -1.0f;         // logical 720p X; <0 = auto-center horizontally
+    float y = -1.0f;         // logical 720p Y (top of body); <0 = auto-bottom
+    float scale = 1.25f;     // 0.75..1.85 (default 1.25x for crisp TV readability)
+    float page_secs = 5.0f;  // 2..20 seconds per 8-car page (editable in tv_classification.ini)
+    bool dragging_move = false;
+    bool dragging_resize = false;
+    bool hover_grip = false;
+    bool was_down = false;
+    float drag_mx = 0, drag_my = 0;
+    float drag_x = 0, drag_y = 0, drag_scale = 1.25f;
+};
+TvClassUi g_tvc_ui;
+
+void load_tvc_config() {
+    if (g_tvc_ui.loaded) return;
+    g_tvc_ui.loaded = true;
+    FILE* f = fopen("tv_classification.ini", "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            float v = 0;
+            if (sscanf(line, "x=%f", &v) == 1 && std::isfinite(v)) g_tvc_ui.x = v;
+            else if (sscanf(line, "y=%f", &v) == 1 && std::isfinite(v)) g_tvc_ui.y = v;
+            else if (sscanf(line, "scale=%f", &v) == 1 && std::isfinite(v)) g_tvc_ui.scale = std::clamp(v, 0.75f, 1.85f);
+            else if (sscanf(line, "page_seconds=%f", &v) == 1 && std::isfinite(v)) g_tvc_ui.page_secs = std::clamp(v, 2.0f, 20.0f);
+        }
+        fclose(f);
+    }
+    if (const char* e = getenv("F1CE_TV_CLASSIFICATION_SECS"); e && *e) {
+        const float ev = strtof(e, nullptr);
+        if (std::isfinite(ev) && ev >= 2.0f && ev <= 20.0f) g_tvc_ui.page_secs = ev;
+    }
+}
+
+void save_tvc_config() {
+    FILE* f = fopen("tv_classification.ini", "w");
+    if (!f) return;
+    fprintf(f, "x=%.1f\ny=%.1f\nscale=%.3f\npage_seconds=%.1f\n",
+            g_tvc_ui.x, g_tvc_ui.y, g_tvc_ui.scale, g_tvc_ui.page_secs);
+    fclose(f);
+}
+
+u64 tvc_page_us() {
+    load_tvc_config();
+    return (u64)std::llround((double)g_tvc_ui.page_secs * 1000000.0);
+}
+
+u64 tvc_total_us() {
+    return tvc_page_us() * 3ull;
+}
+
+void draw_tv_classification(ImDrawList* dl, float W, float H, u64 now, bool show_bar) {
+    if (!g_tower.in_race || g_tower.count < 2) return;
+    const u64 st = g_tvc.start_us.load(std::memory_order_relaxed);
+    const u64 page_us = tvc_page_us();
+    if (!st || now < st || (now - st) >= page_us * 3ull) return;
+
+    const u64 elapsed = now - st;
+    const int num_pages = std::max(1, (g_tower.count + 7) / 8);
+    const int page = std::min((int)(elapsed / page_us), num_pages - 1);
+    const int base_idx = page * 8;
+    const int show_n = std::min(8, g_tower.count - base_idx);
+    if (show_n <= 0) return;
+
+    const bool stops_mode = (g_tvc.mode.load(std::memory_order_relaxed) == 1) && g_tower.is_race_mode;
+    const float S = ui_scale(W, H);
+    const float U = S * g_tvc_ui.scale;
+
+    // Classic 2004-2008 FOM 2-column x 4-row bottom classification layout
+    const float pos_w = 24.0f * U;
+    const float name_w = 132.0f * U;
+    const float val_w = 74.0f * U;
+    const float col_w = pos_w + name_w + val_w;
+    const float col_gap = 8.0f * U;
+    const float row_h = 19.0f * U;
+    const float hdr_h = 17.0f * U;
+    const int cols = (show_n > 4) ? 2 : 1;
+    const int rows_per_col = std::min(4, show_n);
+    const float total_w = cols * col_w + (cols > 1 ? col_gap : 0.0f);
+    const float body_h = rows_per_col * row_h;
+
+    const float bottom_pad = show_bar ? 76.0f * S : 28.0f * S;
+    float x0 = (g_tvc_ui.x >= 0.0f) ? (g_tvc_ui.x * S) : ((W - total_w) * 0.5f);
+    float y_body = (g_tvc_ui.y >= 0.0f) ? (g_tvc_ui.y * S) : (H - bottom_pad - body_h);
+    x0 = std::clamp(x0, 4.0f, std::max(4.0f, W - total_w - 4.0f));
+    y_body = std::clamp(y_body, hdr_h + 4.0f, std::max(hdr_h + 4.0f, H - body_h - 4.0f));
+    const float y_hdr = y_body - hdr_h;
+    const float x1 = x0 + total_w;
+    const float y1 = y_body + body_h;
+
+    // Mouse drag to reposition / bottom-right corner grip to resize (persisted to tv_classification.ini)
+    const host::MouseState m = host::mouse_state();
+    const bool in = m.x >= 0.0f && m.y >= 0.0f;
+    const bool down = in && ((m.buttons & 1) != 0);
+    const float mx = m.x * W, my = m.y * H;
+    const float grip = 16.0f * U;
+    const bool in_grip = in && (mx >= x1 - grip && mx <= x1 + 4.0f && my >= y1 - grip && my <= y1 + 4.0f);
+    const bool in_box = in && (mx >= x0 && mx <= x1 && my >= y_hdr && my <= y1);
+    g_tvc_ui.hover_grip = in_grip || g_tvc_ui.dragging_resize;
+
+    if (down && !g_tvc_ui.was_down) {
+        if (in_grip) {
+            g_tvc_ui.dragging_resize = true;
+            g_tvc_ui.drag_mx = mx; g_tvc_ui.drag_my = my;
+            g_tvc_ui.drag_scale = g_tvc_ui.scale;
+        } else if (in_box) {
+            g_tvc_ui.dragging_move = true;
+            g_tvc_ui.drag_mx = mx; g_tvc_ui.drag_my = my;
+            g_tvc_ui.drag_x = x0 / S; g_tvc_ui.drag_y = y_body / S;
+        }
+    } else if (!down && g_tvc_ui.was_down) {
+        if (g_tvc_ui.dragging_move || g_tvc_ui.dragging_resize) save_tvc_config();
+        g_tvc_ui.dragging_move = false;
+        g_tvc_ui.dragging_resize = false;
+    } else if (down) {
+        if (g_tvc_ui.dragging_resize) {
+            const float d = (mx - g_tvc_ui.drag_mx) / (460.0f * S);
+            g_tvc_ui.scale = std::clamp(g_tvc_ui.drag_scale + d, 0.75f, 1.85f);
+            g_tvc.start_us.store(now - page * page_us, std::memory_order_relaxed);  // keep open while resizing
+        } else if (g_tvc_ui.dragging_move) {
+            g_tvc_ui.x = std::clamp(g_tvc_ui.drag_x + (mx - g_tvc_ui.drag_mx) / S, 4.0f, std::max(4.0f, (W - total_w) / S));
+            g_tvc_ui.y = std::clamp(g_tvc_ui.drag_y + (my - g_tvc_ui.drag_my) / S, 24.0f, std::max(24.0f, (H - body_h) / S));
+            g_tvc.start_us.store(now - page * page_us, std::memory_order_relaxed);  // keep open while dragging
+        }
+    }
+    g_tvc_ui.was_down = down;
+
+    // Top-left broadcast header pill (matching the 2006 SIEMENS / FOM top bar)
+    char hdr_buf[48];
+    if (g_tower.is_race_mode && g_tower.total_laps > 0) {
+        snprintf(hdr_buf, sizeof(hdr_buf), "%s  -  LAP %d/%d",
+                 stops_mode ? "PIT STOPS" : "RACE ORDER",
+                 std::max(1, g_tower.leader_lap), g_tower.total_laps);
+    } else {
+        snprintf(hdr_buf, sizeof(hdr_buf), "%s", stops_mode ? "PIT STOPS" : "CLASSIFICATION");
+    }
+    f1_grad_rect(dl, ImVec2(x0, y_hdr), ImVec2(x0 + col_w, y_body),
+                 IM_COL32(242, 245, 250, 240), IM_COL32(204, 210, 220, 240));
+    const float hsz = 10.5f * U;
+    const float hw = text_w(F.medium, hsz, hdr_buf);
+    text(dl, F.medium, hsz, ImVec2(x0 + (col_w - hw) * 0.5f, y_hdr + 3.0f * U), IM_COL32(24, 30, 44, 255), hdr_buf);
+    f1_frame(dl, ImVec2(x0, y_hdr), ImVec2(x0 + col_w, y_body), U);
+
+    // Subtle page indicator on top-right when 2 columns are shown
+    if (cols == 2) {
+        char ptag[24];
+        snprintf(ptag, sizeof(ptag), "P%d-%d", base_idx + 1, base_idx + show_n);
+        const float px0 = x0 + col_w + col_gap;
+        const float pw = 48.0f * U;
+        f1_grad_rect(dl, ImVec2(px0 + col_w - pw, y_hdr), ImVec2(px0 + col_w, y_body),
+                     IM_COL32(52, 58, 72, 232), IM_COL32(30, 34, 44, 236));
+        const float tw = text_w(F.medium, 10.0f * U, ptag);
+        text(dl, F.medium, 10.0f * U, ImVec2(px0 + col_w - pw + (pw - tw) * 0.5f, y_hdr + 3.0f * U),
+             IM_COL32(226, 232, 244, 245), ptag);
+        f1_frame(dl, ImVec2(px0 + col_w - pw, y_hdr), ImVec2(px0 + col_w, y_body), U);
+    }
+
+    const float rsz = 12.0f * U;
+    for (int col = 0; col < cols; ++col) {
+        const float cx = x0 + col * (col_w + col_gap);
+        const int col_rows = std::min(4, show_n - col * 4);
+        for (int r = 0; r < col_rows; ++r) {
+            const TowerRow& tr = g_tower.rows[base_idx + col * 4 + r];
+            const float ry0 = y_body + r * row_h;
+            const float ry1 = ry0 + row_h;
+
+            // Position box: iconic red for P1, dark metallic charcoal for P2..P22
+            const ImU32 pos_top = (tr.pos == 1) ? IM_COL32(226, 28, 28, 248) : IM_COL32(78, 84, 98, 244);
+            const ImU32 pos_bot = (tr.pos == 1) ? IM_COL32(168, 14, 14, 248) : IM_COL32(42, 46, 56, 246);
+            f1_grad_rect(dl, ImVec2(cx, ry0), ImVec2(cx + pos_w, ry1), pos_top, pos_bot);
+
+            // Driver name box: crisp 2006 white/silver bar (soft amber tint if player's own car)
+            const ImU32 nm_top = tr.is_human ? IM_COL32(255, 240, 196, 246) : IM_COL32(246, 248, 252, 244);
+            const ImU32 nm_bot = tr.is_human ? IM_COL32(236, 206, 134, 246) : IM_COL32(212, 217, 226, 244);
+            f1_grad_rect(dl, ImVec2(cx + pos_w, ry0), ImVec2(cx + pos_w + name_w, ry1), nm_top, nm_bot);
+
+            // Value box: iconic red for P1 "Leader" (matching real 2006 F1 TV HUD), deep charcoal for all others
+            const bool is_leader_cell = (!stops_mode && !tr.is_dnf && !tr.is_in_pit && tr.pos == 1);
+            const ImU32 val_top = is_leader_cell ? IM_COL32(226, 28, 28, 248) : IM_COL32(26, 29, 36, 242);
+            const ImU32 val_bot = is_leader_cell ? IM_COL32(168, 14, 14, 248) : IM_COL32(12, 14, 18, 246);
+            f1_grad_rect(dl, ImVec2(cx + pos_w + name_w, ry0), ImVec2(cx + col_w, ry1), val_top, val_bot);
+
+            // Position number
+            char pbuf[8];
+            snprintf(pbuf, sizeof(pbuf), "%d", tr.pos);
+            const float pw = text_w(F.medium, rsz, pbuf);
+            f1_shadow_text(dl, F.medium, rsz, ImVec2(cx + (pos_w - pw) * 0.5f, ry0 + 2.5f * U), WHITE, pbuf, U);
+
+            // Driver surname
+            const char* dname = tr.name[0] ? tr.name : tr.code;
+            text(dl, F.medium, rsz, ImVec2(cx + pos_w + 6.0f * U, ry0 + 2.5f * U), IM_COL32(18, 20, 26, 255), dname);
+
+            // Right value: Pit Stops or Gap to Leader
+            char vbuf[20];
+            ImU32 vcol = WHITE;
+            if (tr.is_dnf) {
+                snprintf(vbuf, sizeof(vbuf), "OUT");
+                vcol = IM_COL32(226, 92, 92, 255);
+            } else if (tr.is_in_pit && !stops_mode) {
+                snprintf(vbuf, sizeof(vbuf), "PIT");
+                vcol = IM_COL32(246, 178, 34, 255);
+            } else if (stops_mode) {
+                snprintf(vbuf, sizeof(vbuf), "%u %s", (unsigned)tr.stops_num,
+                         tr.stops_num == 1 ? "Stop" : "Stops");
+            } else if (tr.pos == 1) {
+                snprintf(vbuf, sizeof(vbuf), "Leader");
+                vcol = WHITE;
+            } else {
+                snprintf(vbuf, sizeof(vbuf), "%s", tr.leader_gap);
+            }
+            const float vw = text_w(F.medium, rsz, vbuf);
+            f1_shadow_text(dl, F.medium, rsz, ImVec2(cx + col_w - 6.0f * U - vw, ry0 + 2.5f * U), vcol, vbuf, U);
+
+            // Internal row dividers
+            if (r > 0) dl->AddLine(ImVec2(cx, ry0), ImVec2(cx + col_w, ry0), IM_COL32(160, 168, 182, 185), 1.0f);
+            dl->AddLine(ImVec2(cx + pos_w, ry0), ImVec2(cx + pos_w, ry1), IM_COL32(22, 24, 30, 190), 1.0f);
+            dl->AddLine(ImVec2(cx + pos_w + name_w, ry0), ImVec2(cx + pos_w + name_w, ry1), IM_COL32(22, 24, 30, 190), 1.0f);
+        }
+        f1_frame(dl, ImVec2(cx, y_body), ImVec2(cx + col_w, y_body + col_rows * row_h), U);
+    }
+
+    // Subtle bottom-right resize grip on the last column
+    const ImU32 grip_col = g_tvc_ui.hover_grip ? IM_COL32(255, 255, 255, 240) : IM_COL32(220, 224, 232, 145);
+    const float g1 = 5.0f * U, g2 = 10.5f * U, gt = std::max(1.3f, 1.4f * S);
+    dl->AddLine(ImVec2(x1 - g1, y1 - 1.0f), ImVec2(x1 - 1.0f, y1 - g1), grip_col, gt);
+    dl->AddLine(ImVec2(x1 - g2, y1 - 1.0f), ImVec2(x1 - 1.0f, y1 - g2), grip_col, gt);
+}
+
 // ------------------------------------------------------------------ Steward / Penalty banner (hle_penalties.cpp)
 PenaltyBanner g_pen;
 std::atomic<bool> g_pen_active{false};
 std::atomic<u64> g_pen_expires{0};
 
-void draw_penalty_banner(ImDrawList* dl, float W, float H) {
+void draw_penalty_banner_locked(ImDrawList* dl, float W, float H) {   // requires g_m
     if (!g_pen.active || g_pen.title.empty()) return;
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
 
     // 2006 F1 FIA Race Control two-bar header graphic (matches the game's Grand Prix title + subtitle banner)
     ImU32 hdr_top = IM_COL32(246, 247, 250, 244), hdr_bot = IM_COL32(210, 215, 224, 244);
@@ -2447,14 +2903,14 @@ ImU32 mfd_tyre_color(int code) {
     }
 }
 
-void draw_mfd(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {
+void draw_mfd_locked(ImDrawList* dl, float W, float H, u64 now, bool lap_on) {   // requires g_m
     if (!g_mfd_ov.visible) return;
     const bool expanded = g_mfd_ov.popup_until_us != 0 && now < g_mfd_ov.popup_until_us;
     const bool pinned_tyre = g_mfd_ov.tyre_code != 0;
     const bool aid_toast = g_mfd_ov.aid_until_us != 0 && now < g_mfd_ov.aid_until_us && !g_mfd_ov.aid_tag.empty();
     if (!expanded && !pinned_tyre && !aid_toast) return;
 
-    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float S = ui_scale(W, H);
     const ImU32 GREEN = IM_COL32(124, 224, 138, 255);
     const ImU32 AMBER = IM_COL32(244, 198, 96, 255);
     const ImU32 CYAN = IM_COL32(126, 204, 248, 255);
@@ -2706,8 +3162,8 @@ void tv_logo_fit(int w, int h) {
 bool tv_logo_live(u64 now) {
     static u32 last_tick = 0;
     static u64 moved_at = 0;
-    if (!g_lap.in_session || !mem::readable(0x100DB35C, 4)) return false;
-    const u32 tick = ld32(0x100DB35C);
+    if (!g_lap.in_session || !mem::readable(addr::kSessionTickAddr, 4)) return false;
+    const u32 tick = ld32(addr::kSessionTickAddr);
     if (tick != last_tick || ::replay_paused()) { last_tick = tick; moved_at = now; }
     return moved_at && now - moved_at < 300000;
 }
@@ -2782,12 +3238,29 @@ void toggle_weather_forecast() {
     show_note(next > 0 ? "Weather Forecast: ON" : "Weather Forecast: OFF", 1300000);
 }
 
+void toggle_tv_classification() {
+    if (g_online_image) return;
+    init_tv_class_once();
+    const u64 now = time_usec();
+    if (!tv_class_active(now)) {
+        g_tvc.mode.store(0, std::memory_order_relaxed);
+        g_tvc.start_us.store(now, std::memory_order_relaxed);
+        show_note("TV Classification: GAPS (Shift+F8)", 1300000);
+    } else if (g_tvc.mode.load(std::memory_order_relaxed) == 0 && g_tower.is_race_mode) {
+        g_tvc.mode.store(1, std::memory_order_relaxed);
+        g_tvc.start_us.store(now, std::memory_order_relaxed);
+        show_note("TV Classification: PIT STOPS (Shift+F8)", 1300000);
+    } else {
+        g_tvc.start_us.store(0, std::memory_order_relaxed);
+        show_note("TV Classification: OFF", 1100000);
+    }
+}
+
 void set_cover(bool on) { g_cover = on; }
 
 void show_note(const std::string& text, u64 duration_us) {
     std::lock_guard lk(g_m);
-    g_note = text;
-    g_note_until = time_usec() + duration_us;
+    show_note_locked(text, duration_us);
 }
 
 void set_penalty_banner(const PenaltyBanner& b) {
@@ -2862,6 +3335,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     const int tmode = g_tower_mode.load();
     const bool tower_on = !photo && g_tower.in_race && g_tower.count > 0 &&
                           (tmode == 2 || (tmode == 1 && now < g_tower.auto_until_us));
+    const bool tvc_on = !photo && g_tower.in_race && g_tower.count >= 2 && tv_class_active(now);
     static bool wx_init = false;
     if (!wx_init) { g_wx_enabled.store(weather_forecast_env_on(), std::memory_order_relaxed); wx_init = true; }
     sample_weather_forecast(now);
@@ -2869,29 +3343,29 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     const bool wx_auto = g_wx_enabled.load(std::memory_order_relaxed) && g_wx.valid && g_wx.is_race &&
                          g_wx.max_lap <= 0 && g_wx.session_tick < 720;
     const bool wx_on = !photo && g_wx.valid && ((wx_man > 0) || (wx_man == 0 && wx_auto));
-    if (!g_open.load() && !g_bar_active.load() && !photo && !fps_on && !lap_on && !speed_on && !tower_on && !wx_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on)
+    if (!g_open.load() && !g_bar_active.load() && !photo && !fps_on && !lap_on && !speed_on && !tower_on && !tvc_on && !wx_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on)
         return false;
     std::lock_guard lk(g_m);
     static bool inited = false;
     bool dialog = g_open.load() && g_st.kind != Kind::None;
     if (dialog) {
         if (!inited) { imgui_init(); inited = true; }
-        update(pressed(g_st.serial));
+        update_locked(pressed(g_st.serial));
         dialog = g_st.kind != Kind::None;   // (answered)
     }
     bool show_bar = false;
     bool show_photo = false;
     if (!dialog && photo) {
         if (!inited) { imgui_init(); inited = true; }
-        photo_mouse((float)win_w, (float)win_h);
+        photo_mouse_locked((float)win_w, (float)win_h);
         show_photo = g_photo.shown;
     }
     if (!dialog && !photo && g_bar_active.load()) {
         if (!inited) { imgui_init(); inited = true; }   // (the layout measures text)
-        bar_mouse((float)win_w, (float)win_h);
-        show_bar = bar_visible((float)win_w, (float)win_h);
+        bar_mouse_locked((float)win_w, (float)win_h);
+        show_bar = bar_visible_locked((float)win_w, (float)win_h);
     }
-    if (!dialog && !show_bar && !show_photo && !fps_on && !lap_on && !speed_on && !tower_on && !wx_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on) return false;
+    if (!dialog && !show_bar && !show_photo && !fps_on && !lap_on && !speed_on && !tower_on && !tvc_on && !wx_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on) return false;
     if (!inited) { imgui_init(); inited = true; }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_w, (float)win_h);
@@ -2902,20 +3376,21 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     if (cover_on) ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)win_w, (float)win_h), IM_COL32_BLACK);
     g_right_top = tv_on && !tv_logo_bottom() ? TV_TOP + std::round(g_tv.sh * tv_logo_scale()) + 8 : 92;
     if (tv_on && !dialog && !(show_bar && tv_logo_bottom())) draw_tv_logo(dl, (float)win_w, (float)win_h);
-    if (dialog) draw(dl, (float)win_w, (float)win_h);
-    else if (show_bar) draw_bar(dl, (float)win_w, (float)win_h);
-    else if (show_photo) draw_photo(dl, (float)win_w, (float)win_h);
+    if (dialog) draw_dialog_locked(dl, (float)win_w, (float)win_h);
+    else if (show_bar) draw_bar_locked(dl, (float)win_w, (float)win_h);
+    else if (show_photo) draw_photo_locked(dl, (float)win_w, (float)win_h);
     if (fps_on) draw_fps(dl, (float)win_w, (float)win_h);
     if (speed_on && !dialog) draw_speed(dl, (float)win_w, (float)win_h);
     if (lap_on && !dialog) draw_laptimes(dl, (float)win_w, (float)win_h);
     if (tower_on && !dialog) {
-        tower_mouse((float)win_w, (float)win_h);
+        tower_mouse_locked((float)win_w, (float)win_h);
         draw_timing_tower(dl, (float)win_w, (float)win_h);
     }
-    if (mfd_on && !dialog) draw_mfd(dl, (float)win_w, (float)win_h, now, lap_on);
+    if (tvc_on && !dialog) draw_tv_classification(dl, (float)win_w, (float)win_h, now, show_bar);
+    if (mfd_on && !dialog) draw_mfd_locked(dl, (float)win_w, (float)win_h, now, lap_on);
     if (wx_on && !dialog) draw_weather_forecast(dl, (float)win_w, (float)win_h, lap_on, mfd_on);
-    if (pen_on && !dialog) draw_penalty_banner(dl, (float)win_w, (float)win_h);
-    if (note_on && !dialog) draw_note(dl, (float)win_w, (float)win_h);
+    if (pen_on && !dialog) draw_penalty_banner_locked(dl, (float)win_w, (float)win_h);
+    if (note_on && !dialog) draw_note_locked(dl, (float)win_w, (float)win_h);
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     bool tex_changed = false;
@@ -3005,13 +3480,13 @@ PhotoPanelInput take_photo_input() {
 }
 
 std::string driver_code(u32 entity) {
-    const u32 tl = mem::readable(0x100DB3B8, 4) ? ld32(0x100DB3B8) : 0;
-    if (!tl || !mem::readable(tl + 0x1AC8, 11 * 12) || !mem::readable(entity, 0x70)) return {};
-    for (u32 t = 0; t < 11; t++)
-        for (u32 s = 0; s < 2; s++) {
-            if (ld32(tl + 0x1AC8 + t * 12 + s * 4) != entity) continue;
+    const u32 tl = mem::readable(addr::kTimingListPtr, 4) ? ld32(addr::kTimingListPtr) : 0;
+    if (!tl || !mem::readable(tl + addr::kTlCarsTableOff, addr::kTeamCount * addr::kTeamStride) || !mem::readable(entity, 0x70)) return {};
+    for (u32 t = 0; t < (u32)addr::kTeamCount; t++)
+        for (u32 s = 0; s < (u32)addr::kSeatsPerTeam; s++) {
+            if (ld32(tl + addr::kTlCarsTableOff + t * addr::kTeamStride + s * addr::kSeatStride) != entity) continue;
             char b[8] = {};
-            read_driver_code(ld32(entity + 0x6C), t * 2 + s, (ld32(entity + 0x64) & 2) != 0, b);
+            read_driver_code(ld32(entity + addr::kCarSlotOff), t * (u32)addr::kSeatsPerTeam + s, (ld32(entity + addr::kCarControlFlagsOff) & addr::kCarHumanBit) != 0, b);
             return b;
         }
     return {};

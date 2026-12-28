@@ -1333,6 +1333,105 @@ bool mods::has_soft_tyre_entry(u32 hash) {
     return false;
 }
 
+const std::map<u32, std::string>& mods::driver_names() {
+    static const std::map<u32, std::string> v = [] {
+        std::map<u32, std::string> names;
+        const auto& ix = index();
+        const u32 h_ent = mods::name_hash("entities.bin");
+        const stdfs::path root = season_pack_root();
+        auto is_from_database = [&](const stdfs::path& p) {
+            if (root.empty()) return false;
+            const stdfs::path rel = p.lexically_relative(root);
+            return !rel.empty() && lower(PATH_STR(*rel.begin())) == "database";
+        };
+        stdfs::path ent_path;
+        for (const bool want_db : {true, false}) {
+            for (const char* wad_name : {"offline.wad", "update.wad"}) {
+                auto wit = ix.wads.find(wad_name);
+                if (wit == ix.wads.end()) continue;
+                auto fit = wit->second.find(h_ent);
+                if (fit != wit->second.end() && (!want_db || is_from_database(fit->second))) {
+                    ent_path = fit->second;
+                    break;
+                }
+            }
+            if (!ent_path.empty()) break;
+        }
+        if (ent_path.empty()) return names;
+        FILE* f = open_read(ent_path);
+        if (!f) return names;
+        fseek(f, 0, SEEK_END);
+        long fsz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (fsz < 12 || fsz > 16 * 1024 * 1024) { fclose(f); return names; }
+        std::vector<u8> buf((size_t)fsz);
+        if (fread(buf.data(), 1, buf.size(), f) != buf.size()) { fclose(f); return names; }
+        fclose(f);
+        auto rd32 = [&](size_t o) -> u32 {
+            return ((u32)buf[o] << 24) | ((u32)buf[o + 1] << 16) | ((u32)buf[o + 2] << 8) | (u32)buf[o + 3];
+        };
+        auto read_pool_ascii = [&](size_t pool_start, u32 pool_sz, u32 off) -> std::string {
+            if (off >= pool_sz) return {};
+            std::string s;
+            for (u32 k = off; k < pool_sz && buf[pool_start + k] != 0 && s.size() < 20; ++k) {
+                const u8 b = buf[pool_start + k];
+                if (b >= 0x20 && b < 0x7F) {
+                    s.push_back((char)b);
+                } else if (b == 0xC3 && k + 1 < pool_sz) {
+                    // Fold common UTF-8 Latin-1 accents (Räikkönen -> Raikkonen, Pérez -> Perez, etc.)
+                    const u8 c2 = buf[pool_start + ++k];
+                    if (c2 >= 0x80 && c2 <= 0x85) s.push_back('A');
+                    else if (c2 >= 0x88 && c2 <= 0x8B) s.push_back('E');
+                    else if (c2 >= 0x8C && c2 <= 0x8F) s.push_back('I');
+                    else if (c2 >= 0x92 && c2 <= 0x96) s.push_back('O');
+                    else if (c2 >= 0x99 && c2 <= 0x9C) s.push_back('U');
+                    else if (c2 >= 0xA0 && c2 <= 0xA5) s.push_back('a');
+                    else if (c2 >= 0xA8 && c2 <= 0xAB) s.push_back('e');
+                    else if (c2 >= 0xAC && c2 <= 0xAF) s.push_back('i');
+                    else if (c2 >= 0xB2 && c2 <= 0xB6) s.push_back('o');
+                    else if (c2 >= 0xB9 && c2 <= 0xBC) s.push_back('u');
+                    else if (c2 == 0xA7) s.push_back('c');
+                    else if (c2 == 0xB1) s.push_back('n');
+                }
+            }
+            return s;
+        };
+        const u32 rec_sz = rd32(4);
+        const u32 count = rd32(8);
+        if (rec_sz < 36 || rec_sz > 4096 || count > 256) return names;
+        struct RawDrv { u32 id_hash; std::string first, last; };
+        std::vector<RawDrv> raw;
+        std::unordered_map<std::string, int> last_cnt;
+        size_t pos = 12;
+        for (u32 i = 0; i < count; ++i) {
+            if (pos + rec_sz + 12 > buf.size()) break;
+            const u32 id_hash = rd32(pos);
+            const u32 first_off = rd32(pos + 3 * 4);
+            const u32 last_off  = rd32(pos + 4 * 4);
+            const u32 pool_sz = rd32(pos + rec_sz);
+            const size_t pool_start = pos + rec_sz + 4;
+            if (pool_start + pool_sz + 8 > buf.size()) break;
+            if (id_hash != 0xA006D293u) {
+                std::string fn = read_pool_ascii(pool_start, pool_sz, first_off);
+                std::string ln = read_pool_ascii(pool_start, pool_sz, last_off);
+                if (ln.size() >= 2) {
+                    last_cnt[lower(ln)]++;
+                    raw.push_back({id_hash, std::move(fn), std::move(ln)});
+                }
+            }
+            pos = pool_start + pool_sz + 8;
+        }
+        for (const auto& r : raw) {
+            if (last_cnt[lower(r.last)] > 1 && !r.first.empty())
+                names[r.id_hash] = std::string(1, r.first[0]) + " " + r.last;
+            else
+                names[r.id_hash] = r.last;
+        }
+        return names;
+    }();
+    return v;
+}
+
 // probe at 0x4A528: Wad::open (0x4A4B8, r30 = the archive) is about to hash the entry name, r4 = {u32 length,
 // u32 string}. F1CE_WAD_NAMES=<file> appends every new name to that file (paths are only stored as hashes in the
 // archives: tools/wad_names.py merges these into tools/wad_names.txt).
