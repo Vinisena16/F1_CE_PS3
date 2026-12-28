@@ -314,6 +314,16 @@ std::vector<Option> make_options() {
                        "2007+ splits the AI grid across Soft and Hard with realistic Soft cornering pace/degradation and "
                        "requires both player and AI to use at least one Soft and one Hard compound in dry races (waived if "
                        "Intermediate or Wet tyres are used or the track gets wet)."));
+    v.push_back(choice(AI, "Soft tyre visuals", "F1CE_SOFT_TYRE_VISUALS",
+                       {{"Off (original)", nullptr},
+                        {"2007-08 White groove (Soft)", "2007"},
+                        {"2009+ Green sidewall (Soft)", "2009"},
+                        {"2009+ Slicks + Green sidewall (Soft)", "2009_slick"},
+                        {"From Season Pack (custom)", "pack"}}, 0,
+                       "Visually distinguishes Dry Soft tyres from Dry Hard tyres per car (player, AI, and pit stops). "
+                       "2007-08 paints the inner groove white on Soft tyres; 2009+ adds a green sidewall ring on Soft "
+                       "tyres (optionally converting dry treads to smooth slicks on top of any pack). Custom loads "
+                       "pack-supplied *Soft*.gtf files."));
     v.push_back(choice(AI, "Dynamic weather", "F1CE_WEATHER_DYN",
                        {{"Original (PS3)", nullptr},
                         {"Realistic (more showers)", "realistic"},

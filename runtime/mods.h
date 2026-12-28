@@ -50,4 +50,10 @@ const std::map<std::string, EngineSound>& engine_values();
 // Driver 3-letter abbreviations from the active season pack's entities.bin (Section 0, word 6/8), keyed by id_hash.
 const std::map<u32, std::string>& driver_codes();
 
+// Opt-in visual differentiation for Dry Soft tyres (F1CE_SOFT_TYRE_VISUALS).
+enum class SoftTyreVisuals { off = 0, pack, white_groove_2007, green_sidewall_2009, slick_green_2009 };
+SoftTyreVisuals soft_tyre_visuals();
+// True if a soft-tyre GTF entry (either supplied by the active mod pack or synthesized in-memory) is present in WAD.
+bool has_soft_tyre_entry(u32 hash);
+
 }  // namespace mods

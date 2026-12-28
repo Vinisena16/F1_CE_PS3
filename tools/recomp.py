@@ -55,6 +55,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x120658: "penalty_issue_hook", 0x151BDC: "penalty_pitbox_hook",
          0x10CBBC: "mechanical_failures_hook",   # hle_penalties.cpp
          0x10D3E8: "tyre_mount_hook", 0x5F833C: "interactive_pit_tick_hook",   # hle_mfd.cpp
+         0x2E639C: "wheel_tex_load_hook", 0x2E3ED4: "wheel_tex_destroy_hook", 0x3082DC: "wheel_tex_update_hook",   # hle_soft_tyres.cpp
          0x6032A4: "career_save_enabled_hook", 0x1EBF2C: "career_resume_dispatch_hook",
          0x24777C: "career_resume_loader_hook", 0x3EBB2C: "ingame_save_host_hook",
          0x1E7EA8: "ingame_delete_host_hook", 0x24D870: "career_resume_loop_hook",

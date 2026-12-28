@@ -709,6 +709,7 @@ bool replay_paused() { return photo::active() || (replay_director_on() && alive(
 
 // hle_photo.cpp
 bool replay_or_tv() { return find_replay().playing || recent_tv_world() != 0; }
+bool is_f1tv_mode() { return recent_tv_world() != 0 && !find_replay().playing; }
 std::string photo_car_name(u32 entity) {   // its team
     std::string team;
     if (const u32 t = ld32(entity + 4); mem::readable(t, 0x10)) printable(ld32(t + 0xC), &team);
