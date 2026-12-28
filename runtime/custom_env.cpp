@@ -259,7 +259,7 @@ void sun() {
 
 // ------------------------------------------------------------------ the renderers
 void begin_flip(u64 n) { g_flip = n; }
-bool streaks(u64 fh) { return (fh & 0xFFFFFFFFFFFFull) == STREAKS; }
+bool streaks(u64 fh) { return rsx::is_program(fh, STREAKS); }
 bool look_due(u32 offset, bool blend, bool depth_test, u64 fh) {
     if (!blend || depth_test || !g_has_look.load(std::memory_order_relaxed) || g_done == g_flip + 1) return false;
     if (g_tags[(g_flip + 1) & 15] != SCENE || streaks(fh) || !rsx::is_display(offset)) return false;

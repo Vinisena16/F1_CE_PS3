@@ -824,7 +824,7 @@ FPInfo translate_fp(u32 ea, u32 shader_control, u32 cube_mask) {
     // on, =0 off) reads the map through a 3x3 tent filter (four bilinear taps half a texel apart), which turns the
     // trails into smooth streaks. Not checked against the console: there is no rain reference.
     static const bool rain_smooth = !getenv("F1CE_RAIN_SMOOTH") || atoi(getenv("F1CE_RAIN_SMOOTH")) != 0;
-    const bool smooth_map = rain_smooth && g_fp_hash_cur == 0x8213ee750eb96053ull;
+    const bool smooth_map = rain_smooth && is_program(g_fp_hash_cur, 0xEE750EB96053ull);
     if (smooth_map)
         src << "vec4 sample_smooth0(vec4 c, int u, bool proj) {\n"
                " vec2 h = 0.5 / vec2(textureSize(tex0, 0));\n"

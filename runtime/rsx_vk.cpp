@@ -1389,7 +1389,7 @@ Program* get_program(std::vector<float>& fp_consts) {
         if (g_draw_check) {
             u32 n;
             u64 full = hash_fp(fp_ea, n) ^ ((u64)(shader_control & 0x4E) << 56);
-            if (cube_mask) full ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
+            if (cube_mask) full ^= (u64)cube_mask * CUBE_KEY;
             draw_check(full == fh && n == fp_size, "fragment program");
         }
         g_prof.fp_memo_hits++;
@@ -1397,7 +1397,7 @@ Program* get_program(std::vector<float>& fp_consts) {
         static std::vector<u32> blocks;
         blocks.clear();
         fh = hash_fp(fp_ea, fp_size, &blocks) ^ ((u64)(shader_control & 0x4E) << 56);
-        if (cube_mask) fh ^= (u64)cube_mask * 0x9E3779B97F4A7C15ull;
+        if (cube_mask) fh ^= (u64)cube_mask * CUBE_KEY;
         auto fit = g_fp_cache.find(fh);
         if (fit == g_fp_cache.end()) {
             g_fp_stop_here = false;

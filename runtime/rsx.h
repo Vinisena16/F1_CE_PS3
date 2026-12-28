@@ -42,6 +42,15 @@ bool wide_frame();                     // this frame shows the 3D scene at the f
 void note_frame_scene(u64 draws);      // at the end of each frame: updates wide_frame()
 double present_aspect(u32 w, u32 h);   // of the image of a w x h guest surface on screen
 void note_display(u32 offset);         // a flipped buffer
+constexpr u64 CUBE_KEY = 0x9E3779B97F4A7C15ull;   // a program's id is its hash ^ (cube map units * CUBE_KEY)
+// Is fh the program whose hash has these low 48 bits? The cube map units in the id are those enabled at the draw, also
+// ones the program does not read (a car's reflection map left on unit 3 gave the rain drops another id): any set of
+// units matches, found by dividing the difference by CUBE_KEY (modulo 2^48).
+inline bool is_program(u64 fh, u64 low48) {
+    constexpr u64 LOW = 0xFFFFFFFFFFFFull, INVERSE = 0x83E19937733Dull;
+    static_assert(((INVERSE * CUBE_KEY) & LOW) == 1);
+    return (((fh ^ low48) * INVERSE) & LOW) <= 0xFFFF;
+}
 bool is_display(u32 offset);
 bool hud_draw(u32 offset, bool blend, bool depth_test);          // interface draw, kept 16:9
 void hud_rect(u32 pw, u32 ph, float* x, float* y, float* w, float* h);   // where it goes in a pw x ph target

@@ -50,6 +50,7 @@
 
 #include "kernel.h"
 #include "photo.h"
+#include "rsx.h"
 
 extern u32 g_ticks_per_frame_ea;   // loader.cpp: 0 in the original 30 fps mode
 
@@ -94,8 +95,8 @@ void stf(u32 ea, float v) { st32(ea, std::bit_cast<u32>(v)); }
 // that moves it: sample_smooth0 in rsx_common.cpp) unless its WATER ON LENS is on, and so does a custom environment with
 // RAIN DROPLETS off (custom_env.h).
 bool gfx_skip_program(u64 fh, bool blend) {
-    if ((fh & 0xFFFFFFFFFFFFull) == 0xEE750EB96053ull && photo::dry_lens()) return true;
-    return g_no_motion_blur && !blend && (fh & 0xFFFFFFFFFFFFull) == 0xAAA398817194ull;
+    if (rsx::is_program(fh, 0xEE750EB96053ull) && photo::dry_lens()) return true;
+    return g_no_motion_blur && !blend && rsx::is_program(fh, 0xAAA398817194ull);
 }
 
 // 0x447704: Post Effects -> Motion Blur.Enable
