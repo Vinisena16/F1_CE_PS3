@@ -269,6 +269,7 @@ Look make_look() {
 // ------------------------------------------------------------------ state
 std::atomic<bool> g_on{false};
 int g_water = 0;                  // rain: the game's water drops on the glass
+int g_lod0 = 0;                   // cars at level of detail 0 at any distance, whatever the game's own option says
 std::atomic<bool> g_dry{true};    // for the renderer: not drawn
 std::atomic<bool> g_latch{false}, g_latch_wheel{false}, g_latch_replay{false};   // closed: the game sees no button until all are released
 std::atomic<u64> g_closed{0};           // when
@@ -383,6 +384,7 @@ std::vector<Row>& rows(int tab) {
         r.changed = [] { g_cam.roll = g_roll_deg * kDeg; };
         t[0].push_back(r);
         t[0].push_back(choice("WATER ON LENS", &g_water, [] { return 2; }, [] { return std::string(g_water ? "ON" : "OFF"); }));
+        t[0].push_back(choice("CAR DETAIL", &g_lod0, [] { return 2; }, [] { return std::string(g_lod0 ? "LOD0 ONLY" : "AS IN GAME"); }));
         r = num("MOVE SPEED", &g_speed, 1, 10, 1, [] { return fmt("%.0f", g_speed); });
         r.look = true;
         t[0].push_back(r);
@@ -1001,6 +1003,7 @@ bool skip_present() {
 bool turbo() { return g_on && g_frame.state != Frame::HOLD; }
 
 bool dry_lens() { return g_on && g_dry; }
+bool lod0_only() { return g_on && g_lod0; }
 bool hide_draw(u32 offset, bool blend, bool depth_test) {
     return g_on && blend && !depth_test && rsx::is_display(offset);
 }

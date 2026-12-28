@@ -20,6 +20,8 @@
 //    level: with the count at 1 inside 0x312900 only, the shadow pass drew lod2's stale node and the car lost its
 //    shadow), and makes 0x3065F0 return level 0. The levels are node lookups in the one model resource (0x30E2E0),
 //    so lod1/lod2 left unused leak nothing.
+//    Photo Mode's CAR DETAIL = LOD0 ONLY takes the other way, since it must leave nothing behind: distances no camera
+//    reaches while it is open (the shadow caster stays the last level), the option's own again with the next frame.
 //  - Post effects: the Post Effects settings (DefaultPostEffects.txt / a track's PostEffects.txt, parsed by 0x4583A0)
 //    keep their switches as bytes: +0x418 Motion Blur.Enable, +0x419 Depth Of Field.Enable, +0x41B Bloom.Enable, +0x41C
 //    Crob Rays.Enable (light rays), +0x41D Rain And Muck.Enable. The post-effects render 0x452E08 (r3: the settings'
@@ -174,7 +176,8 @@ bool crowd_hook(PPUContext&) {
 }
 // 0x3065F0, 0x312900: a car's level of detail (main thread, r3 = the car)
 bool car_lod_hook(PPUContext& c) {
-    const float k = g_car_lod.load(std::memory_order_relaxed);
+    float k = g_car_lod.load(std::memory_order_relaxed);
+    if (k > 0 && photo::lod0_only()) k = 1000;
     if (k <= 0) {
         static bool logged = false;
         if (!logged) { logged = true; LOG_I("car lod: level 0 only"); }

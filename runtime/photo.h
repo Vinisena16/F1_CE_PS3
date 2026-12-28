@@ -16,6 +16,7 @@ bool ticks(PPUContext& c);              // before the frame's ticks: true = Phot
 void car_substep(u32 car);              // a physics substep of a car starts: its pose is noted (for its velocity)
 void projection(u32 matrix);            // a picture camera's projection matrix was built: lens and pixel shift
 void exposure(double& target, double& adapted, float geometry, float range);   // the scene luminance (hle_exposure.cpp)
+bool lod0_only();                       // CAR DETAIL is LOD0 ONLY: every car at its level of detail 0 (car_lod_hook)
 bool lua(const std::string& name, bool& value);   // os.getenv("F1CE_PHOTO:<what>") of the pause menu's patch
 void pad_filter(host::PadState& s);     // what the game reads of the pad and the wheel's buttons: nothing
 void wheel_filter(u32& buttons);

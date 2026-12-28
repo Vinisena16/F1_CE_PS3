@@ -128,7 +128,7 @@ the PS3 behaviour.
 - **Photo Mode:** pause a race and choose Photo Mode, or press L3 (or P) in a replay or while watching an F1 TV race. The
   scene freezes and you get a free camera, an orbit camera and a tripod, field of view, zoom and roll, motion blur with
   four panning modes (follow the car, pan shot, static, zoom burst), depth of field from f/1.4, 12 filters and full
-  exposure and colour controls. Photos are saved as PNG files in the `photos` folder, without the game's interface.
+  exposure and colour controls. CAR DETAIL can show distant cars with their full model, for the photo only. Photos are saved as PNG files in the `photos` folder, without the game's interface.
 - Several save profiles, through a recreation of the PS3 save data dialog.
 - Skip the intro videos, a language choice, and unlocking the classic cars and Jerez in Time Trial.
 - **Races with classic cars:** Quick Races in a classic car (Honda RA272, Lotus 72E and the others), a full grid of
