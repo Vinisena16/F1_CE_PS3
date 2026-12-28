@@ -596,7 +596,10 @@ void card(const Card& c) {
     // the picture: a click shows it at full size; Replace / Export / Open over it
     const ImVec2 ta(p.x + 1 * S, p.y + title_h), tb(p.x + w - 1 * S, p.y + title_h + thumb_h);
     picture(dl, c.path, ta, tb, false);
-    ImGui::PushID(c.path.empty() ? c.title.c_str() : c.path.c_str());
+    // (the card's number too: two cards of a page can show the same file, as a decal sheet shared by the LODs)
+    static int frame = -1, count = 0;
+    if (frame != ImGui::GetFrameCount()) frame = ImGui::GetFrameCount(), count = 0;
+    ImGui::PushID((std::to_string(count++) + (c.path.empty() ? c.title : c.path)).c_str());
     ImGui::SetCursorScreenPos(ta);
     const bool clicked = ImGui::InvisibleButton("pic", ImVec2(tb.x - ta.x, tb.y - ta.y));
     const bool hv = ImGui::IsItemHovered() || ImGui::IsMouseHoveringRect(ta, tb);
