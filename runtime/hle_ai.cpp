@@ -1034,6 +1034,122 @@ float g_ai_soft_pace[22] = {
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
 };
 
+constexpr float kPaceEps = 0.0005f;
+constexpr u32 kTrackLogicPtr = 0x100DB3B8u;
+constexpr u32 kTrackLogicCarsOff = 0x1AC8u;
+constexpr u32 kPhysFuelCurOff = 2408u;
+constexpr u32 kPhysFuelCapOff = 4220u;
+
+float speed_to_lap_ratio(float speed_mult, float lo, float hi) {
+    return std::clamp(1.0f / (1.0f + 0.55f * (speed_mult - 1.0f)), lo, hi);
+}
+
+float parse_pace_scale_env(const char* name, const char* label) {
+    if (g_online_image) return 1.0f;
+    const char* s = getenv(name);
+    if (!s || !*s) return 1.0f;
+    char* end = nullptr;
+    float v = strtof(s, &end);
+    if (!end || end == s || !std::isfinite(v)) return 1.0f;
+    if (v >= 50.0f && v <= 150.0f) v /= 100.0f;
+    if (v < 0.85f || v > 1.15f) return 1.0f;
+    if (std::fabs(v - 1.0f) > kPaceEps) {
+        LOG_I("ai pace: %s scale %.0f%% (%.3fx)", label, v * 100.0f, v);
+    }
+    return v;
+}
+
+float ai_quali_scale() {
+    static const float s = parse_pace_scale_env("F1CE_AI_QUALI_SCALE", "qualifying");
+    return s;
+}
+
+float ai_race_scale() {
+    static const float s = parse_pace_scale_env("F1CE_AI_RACE_SCALE", "race");
+    return s;
+}
+
+float ai_fuel_pace_drop() {
+    static const float drop = [] {
+        if (g_online_image) return 0.0f;
+        const char* e = getenv("F1CE_AI_FUEL_PACE");
+        if (!e || !*e) return 0.0f;
+        std::string s(e);
+        for (char& ch : s) ch = (char)tolower((unsigned char)ch);
+        if (s == "0" || s == "off" || s == "original") return 0.0f;
+        if (s == "1" || s == "mild") {
+            LOG_I("ai fuel pace: mild enabled (up to -3.0%% corner speed on full tank)");
+            return 0.030f;
+        }
+        if (s == "2" || s == "on" || s == "realistic") {
+            LOG_I("ai fuel pace: realistic enabled (up to -5.0%% corner speed on full tank)");
+            return 0.050f;
+        }
+        if (s == "3" || s == "strong" || s == "heavy") {
+            LOG_I("ai fuel pace: strong enabled (up to -7.0%% corner speed on full tank)");
+            return 0.070f;
+        }
+        char* end = nullptr;
+        float v = strtof(e, &end);
+        if (end && end != e && std::isfinite(v) && v > 0.0f) {
+            v = std::clamp(v, 0.005f, 0.12f);
+            LOG_I("ai fuel pace: custom enabled (up to -%.1f%% corner speed on full tank)", v * 100.0f);
+            return v;
+        }
+        return 0.0f;
+    }();
+    return drop;
+}
+
+bool is_race_session_live() {
+    if (!mem::readable(kTrackLogicPtr, 4)) return false;
+    const u32 tl = ld32(kTrackLogicPtr);
+    if (!tl || !mem::readable(tl + 2056, 8)) return false;
+    const u64 sflags = ld64(tl + 2056);
+    if ((sflags & (1ull << 61)) != 0) return true;
+    if ((sflags & 0xF800000000000000ull) == (1ull << 59) && mem::readable(tl + 0x1A24, 4)) {
+        const u32 laps = ld32(tl + 0x1A24);
+        if (laps >= 2 && laps <= 200) return true;
+    }
+    return false;
+}
+
+// Stateless live fuel-weight corner multiplier for AI car `slot` (0..21).
+// Reads directly from the car's live physics memory (phys + 2408 / 4220) so replay rewinds
+// remain 100% deterministic from frame 0 with no stale global cache.
+float ai_live_fuel_mult(u32 slot, float fuel_drop) {
+    if (slot >= 22 || fuel_drop <= kPaceEps || !mem::readable(kTrackLogicPtr, 4)) return 1.0f;
+    const u32 tl = ld32(kTrackLogicPtr);
+    if (!tl || !mem::readable(tl + kTrackLogicCarsOff, 11 * 12)) return 1.0f;
+    for (u32 team = 0; team < 11; ++team) {
+        for (u32 seat = 0; seat < 2; ++seat) {
+            const u32 car = ld32(tl + kTrackLogicCarsOff + team * 12 + seat * 4);
+            if (!car || !mem::readable(car + 0x6C, 4)) continue;
+            if (ld32(car + 0x6C) != slot) continue;
+            if (!mem::readable(car + 28, 4)) return 1.0f;
+            const u32 phys = ld32(car + 28);
+            if (!phys || !mem::readable(phys + kPhysFuelCurOff, 4) || !mem::readable(phys + kPhysFuelCapOff, 4)) return 1.0f;
+            const float cur_fuel = ldf(phys + kPhysFuelCurOff);
+            float cap_fuel = ldf(phys + kPhysFuelCapOff);
+            if (!std::isfinite(cap_fuel) || cap_fuel < 10.0f) cap_fuel = 95.0f;
+            if (!std::isfinite(cur_fuel) || cur_fuel <= 0.5f) return 1.0f;
+            const float frac = std::clamp(cur_fuel / cap_fuel, 0.0f, 1.0f);
+            const float mult = std::clamp(1.0f - fuel_drop * frac, 0.85f, 1.0f);
+
+            using clock = std::chrono::steady_clock;
+            static auto s_last_fuel_log = clock::now() - std::chrono::seconds(30);
+            const auto now = clock::now();
+            if (now - s_last_fuel_log >= std::chrono::seconds(20)) {
+                s_last_fuel_log = now;
+                LOG_I("ai fuel pace: sample slot=%u fuel=%.1f/%.1fkg (%.0f%%) -> corner_mult=%.3fx",
+                      slot, cur_fuel, cap_fuel, frac * 100.0f, mult);
+            }
+            return mult;
+        }
+    }
+    return 1.0f;
+}
+
 enum class WeatherDynMode { original, realistic, dramatic };
 
 WeatherDynMode weather_dyn_mode() {
@@ -1273,11 +1389,13 @@ bool ai_faketimes_query_hook(PPUContext& c) {
     const float configured_drop = ai_wet_drop();
     const float drop = (configured_drop > 0.171f && g_balanced_hungary.load())
         ? std::min(0.40f, configured_drop + 0.08f) : configured_drop;
-    if (drop <= 0.171f) return false;
 
     // sub_001C06C0 takes wetness (0..1, weather + 0x24) in f1 and fuel weight in f2.
     const float wet = (float)c.f[1].d;
-    if (!std::isfinite(wet) || wet <= 0.01f || wet > 1.05f) return false;
+    const bool do_wet = (drop > 0.171f && std::isfinite(wet) && wet > 0.01f && wet <= 1.05f);
+    const float quali_scale = ai_quali_scale();
+    const bool do_quali = (!is_race_session_live() && std::fabs(quali_scale - 1.0f) > kPaceEps);
+    if (!do_wet && !do_quali) return false;
 
     const u32 out_ea = (u32)c.r[4];
     inside = true;
@@ -1285,16 +1403,33 @@ bool ai_faketimes_query_hook(PPUContext& c) {
     inside = false;
 
     if (!out_ea || !mem::readable(out_ea, 6)) return true;
-    const float extra = wet_extra_speed_ratio(wet, drop);
-    if (extra >= 0.999f) return true;
-    const float lap_ratio = std::clamp(1.0f / (1.0f + 0.55f * (extra - 1.0f)), 1.0f, 1.30f);
-    static int s_last_pct = -1;
-    const int pct = (int)std::lround(wet * 100.0f);
-    if (pct != s_last_pct) {
-        s_last_pct = pct;
-        LOG_I("ai pace: wet FakeTimes scaling active (wetness=%d%%, extra=%.3fx, lap_ratio=%.3fx)",
-              pct, extra, lap_ratio);
+    float lap_ratio = 1.0f;
+    if (do_wet) {
+        const float extra = wet_extra_speed_ratio(wet, drop);
+        if (extra < 0.999f) {
+            const float wet_ratio = speed_to_lap_ratio(extra, 1.0f, 1.30f);
+            lap_ratio *= wet_ratio;
+            static int s_last_pct = -1;
+            const int pct = (int)std::lround(wet * 100.0f);
+            if (pct != s_last_pct) {
+                s_last_pct = pct;
+                LOG_I("ai pace: wet FakeTimes scaling active (wetness=%d%%, extra=%.3fx, lap_ratio=%.3fx)",
+                      pct, extra, wet_ratio);
+            }
+        }
     }
+    if (do_quali) {
+        const float quali_ratio = speed_to_lap_ratio(quali_scale, 0.85f, 1.20f);
+        lap_ratio *= quali_ratio;
+        static bool s_logged_quali_fkt = false;
+        if (!s_logged_quali_fkt) {
+            s_logged_quali_fkt = true;
+            LOG_I("ai pace: qualifying FakeTimes scaling active (quali_scale=%.0f%%, lap_ratio=%.3fx)",
+                  quali_scale * 100.0f, quali_ratio);
+        }
+    }
+    lap_ratio = std::clamp(lap_ratio, 0.80f, 1.35f);
+    if (std::fabs(lap_ratio - 1.0f) <= kPaceEps) return true;
     for (u32 off = 0; off < 6; off += 2) {
         const u16 v = ld16(out_ea + off);
         if (v > 0) {
@@ -1311,21 +1446,49 @@ bool ai_wet_speed_hook(PPUContext& c) {
     const float drop = (configured_drop > 0.171f && g_balanced_hungary.load())
         ? std::min(0.40f, configured_drop + 0.08f) : configured_drop;
     const bool rule_on = ai_compounds_enabled();
-    if (inside || (drop <= 0.171f && !rule_on)) return false;
+    const float quali_scale = ai_quali_scale();
+    const float race_scale = ai_race_scale();
+    const float fuel_drop = ai_fuel_pace_drop();
+    const bool has_session_pace =
+        (std::fabs(quali_scale - 1.0f) > kPaceEps) ||
+        (std::fabs(race_scale - 1.0f) > kPaceEps) ||
+        (fuel_drop > kPaceEps);
+    if (inside || (drop <= 0.171f && !rule_on && !has_session_pace)) return false;
 
     const float wetness = current_track_wetness();
     const bool do_wet = (drop > 0.171f && wetness > 0.01f);
 
+    u32 slot = 99;
+    const u32 ai_drv = (u32)c.r[3];
+    if (ai_drv && mem::readable(ai_drv + 624, 4)) {
+        slot = ld32(ai_drv + 624);
+    }
+
     float soft_mult = 1.0f;
-    if (rule_on && wetness < 0.20f) {
-        const u32 ai_drv = (u32)c.r[3];
-        if (ai_drv && mem::readable(ai_drv + 624, 4)) {
-            const u32 slot = ld32(ai_drv + 624);
-            if (slot < 22) soft_mult = g_ai_soft_pace[slot];
+    if (rule_on && wetness < 0.20f && slot < 22) {
+        soft_mult = g_ai_soft_pace[slot];
+    }
+    const bool do_soft = std::fabs(soft_mult - 1.0f) > kPaceEps;
+
+    float extra_mult = 1.0f;
+    if (has_session_pace) {
+        const bool is_race = is_race_session_live();
+        if (is_race) {
+            extra_mult = race_scale * ((slot < 22 && fuel_drop > kPaceEps) ? ai_live_fuel_mult(slot, fuel_drop) : 1.0f);
+        } else {
+            extra_mult = quali_scale;
+        }
+        static int s_last_sess = -1;
+        const int cur_sess = is_race ? 1 : 0;
+        if (cur_sess != s_last_sess) {
+            s_last_sess = cur_sess;
+            LOG_I("ai pace: live session=%s (quali=%.0f%%, race=%.0f%%, fuel_drop=%.1f%%)",
+                  is_race ? "Race" : "Quali/Practice",
+                  quali_scale * 100.0f, race_scale * 100.0f, fuel_drop * 100.0f);
         }
     }
-    const bool do_soft = std::fabs(soft_mult - 1.0f) > 0.0005f;
-    if (!do_wet && !do_soft) return false;
+    const bool do_extra = std::fabs(extra_mult - 1.0f) > kPaceEps;
+    if (!do_wet && !do_soft && !do_extra) return false;
 
     const u32 out = (u32)c.r[4];
     inside = true;
@@ -1366,10 +1529,11 @@ bool ai_wet_speed_hook(PPUContext& c) {
         }
     }
 
-    if (do_soft) {
+    const float combined_mult = (do_soft ? soft_mult : 1.0f) * (do_extra ? extra_mult : 1.0f);
+    if (std::fabs(combined_mult - 1.0f) > kPaceEps) {
         for (int i = 0; i < 6; i++) {
             if (std::isfinite(sp[i]) && sp[i] > 5.0f && sp[i] < 84.0f) {
-                sp[i] = std::clamp(sp[i] * soft_mult, 5.0f, 85.0f);
+                sp[i] = std::clamp(sp[i] * combined_mult, 5.0f, 85.0f);
             }
         }
     }
