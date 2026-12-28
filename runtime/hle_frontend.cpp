@@ -1943,7 +1943,9 @@ function G.careerRow(menu)
 end
 
 -- PHOTO MODE and ENVIRONMENT MODE (hle_photo.cpp), the second and third rows of the race pause menus and the replay menu: known by their first row. The
--- menu stays open under it; choosing a row locks a menu (mOutcomeSent), which is undone when Photo Mode has ended
+-- menu stays open under it; choosing a row locks a menu (mOutcomeSent), which is undone when Photo Mode has ended.
+-- The rows are in the menu's lists only while onActivate makes the menu's objects from them (G.photoRowDone takes them
+-- out again): the race weekend's onSelectButton knows its SAVE AND QUIT row as mMenuTextItems[9]
 function G.photoRow(menu)
   local items = menu.mMenuTextItems
   local label = G.text({en = "PHOTO MODE", de = "FOTOMODUS", fr = "MODE PHOTO", it = "MODALITA FOTO", es = "MODO FOTO",
@@ -1956,6 +1958,12 @@ function G.photoRow(menu)
     return
   end
   local more = {mMenuValidators = function() return true end, mMenuSelectableItems = true, mHelpText = "", mMenuOutcomeItems = false}
+  menu.f1ceRowLists = {items, menu.mMenuCallbackItems}
+  for name in pairs(more) do
+    if menu[name] ~= nil then
+      table.insert(menu.f1ceRowLists, menu[name])
+    end
+  end
   local function add(at, text, what)
     table.insert(items, at, text)
     table.insert(menu.mMenuCallbackItems, at, function(self)
@@ -1971,6 +1979,15 @@ function G.photoRow(menu)
   add(2, label, "F1CE_PHOTO:enter")
   add(3, G.text({en = "ENVIRONMENT MODE", de = "UMGEBUNGSMODUS", fr = "MODE ENVIRONNEMENT", it = "MODALITA AMBIENTE",
                  es = "MODO ENTORNO", fi = "YMPARISTOTILA", pt = "MODO AMBIENTE"}), "F1CE_PHOTO:environment")
+end
+
+function G.photoRowDone(menu)
+  local lists = menu.f1ceRowLists
+  menu.f1ceRowLists = nil
+  for _, list in ipairs(lists or {}) do
+    table.remove(list, 3)
+    table.remove(list, 2)
+  end
 end
 
 if gClassConfigMenu ~= nil and Q.settingsPatched ~= tostring(gClassConfigMenu) then
@@ -2003,7 +2020,8 @@ if gClassPauseMenu ~= nil and Q.pausePatched ~= tostring(gClassPauseMenu) then
     if not ok then
       print("F1CE: Photo Mode row failed: " .. tostring(err))
     end
-    return onPauseActivate(self)
+    onPauseActivate(self)
+    G.photoRowDone(self)
   end
   local onPauseRender, onPauseDeactivate = gClassPauseMenu.onPauseRender, gClassPauseMenu.onPauseDeactivate
   if onPauseRender ~= nil then
