@@ -31,6 +31,10 @@ MIN_TRIS = 12           # parts are not taken below this (sponsor and number qua
 SEAM_WEIGHT = 0.1       # planes standing on UV seams / material borders
 BORDER_WEIGHT = 1.0     # planes standing on open edges
 CROSS_SEAM = 0.01       # cost of moving a vertex off its seam (per squared length and face around it)
+# lod2: a join that changes the part's surface by more than this share (or half a triangle of the size left at the end,
+# for parts of few triangles) waits until nothing else is left. Without it the last joins folded wide thin parts away:
+# tip to tip of a rear wing, whose plate was gone (2026-12-28, the McLaren and the Spyker of a 2007 pack)
+MAX_CHANGE = 0.01
 
 
 # ---------------------------------------------------------------- decimation
@@ -286,8 +290,29 @@ class _Mesh:
     def neighbours(self, u):
         return {c for f in self.around[u] for c in self.faces[f]} - {u}
 
-    def run(self, target):
-        for strict in (True, False):
+    def _area(self, a, b, c):
+        n = _cross(_sub(b, a), _sub(c, a))
+        return math.sqrt(_dot(n, n)) / 2
+
+    def change(self, u, v, p):
+        """How much surface goes, or comes, when u and v are joined at p."""
+        lost = 0.0
+        for f in self.around[u] | self.around[v]:
+            face = self.faces[f]
+            lost += self._area(*(self.pos[k] for k in face))
+            if u not in face or v not in face:
+                lost -= self._area(*(p if k in (u, v) else self.pos[k] for k in face))
+        return abs(lost)
+
+    def run(self, target, max_change=None):
+        """Joins vertices, the cheapest first, down to target triangles. max_change: the share of the surface one
+        join may take away or add, as long as there are others (MAX_CHANGE)."""
+        passes = [(True, None), (False, None)]
+        if max_change is not None:
+            surface = sum(self._area(*(self.pos[k] for k in face)) for face in self.faces if face)
+            limit = max(max_change, 0.5 / target) * surface
+            passes = [(True, limit), (False, limit)] + passes
+        for strict, limit in passes:
             heap = []
 
             def push(u, v):
@@ -301,6 +326,8 @@ class _Mesh:
             while heap and self.alive > target:
                 _, u, v, nu, nv, p, t = heapq.heappop(heap)
                 if self.version[u] != nu or self.version[v] != nv or not self.allowed(u, v, p, strict):
+                    continue
+                if limit is not None and self.change(u, v, p) > limit:
                     continue
                 self.join(u, v, p, t)
                 for x in self.neighbours(u):
@@ -339,12 +366,12 @@ def lod_steps(obj, steps=2, ratio=RATIO):
     sg.obj_meshes, sg.gltf_meshes): ratio of its triangles, then ratio of those, not under MIN_TRIS. The second goes
     on from the first with the errors still measured against the close-up part."""
     out, count, mesh = [], len(obj[4]), None
-    for _ in range(steps):
+    for step in range(steps):
         target = max(MIN_TRIS, int(count * ratio))
         if count > target:
             mesh = mesh or _Mesh(obj)
             if mesh.alive > target:
-                mesh.run(target)
+                mesh.run(target, MAX_CHANGE if step else None)
             if mesh.alive:
                 obj = mesh.result(obj[2] is not None, obj[3] is not None)
         count = len(obj[4])
