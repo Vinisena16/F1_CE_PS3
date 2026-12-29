@@ -127,6 +127,8 @@ class _Mesh:
         for f, face in enumerate(self.faces):
             for v in face:
                 self.around[v].add(f)
+        self.facing = [_unit(_cross(_sub(self.pos[b], self.pos[a]), _sub(self.pos[c], self.pos[a])))
+                       for a, b, c in self.faces]       # in the close-up part
         self.alive = len(self.faces)
         self.version = [0] * len(self.pos)
         self._quadrics()
@@ -294,15 +296,27 @@ class _Mesh:
         n = _cross(_sub(b, a), _sub(c, a))
         return math.sqrt(_dot(n, n)) / 2
 
+    def _turned(self, f, a, b, c):
+        """The area of face f with these corners when it is over 60 degrees from where it faced, else 0."""
+        n = _cross(_sub(b, a), _sub(c, a))
+        size = math.sqrt(_dot(n, n))
+        return size / 2 if _dot(n, self.facing[f]) <= 0.5 * size else 0.0
+
     def change(self, u, v, p):
-        """How much surface goes, or comes, when u and v are joined at p."""
-        lost = 0.0
+        """How much surface goes, or comes, when u and v are joined at p; or is replaced by faces that turned: half a
+        wing's plate went and the strip along its edge swung over the hole, the same area with the wrong picture
+        (2026-12-29, the Honda of a 2007 pack)."""
+        lost = turned = 0.0
         for f in self.around[u] | self.around[v]:
             face = self.faces[f]
-            lost += self._area(*(self.pos[k] for k in face))
+            old = [self.pos[k] for k in face]
+            lost += self._area(*old)
+            turned -= self._turned(f, *old)
             if u not in face or v not in face:
-                lost -= self._area(*(p if k in (u, v) else self.pos[k] for k in face))
-        return abs(lost)
+                new = [p if k in (u, v) else self.pos[k] for k in face]
+                lost -= self._area(*new)
+                turned += self._turned(f, *new)
+        return max(abs(lost), turned)
 
     def run(self, target, max_change=None):
         """Joins vertices, the cheapest first, down to target triangles. max_change: the share of the surface one
