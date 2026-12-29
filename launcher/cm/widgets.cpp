@@ -123,13 +123,30 @@ std::string upper(const std::string& s) {
     return u;
 }
 
+// (one picture of 64 x 64 squares, not a rectangle per square: a page of cards would be 100 000 vertices, and the
+// renderer's time grows with vertices x draw commands)
 void checker(ImDrawList* dl, ImVec2 a, ImVec2 b, float cell) {
-    dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 255));
-    dl->PushClipRect(a, b, true);
-    for (float y = a.y; y < b.y; y += cell)
-        for (float x = a.x + (((int)((y - a.y) / cell)) % 2) * cell; x < b.x; x += 2 * cell)
-            dl->AddRectFilled(ImVec2(x, y), ImVec2(x + cell, y + cell), IM_COL32(222, 222, 222, 255));
-    dl->PopClipRect();
+    constexpr int N = 64, PX = 8;
+    static SDL_Texture* squares = nullptr;
+    if (!squares) {
+        Pixels p;
+        p.w = p.h = N * PX;
+        p.px.resize((size_t)p.w * p.h * 4);
+        for (int y = 0; y < p.h; y++)
+            for (int x = 0; x < p.w; x++) {
+                unsigned char* q = &p.px[((size_t)y * p.w + x) * 4];
+                q[0] = q[1] = q[2] = (x / PX + y / PX) % 2 ? 255 : 222;
+                q[3] = 255;
+            }
+        squares = images::texture(p);
+        if (!squares) return dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 255));
+    }
+    const float t = N * cell;
+    for (float y = a.y; y < b.y; y += t)
+        for (float x = a.x; x < b.x; x += t) {
+            const ImVec2 e(std::min(x + t, b.x), std::min(y + t, b.y));
+            dl->AddImage(tex(squares), ImVec2(x, y), e, ImVec2(0, 0), ImVec2((e.x - x) / t, (e.y - y) / t));
+        }
 }
 
 void spinner(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
@@ -518,7 +535,7 @@ bool overlay_button(ImDrawList* dl, const char* id, const char* label, ImVec2 p,
 void picture(ImDrawList* dl, const std::string& path, ImVec2 a, ImVec2 b, bool full) {
     checker(dl, a, b, 8 * S);
     const std::string dds = with_ext(path, ".dds");
-    if (!path.empty() && exists(dds)) {
+    if (!path.empty() && seen(dds)) {
         const char* t = "DDS FILE";
         text(dl, F.black, 18, ImVec2((a.x + b.x - text_w(F.black, 18, t)) / 2, (a.y + b.y) / 2 - 20 * S), HELP, t);
         const char* t2 = "used as it is by Build";
@@ -567,7 +584,7 @@ void card(const Card& c) {
     // the info under the picture: file name, where the game uses it, the note
     std::vector<std::string> chips;
     std::string name_line;
-    const bool has = !c.path.empty() && (exists(c.path) || exists(with_ext(c.path, ".dds")));
+    const bool has = !c.path.empty() && (seen(c.path) || seen(with_ext(c.path, ".dds")));
     if (!c.path.empty()) {
         name_line = has ? file_name(c.path) : file_name(c.path) + ": not in this pack";
         if (const Json* info = file_info(c.path))
@@ -584,6 +601,14 @@ void card(const Card& c) {
     info_h += pad;
     const float h = title_h + thumb_h + info_h;
     g_cg.row_h = std::max(g_cg.row_h, h);
+    // (the card's number too: two cards of a page can show the same file, as a decal sheet shared by the LODs)
+    static int frame = -1, count = 0;
+    if (frame != ImGui::GetFrameCount()) frame = ImGui::GetFrameCount(), count = 0;
+    const int number = count++;
+    if (!ImGui::IsRectVisible(p, ImVec2(p.x + w, p.y + h))) {   // scrolled out: only its picture, read ahead
+        if (has && !seen(with_ext(c.path, ".dds"))) images::get(c.path);
+        return;
+    }
 
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), BODY);
     dl->AddRect(p, ImVec2(p.x + w, p.y + h), G(222), 0, 0, 1.0f * S);
@@ -596,10 +621,7 @@ void card(const Card& c) {
     // the picture: a click shows it at full size; Replace / Export / Open over it
     const ImVec2 ta(p.x + 1 * S, p.y + title_h), tb(p.x + w - 1 * S, p.y + title_h + thumb_h);
     picture(dl, c.path, ta, tb, false);
-    // (the card's number too: two cards of a page can show the same file, as a decal sheet shared by the LODs)
-    static int frame = -1, count = 0;
-    if (frame != ImGui::GetFrameCount()) frame = ImGui::GetFrameCount(), count = 0;
-    ImGui::PushID((std::to_string(count++) + (c.path.empty() ? c.title : c.path)).c_str());
+    ImGui::PushID((std::to_string(number) + (c.path.empty() ? c.title : c.path)).c_str());
     ImGui::SetCursorScreenPos(ta);
     const bool clicked = ImGui::InvisibleButton("pic", ImVec2(tb.x - ta.x, tb.y - ta.y));
     const bool hv = ImGui::IsItemHovered() || ImGui::IsMouseHoveringRect(ta, tb);

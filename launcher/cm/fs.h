@@ -22,6 +22,11 @@ std::string lower(std::string s);
 bool exists(const std::string& p);
 bool is_dir(const std::string& p);
 int64_t mtime(const std::string& p);   // 0 when missing
+// The same for the pages, which ask about every file they show at every frame (a car with many pictures: hundreds of
+// questions, each one a trip to the disk): what was last seen of the file. A worker thread looks again every second at
+// the files asked about lately
+int64_t seen(const std::string& p);    // 0 when missing
+void unsee(const std::string& p);      // written just now: seen() looks at the disk
 std::vector<std::string> list_dirs(const std::string& p);    // sorted names, not hidden ones
 std::vector<std::string> list_files(const std::string& p);   // sorted names
 bool copy_file(const std::string& from, const std::string& to, std::string* err = nullptr);

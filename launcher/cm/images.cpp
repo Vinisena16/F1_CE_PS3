@@ -155,13 +155,13 @@ const Image& get(const std::string& path, bool full) {
     if (e.path.empty()) {
         e.path = path;
         e.full = full;
-        e.mtime = mtime(path);
+        e.mtime = seen(path);
         e.checked = now;
         if (!e.mtime) e.img.state = FAILED, e.img.error = "missing";
         else queue(e, key);
     } else if (!e.queued && now - e.checked > 1000) {   // changed on disk: decoded again (the old one shows meanwhile)
         e.checked = now;
-        const int64_t m = mtime(path);
+        const int64_t m = seen(path);
         if (m != e.mtime) {
             e.mtime = m;
             if (!m) {
@@ -204,7 +204,14 @@ std::shared_ptr<const Pixels> pixels(const std::string& path, std::string* err) 
     return p;
 }
 
+std::shared_ptr<const Pixels> read(const std::string& path) {
+    auto p = std::make_shared<Pixels>();
+    std::string e;
+    return decode(path, *p, e) ? p : nullptr;
+}
+
 void forget(const std::string& path) {
+    unsee(path);
     for (const std::string& key : {path, path + "\x01"})
         if (auto it = g_entries.find(key); it != g_entries.end()) it->second.checked = 0;
     std::lock_guard l(g_px_m);

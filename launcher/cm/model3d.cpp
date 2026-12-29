@@ -23,6 +23,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -38,6 +39,9 @@ namespace m3d {
 std::shared_ptr<Tex> make_tex(int w, int h, const uint32_t* px) {
     auto t = std::make_shared<Tex>();
     Level l{w, h, std::vector<uint32_t>(px, px + (size_t)w * h)};
+    uint32_t low = 255;
+    for (const uint32_t p : l.px) low = std::min(low, p >> 24);
+    t->low = (uint8_t)low;
     t->levels.push_back(std::move(l));
     while (t->levels.back().w > 1 || t->levels.back().h > 1) {   // box-filtered mip chain
         const Level& s = t->levels.back();
@@ -75,10 +79,11 @@ std::shared_ptr<Tex> tex_file(const std::string& path) {
     if (!m) return nullptr;
     auto& kept = g_texs[path];
     if (kept.first == m && kept.second) return kept.second;
-    auto px = images::pixels(path);
+    auto px = images::read(path);
     kept = {m, px ? make_tex(*px) : nullptr};
     return kept.second;
 }
+void tex_files(const std::vector<std::string>& paths);   // (below: read on every core, tex_file has them then)
 
 std::shared_ptr<Tex> tex_memory(const unsigned char* data, size_t n) {
     SDL_Surface* s = SDL_LoadPNG_IO(SDL_IOFromConstMem(data, n), true);
@@ -95,10 +100,11 @@ std::shared_ptr<Tex> tex_memory(const unsigned char* data, size_t n) {
     return make_tex(p);
 }
 
-// a material name as the OBJ export writes it (sg.py safe(): other characters become _), lower case
+// a material name as the OBJ export writes it (sg.py safe(): other characters become _), lower case, without
+// Blender's .001
 std::string key_of(const std::string& name) {
     std::string k;
-    for (char ch : name) k += std::isalnum((unsigned char)ch) ? (char)std::tolower((unsigned char)ch) : '_';
+    for (char ch : plain_name(name)) k += std::isalnum((unsigned char)ch) ? (char)std::tolower((unsigned char)ch) : '_';
     return k;
 }
 
@@ -210,6 +216,16 @@ bool read_glb(const std::string& path, Glb& g, std::string& err) {
     return g.doc.type == Json::OBJ;
 }
 
+// a linear colour (glTF, .mtl) as the pictures' pixels
+uint32_t colour_of(const float* rgb, float a) {
+    uint32_t c = (uint32_t)(std::clamp(a, 0.0f, 1.0f) * 255 + 0.5f) << 24;
+    for (int k = 0; k < 3; k++) {
+        const float l = std::clamp(rgb[k], 0.0f, 1.0f), v = l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f;
+        c |= (uint32_t)(v * 255 + 0.5f) << (8 * k);
+    }
+    return c;
+}
+
 std::shared_ptr<Tex> glb_image(const Glb& g, int texture_index, const std::function<std::shared_ptr<Tex>(const std::string&)>& load) {
     const Json* texs = g.doc.get("textures");
     if (!texs || texture_index < 0 || texture_index >= (int)texs->a.size()) return nullptr;
@@ -235,8 +251,55 @@ std::string glb_image_name(const Glb& g, int texture_index) {
     return !im.str("uri").empty() ? stem(im.str("uri")) : im.str("name");
 }
 
-// the materials of a glTF (with the rules' textures)
-void glb_materials(const Glb& g, const Rules& rules, Model& m, std::map<std::string, std::shared_ptr<Tex>>& cache) {
+// a picture of the game's common ones by its name (common06_ca.png), as the packs have them in each car's exported
+// model/<file>_textures/common/: the car's own (dir: its model folder), else any other car's; "" when there is none
+std::string common_picture(const std::string& dir, const std::string& name) {
+    auto in = [&](const std::string& model) -> std::string {
+        for (const std::string& d : list_dirs(model))
+            if (d.size() > 9 && d.compare(d.size() - 9, 9, "_textures") == 0)
+                if (const std::string f = join(join(join(model, d), "common"), name); exists(f)) return f;
+        return {};
+    };
+    if (dir.empty() || name.empty()) return {};
+    if (const std::string f = in(dir); !f.empty()) return f;
+    const std::string cars = parent(parent(dir));
+    for (const std::string& car : list_dirs(cars))
+        if (const std::string f = in(join(join(cars, car), "model")); !f.empty()) return f;
+    return {};
+}
+using Load = std::function<std::shared_ptr<Tex>(const std::string&)>;
+// the look of the materials that are the game's own and that the model files name without describing them, by the names
+// all its cars use (dir: the car's model folder); false: not one of those
+bool game_look(Mat& mt, const std::string& name, const std::string& dir, const Load& load) {
+    const std::string n = key_of(name);
+    auto has = [&](const char* w) { return n.find(w) != std::string::npos; };
+    auto look = [&](uint32_t colour, const char* picture) {
+        mt.colour = colour;
+        mt.blend = colour >> 24 < 255;
+        if (picture) mt.base = load(common_picture(dir, picture));
+        return true;
+    };
+    if (has("windscreen") || has("glass")) return look(0x8c37302a, nullptr);   // tinted glass
+    if (has("mirror")) return look(0xffa89c90, nullptr);
+    if (has("crash") || has("damaged_carb") || has("carshed")) return look(0xff1a1a1a, nullptr);   // the broken carbon
+    if (has("carbonfib")) return look(0xff232323, "common_carbonfiber_ca.png");
+    if (n == "common" || has("_common")) return look(0xff575d73, "common06_ca.png");
+    if (has("driverswap")) {   // the number and name: the first driver's (the livery folder has both)
+        const std::string livery = join(parent(dir), "livery");
+        for (const std::string& f : list_files(livery))
+            if (const std::string l = lower(f); l.find("driverbranding_texswap1") != std::string::npos && l.size() > 6 &&
+                                                l.compare(l.size() - 4, 4, ".png") == 0 && l.find("_s.png") == std::string::npos) {
+                mt.base = load(join(livery, f));
+                mt.blend = true;
+                return mt.base != nullptr;
+            }
+    }
+    return false;
+}
+
+// the materials of a glTF (with the rules' textures); only: just the ones of these names (key_of)
+void glb_materials(const Glb& g, const Rules& rules, Model& m, std::map<std::string, std::shared_ptr<Tex>>& cache,
+                   const std::set<std::string>* only = nullptr) {
     auto load = [&](const std::string& path) {
         auto it = cache.find(path);
         if (it != cache.end()) return it->second;
@@ -246,29 +309,29 @@ void glb_materials(const Glb& g, const Rules& rules, Model& m, std::map<std::str
         for (const Json& j : mats->a) {
             Mat mt;
             mt.name = j.str("name");
+            if (only && !only->count(key_of(mt.name))) continue;
             const std::string lo = lower(mt.name);
             mt.hidden = lo.find("shadow") != std::string::npos;
-            mt.blend = j.str("alphaMode") == "BLEND";
+            mt.blend = j.str("alphaMode") == "BLEND" || j.str("alphaMode") == "MASK";
             int ti = -1;
+            bool coloured = false;
             if (const Json* pbr = j.get("pbrMetallicRoughness")) {
                 if (const Json* bt = pbr->get("baseColorTexture"); bt && bt->get("index")) ti = (int)bt->get("index")->num();
                 if (const Json* f = pbr->get("baseColorFactor"); f && f->a.size() >= 3) {
-                    uint32_t c = 0;
-                    for (int k = 0; k < 4; k++) c |= (uint32_t)std::clamp((k < (int)f->a.size() ? f->a[k].num() : 1.0) * 255.0, 0.0, 255.0) << (8 * k);
-                    mt.colour = c;
+                    const float rgb[3] = {(float)f->a[0].num(), (float)f->a[1].num(), (float)f->a[2].num()};
+                    mt.colour = colour_of(rgb, f->a.size() > 3 ? (float)f->a[3].num() : 1.0f);
+                    coloured = true;
                 }
             }
             const std::string over = rules.base ? rules.base(mt.name, glb_image_name(g, ti)) : std::string();
             if (!over.empty()) mt.base = load(over);
             if (!mt.base && ti >= 0) mt.base = glb_image(g, ti, load);
             if (const Json* ex = j.get("extras"); ex && !ex->str("f1ce_decals").empty()) mt.decal = load(join(g.dir, ex->str("f1ce_decals")));
-            if (!mt.base && ti < 0 && (lo.find("windscreen") != std::string::npos || lo.find("glass") != std::string::npos)) {
-                mt.colour = 0x8c37302a;   // tinted glass
-                mt.blend = true;
-            }
+            if (!mt.base && ti >= 0) mt.base = load(common_picture(g.dir, glb_image_name(g, ti) + ".png"));   // (its file is gone)
+            mt.known = mt.base || coloured || game_look(mt, mt.name, g.dir, load);
             m.mats.push_back(std::move(mt));
         }
-    if (m.mats.empty()) m.mats.push_back(Mat{});
+    if (m.mats.empty() && !only) m.mats.push_back(Mat{});
 }
 
 void add_vertex(Model& m, const Vtx& v) {
@@ -330,17 +393,28 @@ bool glb_meshes(const Glb& g, const Rules& rules, Model& m, int mat_base) {
     return true;
 }
 
-// the geometry of an OBJ written by sg.py (world space already; object names = node paths) with the glTF's
-// materials matched by name
-bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_base, int mat_count) {
-    std::string text;
-    if (!read_file(path, text)) return false;
-    std::map<std::string, int> by_key;
-    for (int i = 0; i < mat_count; i++) by_key[key_of(m.mats[mat_base + i].name)] = mat_base + i;
+// the materials an OBJ's faces name
+std::vector<std::string> obj_used(const std::string& text) {
+    std::vector<std::string> out;
+    std::set<std::string> have;
+    for (size_t p = text.rfind("usemtl ", 0) == 0 ? 0 : text.find("\nusemtl "); p != std::string::npos; p = text.find("\nusemtl ", p + 1)) {
+        const size_t a = text.find(' ', p) + 1;
+        std::string name = text.substr(a, text.find_first_of("\r\n", a) - a);
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        if (have.insert(name).second) out.push_back(name);
+    }
+    return out;
+}
+
+// the geometry of an OBJ written by sg.py (world space already; object names = node paths) with the materials of
+// by_key (key_of); faces of another one, or of none (Blender's "(null)"), take the one most of their object's faces
+// have, as Build does, else one by the object's name (spare(name))
+bool obj_meshes(const std::string& text, const Rules& rules, Model& m, const std::map<std::string, int>& by_key,
+                const std::function<int(const std::string&)>& spare) {
     std::vector<std::array<float, 3>> vp, vn;
     std::vector<std::array<float, 2>> vt;
     std::map<int, size_t> prim_of;   // material -> prim index (of this object)
-    int mat = mat_base;
+    int mat = -1;
     bool skip = false;
     size_t p = 0;
     // up to 3 numbers of a line (not sscanf: some C libraries measure the whole rest of the file at each call)
@@ -354,6 +428,15 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
     Object object{"", m.v.size(), 0, m.prims.size(), 0};
     auto close_object = [&] {
         object.v1 = m.v.size(), object.p1 = m.prims.size();
+        const Prim* most = nullptr;
+        for (size_t i = object.p0; i < object.p1; i++)
+            if (m.prims[i].mat >= 0 && (!most || m.prims[i].idx.size() > most->idx.size())) most = &m.prims[i];
+        for (size_t i = object.p0; i < object.p1; i++)
+            if (m.prims[i].mat < 0) {
+                m.prims[i].mat = most ? most->mat : spare(object.path);
+                if (m.mats[(size_t)m.prims[i].mat].turned)
+                    for (const uint32_t k : std::set<uint32_t>(m.prims[i].idx.begin(), m.prims[i].idx.end())) m.v[k].uv0[1] = 1 - m.v[k].uv0[1];
+            }
         if (object.v1 > object.v0) m.objects.push_back(object);
     };
     while (p < text.size()) {
@@ -377,9 +460,10 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
             std::string name(l + 7, n - 7);
             while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
             auto it = by_key.find(key_of(name));
-            mat = it != by_key.end() ? it->second : mat_base;
+            mat = it != by_key.end() ? it->second : -1;
         } else if (l[0] == 'f' && l[1] == ' ' && !skip) {
             std::vector<uint32_t> face;
+            const bool turned = mat >= 0 && m.mats[(size_t)mat].turned;
             const char* q = l + 2;
             const char* end = l + n;
             while (q < end) {
@@ -395,7 +479,7 @@ bool obj_meshes(const std::string& path, const Rules& rules, Model& m, int mat_b
                 if (a < 0 || a >= (int)vp.size()) break;
                 Vtx v{};
                 memcpy(v.p, vp[a].data(), 12);
-                if (b >= 0 && b < (int)vt.size()) v.uv0[0] = vt[b][0], v.uv0[1] = 1 - vt[b][1];   // OBJ v up: glTF v down
+                if (b >= 0 && b < (int)vt.size()) v.uv0[0] = vt[b][0], v.uv0[1] = turned ? vt[b][1] : 1 - vt[b][1];   // OBJ v up: the picture's v down
                 if (c >= 0 && c < (int)vn.size()) memcpy(v.n, vn[c].data(), 12);
                 face.push_back((uint32_t)m.v.size());
                 add_vertex(m, v);
@@ -658,6 +742,83 @@ void place_pieces() {
     v.moved = SDL_GetTicks();
 }
 
+// the materials an OBJ names, added to the model as Build takes them: the car's own by that name (the glTF exported
+// with the file; for the far cars and the damage also the close-up car's: they are one model in the game), else the
+// .mtl's (made in Blender), else the game's common ones. Returns name (key_of) -> material
+std::map<std::string, int> obj_materials(const Part& part, const Glb& g, const std::vector<std::string>& used, bool damage,
+                                         std::map<std::string, std::shared_ptr<Tex>>& cache) {
+    Model& m = g_mv.model;
+    const std::string dir = parent(part.obj);
+    const Load picture = [&](const std::string& path) -> std::shared_ptr<Tex> {
+        if (path.empty()) return nullptr;
+        auto it = cache.find(path);
+        return it != cache.end() ? it->second : (cache[path] = tex_file(path));
+    };
+    std::set<std::string> keys;
+    for (const std::string& n : used)
+        if (n != "(null)") keys.insert(key_of(n));
+    std::map<std::string, const MtlMat*> mtl;
+    std::vector<std::string> pictures;
+    for (const MtlMat& mm : mtl_materials(part.obj))
+        if (keys.count(key_of(mm.name)) && mtl.emplace(key_of(mm.name), &mm).second) pictures.push_back(mm.base);
+    tex_files(pictures);
+    std::map<std::string, int> out;
+    auto from_glb = [&](const Glb& glb, const Rules& rules) {
+        const size_t first = m.mats.size();
+        glb_materials(glb, rules, m, cache, &keys);
+        for (size_t i = first; i < m.mats.size(); i++)
+            if (auto [it, added] = out.emplace(key_of(m.mats[i].name), (int)i); !added && !m.mats[(size_t)it->second].known) it->second = (int)i;
+    };
+    from_glb(g, part.rules);
+    std::set<std::string> own;   // the car's (or the game's common) ones, not made in Blender
+    const std::string close_up = join(dir, g_mv.id + ".glb");
+    if (g_mv.kind == Model3D::CAR && !part.driver && close_up != part.glb && parent(part.glb) == parent(pack_path("CARS/" + g_mv.id + "/model/x")) &&
+        exists(close_up)) {
+        Glb c;
+        std::string err;
+        if (read_glb(close_up, c, err)) from_glb(c, {});
+        g_mv.watched.push_back(close_up);
+    }
+    for (const auto& [key, i] : out) own.insert(key);
+    for (const std::string& name : used) {
+        const std::string key = key_of(name);
+        if (name == "(null)") continue;
+        auto it = out.find(key);
+        if (it != out.end() && m.mats[(size_t)it->second].known) continue;
+        const MtlMat* mm = mtl.count(key) ? mtl[key] : nullptr;
+        Mat mt;
+        if (it != out.end()) mt = m.mats[(size_t)it->second];   // (the car's, its picture not known: the Toro Rosso's driverswap)
+        mt.name = name;
+        mt.hidden |= key.find("shadow") != std::string::npos;
+        mt.base = mm ? picture(mm->base) : nullptr;
+        if (mm && !mt.base && !mm->missing.empty()) mt.base = picture(common_picture(dir, stem(mm->missing) + ".png"));   // (a path on another PC)
+        if (mt.base) {
+            // see-through as Build makes it: by the picture's alpha (sg.py ALPHA_OPAQUE). Without a map_d an exported
+            // picture's alpha is its shine
+            const bool exported = mm->base.empty() || mm->base.find("_textures/") != std::string::npos || mm->base.find("_textures\\") != std::string::npos;
+            mt.blend |= mt.base->low < (mm->alpha ? 255 : exported ? 0 : 200);
+            if (exported) own.insert(key);
+        } else if (mm && mm->d < 1) {
+            mt.colour = colour_of(mm->kd, mm->d);
+            mt.blend = true;
+        } else if (game_look(mt, name, dir, picture)) {
+            own.insert(key);
+        } else {
+            if (mm) mt.colour = colour_of(mm->kd, 1);
+            else if (damage) mt.colour = 0xff1a1a1a;   // (the damage's own: the broken inside)
+            else if (it == out.end()) continue;        // unknown: drawn as the rest of the part
+        }
+        if (it != out.end()) {
+            m.mats[(size_t)it->second] = std::move(mt);
+        } else {
+            m.mats.push_back(std::move(mt));
+            out[key] = (int)m.mats.size() - 1;
+        }
+    }
+    for (const auto& [key, i] : out) m.mats[(size_t)i].turned = own.count(key) && !(mtl.count(key) && mtl[key]->upright);
+    return out;
+}
+
 void load_model() {
     View& v = g_mv;
     v.model = Model{};
@@ -688,56 +849,24 @@ void load_model() {
                 v.error = pack_rel(part.glb) + ": " + err;
                 continue;
             }
-            glb_materials(g, part.rules, v.model, cache);
             v.watched.push_back(part.glb);
-        } else {
-            v.model.mats.push_back(Mat{});
         }
         if (file == part.obj) {
-            // the OBJ's own materials (its .mtl) that the glTF lacks: made in Blender, with their pictures; a material
-            // the glTF has without a picture (the Toro Rosso's driverswap) takes the one the .mtl gives it
-            auto picture = [&](const std::string& path) -> std::shared_ptr<Tex> {
-                if (path.empty()) return nullptr;
-                auto it = cache.find(path);
-                return it != cache.end() ? it->second : (cache[path] = tex_file(path));
-            };
-            std::map<std::string, int> have;
-            for (int i = base; i < (int)v.model.mats.size(); i++) have.emplace(key_of(v.model.mats[i].name), i);
-            for (const MtlMat& mm : mtl_materials(part.obj)) {
-                if (auto h = have.find(key_of(mm.name)); h != have.end()) {
-                    Mat& gm = v.model.mats[h->second];
-                    if (!gm.base) gm.base = picture(mm.base);
-                    continue;
-                }
+            std::string text;
+            read_file(part.obj, text);
+            const std::map<std::string, int> mats = obj_materials(part, g, obj_used(text), v.level == DAMAGE && pi == 0, cache);
+            obj_meshes(text, part.rules, v.model, mats, [&](const std::string& object) {
                 Mat mt;
-                mt.name = mm.name;
-                mt.base = picture(mm.base);
-                uint32_t c = (uint32_t)std::clamp(mm.d * 255.0f, 0.0f, 255.0f) << 24;
-                for (int k = 0; k < 3; k++) c |= (uint32_t)std::clamp(mm.kd[k] * 255.0f, 0.0f, 255.0f) << (8 * k);
-                mt.colour = c;
-                mt.blend = mm.d < 1;
+                mt.name = object;
+                mt.colour = 0xff232323;
+                game_look(mt, object, parent(part.obj), [&](const std::string& p) { return tex_file(p); });
                 v.model.mats.push_back(std::move(mt));
-            }
-        }
-        if (v.level == DAMAGE && pi == 0) {
-            // the broken inside is in two of the game's own materials, which the file does not describe: the crashed
-            // carbon (its picture's average colour) and the common parts' picture, when the pack has it
-            const std::string common = join(parent(part.glb), v.id + "_textures/common/common06_ca.png");
-            for (const auto& [name, colour, picture] : {std::tuple{"crashed", 0xff1a1a1au, std::string()}, std::tuple{"common", 0xff575d73u, common}}) {
-                int at = base;
-                while (at < (int)v.model.mats.size() && key_of(v.model.mats[at].name) != name) at++;
-                if (at == (int)v.model.mats.size()) v.model.mats.push_back(Mat{}), v.model.mats[at].name = name;
-                Mat& mt = v.model.mats[at];
-                if (mt.base) continue;
-                mt.colour = colour;
-                if (!picture.empty() && exists(picture)) mt.base = cache[picture] = tex_file(picture);
-            }
-        }
-        const int count = (int)v.model.mats.size() - base;
-        if (file == part.obj) {
-            obj_meshes(part.obj, part.rules, v.model, base, count);
+                return (int)v.model.mats.size() - 1;
+            });
+            for (const std::string& f : mtl_files(part.obj)) v.watched.push_back(f);
             if (exists(part.glb)) v.note = "Showing the edited OBJ (newer than the glTF: Build imports it), with the glTF's materials and its own .mtl ones";
         } else {
+            glb_materials(g, part.rules, v.model, cache);
             glb_meshes(g, part.rules, v.model, base);
         }
         if (!part.obj.empty()) v.watched.push_back(part.obj);
@@ -755,7 +884,9 @@ void load_model() {
     place_driver();
     place_pieces();
     v.stamps.clear();
-    for (const std::string& f : v.watched) v.stamps.push_back(mtime(f));
+    std::sort(v.watched.begin(), v.watched.end());
+    v.watched.erase(std::unique(v.watched.begin(), v.watched.end()), v.watched.end());
+    for (const std::string& f : v.watched) unsee(f), v.stamps.push_back(seen(f));
     v.loaded = true;
     v.dirty = true;
     v.fine = false;
@@ -827,6 +958,21 @@ Pool& pool() {
     return p;
 }
 
+void tex_files(const std::vector<std::string>& paths) {
+    std::vector<std::pair<std::string, int64_t>> todo;
+    for (const std::string& p : paths) {
+        const int64_t t = p.empty() ? 0 : mtime(p);
+        const auto it = g_texs.find(p);
+        if (!t || (it != g_texs.end() && it->second.first == t && it->second.second)) continue;
+        if (std::find(todo.begin(), todo.end(), std::pair{p, t}) == todo.end()) todo.push_back({p, t});
+    }
+    std::vector<std::shared_ptr<Tex>> done(todo.size());
+    pool().run((int)todo.size(), [&](int i) {
+        if (auto px = images::read(todo[(size_t)i].first)) done[(size_t)i] = make_tex(*px);
+    });
+    for (size_t i = 0; i < todo.size(); i++) g_texs[todo[i].first] = {todo[i].second, done[i]};
+}
+
 inline int ifloor(float v) {
     const int i = (int)v;
     return i - (v < (float)i);
@@ -896,7 +1042,7 @@ struct Lin {
 };
 
 // the textures and light of pixels xa..xb of row y; z: the depths there, for see-through triangles (mixed over col)
-void fill(const Model& m, const std::vector<SV>& sv, const Setup& t, int y, int xa, int xb, uint32_t* col, float* uv, const float* z) {
+void fill(const Model& m, const std::vector<SV>& sv, const Setup& t, int y, int xa, int xb, uint32_t* col, float* uv, float* z) {
     const Mat& mt = m.mats[(size_t)t.mat];
     const SV &A = sv[t.a], &B = sv[t.b], &C = sv[t.c];
     const Vtx &va = m.v[t.a], &vb = m.v[t.b], &vc = m.v[t.c];
@@ -921,11 +1067,12 @@ void fill(const Model& m, const std::vector<SV>& sv, const Setup& t, int y, int 
             const uint32_t d = sample(*decal, u1.at(i) * k, v1.at(i) * k);
             texel = (texel & 0xff000000u) | (mix(texel, d, (int)(d >> 24)) & 0xffffffu);
         }
-        if (mt.fade) texel = (texel & 0xffffffu) | (uint32_t)mt.fade << 24;
+        if (mt.fade) texel = (texel & 0xffffffu) | (mt.blend ? (texel >> 24) * mt.fade / 255 : (uint32_t)mt.fade) << 24;
         const uint32_t lit = shade(texel, light.at(i) * k);
         if (z) {
             const int al = (int)(lit >> 24);
             if (al >= 8) col[x] = mix(col[x], lit, al);
+            if (al >= 250) z[x] = dk.at(i);   // (solid there: hides what is behind, whatever the order)
         } else {
             col[x] = lit | 0xff000000u;
             if (uv) uv[2 * x] = u0.at(i) * k, uv[2 * x + 1] = v0.at(i) * k;
@@ -1508,7 +1655,7 @@ void model_viewer() {
     if (SDL_GetTicks() - v.checked > 1000) {
         v.checked = SDL_GetTicks();
         bool changed = false;
-        for (size_t i = 0; i < v.watched.size(); i++) changed |= mtime(v.watched[i]) != v.stamps[i];
+        for (size_t i = 0; i < v.watched.size(); i++) changed |= seen(v.watched[i]) != v.stamps[i];
         for (const Part& p : v.parts) changed |= p.missing && !newest(p).empty();   // (exported meanwhile)
         if (changed) {
             for (const std::string& f : v.watched) images::forget(f);

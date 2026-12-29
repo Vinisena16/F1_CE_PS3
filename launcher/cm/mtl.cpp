@@ -78,29 +78,37 @@ struct Cached {
 };
 std::map<std::string, Cached> g_cache;
 
-std::vector<std::string> mtllibs(const std::string& obj, std::string* text_out) {
+std::vector<std::string> mtllibs(const std::string& obj) {
     std::vector<std::string> libs;
-    std::string text;
-    if (!read_file(obj, text)) return libs;
-    std::istringstream is(text);
-    for (std::string line; std::getline(is, line);) {
+    std::ifstream f(P(obj), std::ios::binary);
+    for (std::string line; std::getline(f, line);) {
         if (line.rfind("mtllib ", 0) == 0) libs.push_back(join(parent(obj), trim_s(line.substr(7))));
         else if (line.rfind("v ", 0) == 0) break;   // (mtllib comes first)
     }
-    if (text_out) *text_out = std::move(text);
     return libs;
 }
 }  // namespace
 
-std::vector<MtlMat> mtl_materials(const std::string& obj_path) {
-    if (!exists(obj_path)) return {};
+std::string plain_name(const std::string& n) {
+    const size_t k = n.size();
+    const bool numbered = k > 4 && n[k - 4] == '.' && isdigit((unsigned char)n[k - 3]) && isdigit((unsigned char)n[k - 2]) && isdigit((unsigned char)n[k - 1]);
+    return numbered ? n.substr(0, k - 4) : n;
+}
+
+const std::vector<std::string>& mtl_files(const std::string& obj_path) {
+    mtl_materials(obj_path);
+    return g_cache[obj_path].files;
+}
+
+const std::vector<MtlMat>& mtl_materials(const std::string& obj_path) {
     Cached& c = g_cache[obj_path];
     bool fresh = !c.files.empty();
-    for (size_t i = 0; fresh && i < c.files.size(); i++) fresh = mtime(c.files[i]) == c.stamps[i];
+    for (size_t i = 0; fresh && i < c.files.size(); i++) fresh = seen(c.files[i]) == c.stamps[i];
     if (fresh) return c.mats;
     c = Cached{};
     c.files.push_back(obj_path);
-    for (const std::string& lib : mtllibs(obj_path, nullptr)) {
+    std::vector<std::string> awaited;   // where a picture that was not found is looked for first
+    for (const std::string& lib : mtllibs(obj_path)) {
         c.files.push_back(lib);
         std::string text;
         if (!read_file(lib, text)) continue;
@@ -123,11 +131,9 @@ std::vector<MtlMat> mtl_materials(const std::string& obj_path) {
             const std::string key = line.substr(0, sp), rest = sp == std::string::npos ? "" : trim_s(line.substr(sp));
             if (key == "newmtl") {
                 finish();
-                std::string n = rest;
-                if (n.size() > 4 && n[n.size() - 4] == '.' && isdigit((unsigned char)n.back())) n = n.substr(0, n.size() - 4);
                 c.mats.push_back(MtlMat{});
                 cur = &c.mats.back();
-                cur->name = n;
+                cur->name = plain_name(rest);
             } else if (!cur) {
                 continue;
             } else if (key == "Kd") {
@@ -138,8 +144,16 @@ std::vector<MtlMat> mtl_materials(const std::string& obj_path) {
                 cur->ks = (k[0] + k[1] + k[2]) / 3;
             } else if (key == "d") {
                 cur->d = (float)atof(rest.c_str());
+                cur->alpha |= cur->d < 1;
+            } else if (key == "map_d") {
+                cur->alpha = true;
             } else if (key == "map_Kd") {
                 cur->base = mtl_image(dir, rest);
+                cur->upright = !cur->base.empty() && (rest.size() < 4 || lower(rest).compare(rest.size() - 4, 4, ".dds") != 0);
+                if (cur->base.empty() && !rest.empty()) {
+                    cur->missing = file_name(rest);
+                    for (const std::string& d : {dir, join(parent(dir), "livery")}) awaited.push_back(join(d, stem(rest) + ".png"));
+                }
             } else if (key == "map_Ks") {
                 ks_map = rest;
             }
@@ -149,7 +163,8 @@ std::vector<MtlMat> mtl_materials(const std::string& obj_path) {
     for (const MtlMat& m : c.mats)
         for (const std::string& f : {m.base, m.spec, m.spec_new})
             if (!f.empty()) c.files.push_back(f);
-    for (const std::string& f : c.files) c.stamps.push_back(mtime(f));
+    c.files.insert(c.files.end(), awaited.begin(), awaited.end());
+    for (const std::string& f : c.files) unsee(f), c.stamps.push_back(seen(f));
     return c.mats;
 }
 }  // namespace cm

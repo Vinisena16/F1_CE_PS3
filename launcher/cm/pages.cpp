@@ -478,9 +478,9 @@ void team_cards(const Json& t) {
     card({"Sponsor decals", role(roles, "decals"), has("decals") ? "no specular map of its own: shines as the paint under it" : "one-layer livery: no decal sheet"});
     auto spec = [&](const char* title, const std::string& key) {
         const std::string mask = role(roles, key + "_mask");
-        if (!mask.empty() && exists(mask) && !has(key))
+        if (!mask.empty() && seen(mask) && !has(key))
             card({title, mask, "white = reflective (as the original car), black = matte; once edited, Build gives the livery this reflection map"});
-        else if (!mask.empty() && exists(mask))
+        else if (!mask.empty() && seen(mask))
             card({title, mask, "white = reflective; Build puts it into the alpha of " + file_name(roles.str(key))});
         else if (has(key))
             card({title, role(roles, key), has(key + "_mask") ? "reflection mask in the alpha channel" : "specular intensity (greyscale)"});

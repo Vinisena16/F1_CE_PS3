@@ -28,6 +28,8 @@ void init(SDL_Renderer* r, unsigned wake_event);
 const Image& get(const std::string& path, bool full = false);
 // the decoded pixels, read now (cached until the file changes); nullptr when it cannot be read
 std::shared_ptr<const Pixels> pixels(const std::string& path, std::string* err = nullptr);
+// the same, not kept (any thread); nullptr when it cannot be read
+std::shared_ptr<const Pixels> read(const std::string& path);
 // a texture made from pixels (the caller destroys it)
 SDL_Texture* texture(const Pixels& p);
 void forget(const std::string& path);   // reload on the next get (a file just written)

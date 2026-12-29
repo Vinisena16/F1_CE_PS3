@@ -338,6 +338,7 @@ bool write_file(const std::string& path, const std::string& data) {
         if (!f) return false;
     }
     std::filesystem::rename(tmp, p, ec);
+    unsee(path);
     if (ec) {
         std::filesystem::remove(tmp, ec);
         return false;

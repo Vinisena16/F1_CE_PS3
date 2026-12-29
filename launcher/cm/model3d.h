@@ -14,12 +14,17 @@ struct SDL_Texture;
 namespace cm {
 namespace m3d {
 struct Level { int w, h; std::vector<uint32_t> px; };   // RGBA (R in the low byte)
-struct Tex { std::vector<Level> levels; };
+struct Tex {
+    std::vector<Level> levels;
+    uint8_t low = 255;   // the lowest alpha in the picture
+};
 struct Mat {
     std::string name;
     std::shared_ptr<Tex> base, decal;
     uint32_t colour = 0xffb4b4b4;
     bool blend = false, hidden = false;
+    bool turned = false;  // an OBJ's faces of it have the game's UVs, for its upside-down pictures
+    bool known = false;   // its file (or its name) says how it looks
     uint8_t fade = 0;   // not 0: drawn see-through with this alpha (the car around the driver)
 };
 struct Vtx { float p[3], n[3], uv0[2], uv1[2]; };

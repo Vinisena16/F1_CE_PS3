@@ -1241,6 +1241,21 @@ void test_mouse() {
     else if (step == 16) io.AddMouseButtonEvent(btn, false);
 }
 
+// F1CE_CM_FRAMES=<file> (tests): the work of a frame (ms, all of it but the wait for the screen), the last 20
+void frame_time(Uint64 t0) {
+    static const char* out = SDL_getenv("F1CE_CM_FRAMES");
+    static std::vector<double> ms;
+    if (!out) return;
+    SDL_FlushRenderer(g_renderer);
+    ms.push_back((SDL_GetTicksNS() - t0) / 1e6);
+    if (ms.size() % 20) return;
+    std::vector<double> l(ms.end() - 20, ms.end());
+    std::sort(l.begin(), l.end());
+    char t[96];
+    snprintf(t, sizeof(t), "frames %zu: median %.2f ms, max %.2f ms\n", ms.size(), l[10], l.back());
+    write_file(out, t);
+}
+
 // F1CE_CM_SHOT: the window as a PNG once everything is in, then quit
 void maybe_shot() {
     static const char* shot = SDL_getenv("F1CE_CM_SHOT");
@@ -1413,6 +1428,7 @@ int run(int argc, char** argv) {
             }
         }
         if (g_quit) break;
+        const Uint64 t0 = SDL_GetTicksNS();
         backend::poll();
         images::frame();
         {
@@ -1444,6 +1460,7 @@ int run(int argc, char** argv) {
         SDL_SetRenderDrawColorFloat(g_renderer, bg.x, bg.y, bg.z, 1);
         SDL_RenderClear(g_renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), g_renderer);
+        frame_time(t0);
         maybe_shot();
         SDL_RenderPresent(g_renderer);
         if (!shown) {
