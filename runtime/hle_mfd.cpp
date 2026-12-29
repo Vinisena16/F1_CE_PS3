@@ -1449,6 +1449,22 @@ void hle_tyre_rule_observe_human(u32 phys, float orig_hi) {
     }
 }
 
+// Assign/query the 2007+ dry starting compound for AI car `slot` after AssignAIPitStrategies
+// (65% Soft / 35% Hard for 2/3-stoppers; 35% Soft / 65% Hard for 1-stoppers) and sync g_rule.
+u32 hle_tyre_rule_grid_compound(u32 tl, u32 slot, u8 total_stops) {
+    if (slot >= 22) return 0u;
+    if (tl && tl != g_rule.track_logic) reset_tyre_rule(tl);
+    if (total_stops > 0) g_rule.pit_stops_active = true;
+    const u32 h = (slot * 2654435761u) ^ g_rule.race_seed;
+    const u32 pct = h % 100u;
+    const u32 soft_chance = (total_stops >= 2) ? 65u : 35u;
+    const u32 comp = (pct < soft_chance) ? 1u : 0u;
+    g_rule.ai_cur_comp[slot] = (u8)comp;
+    g_rule.ai_used_soft[slot] = (comp == 1u);
+    g_rule.ai_used_hard[slot] = (comp == 0u);
+    return comp;
+}
+
 // 0x10D3E8(carPhys, tyre_type, dry_compound, skip_if_unchanged):
 // Native tyre mount routine called at session/grid start and on pit stops by both sub_00121870 (auto pit stop,
 // lr=0x121A34) and sub_005F833C (interactive pit stop, lr=0x5F84DC).
@@ -1512,7 +1528,14 @@ bool tyre_mount_hook(PPUContext& c) {
         }
     }
 
-    // 2) 2007+ Two-Compound Rule: AI dry Soft/Hard assignment (grid start & pit stops) + human compound tracking
+    // 2) 2007+ Two-Compound Rule: AI dry Soft in Qualifying/Practice + Soft/Hard split on race grid & pits
+    if (rule_on && !is_race_session_mfd(car) && !human && tyre_type == 0) {
+        if (dry_comp != 1u) {
+            c.r[5] = 1u;
+            c.r[6] = 0;
+            modified = true;
+        }
+    }
     if (rule_on && is_race_session_mfd(car)) {
         const u8 total_stops = mem::readable(car + 0x9F, 1) ? ld8(car + 0x9F) : 0;
         if (total_stops > 0 || is_pit) g_rule.pit_stops_active = true;
