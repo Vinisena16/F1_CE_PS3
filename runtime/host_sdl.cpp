@@ -498,7 +498,7 @@ PadState pad_state() {
         }
     for (auto& e : script())
         if ((e.word == 1 || e.word == 2) && now >= e.t && now < e.t + e.dur) {   // (words 3/4: key events)
-            if (e.word == 1) p.digital1 |= e.bit;
+            if (e.word == 1) p.digital1 |= e.bit, p.gp_dpad |= (u8)(e.bit & 0xF0);   // (as the gamepad's D-pad)
             else p.digital2 |= e.bit;
             // full pressure too: the game reads analog values (the throttle is the pressure of cross)
             static const struct { int word; u16 bit; int idx; } press[] = {

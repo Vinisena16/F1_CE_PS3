@@ -44,6 +44,7 @@
 #include "mods.h"
 #include "reliability_2006.h"
 #include "hle_career_suspend.h"
+#include "pit_state.h"
 
 // (weak: f1ce_online is translated from ONLINE.BIN without these EBOOT-only functions or hooks)
 __attribute__((weak)) void sub_0012E6D4(PPUContext& __restrict c);
@@ -177,10 +178,10 @@ float expected_segment_time(float p0, float p1) {
 // Up to 0.9 this code took 0 for the track and 3 for a stop in the box: no Drive-Through could be served, and after a
 // pit visit the deadline was never checked again. The box itself is the pit phase (car +0x68, bits 23-25): 4 = the car
 // stands in its box (set by 0x151640, with the time in +0x84), 7 = released.
-u32 pit_zone(u32 car) { return ld32(car + 0x68) >> 28; }
-u32 pit_phase(u32 car) { return (ld32(car + 0x68) >> 23) & 7u; }
-bool on_track(u32 zone) { return zone == 0 || zone > 5; }
-bool in_lane(u32 zone) { return zone == 1 || zone == 2; }
+u32 pit_zone(u32 car) { return pit::zone_of(ld32(car + 0x68)); }
+u32 pit_phase(u32 car) { return pit::phase_of(ld32(car + 0x68)); }
+using pit::in_lane;
+using pit::on_track;
 
 int penalty_test_mode();
 

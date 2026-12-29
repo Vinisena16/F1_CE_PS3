@@ -30,6 +30,7 @@
 #include "kernel.h"
 #include "overlay.h"
 #include "hle_career_suspend.h"
+#include "pit_state.h"
 
 // (weak: f1ce_online is translated from ONLINE.BIN without these EBOOT-only functions)
 __attribute__((weak)) void sub_0010D3E8(PPUContext& __restrict c);
@@ -993,15 +994,17 @@ void mfd_pad_filter(host::PadState& s) {
 
     const u32 c104 = mem::readable(car + 0x68, 4) ? ld32(car + 0x68) : 0;
     const u32 f0 = mem::readable(car + 0xF0, 4) ? ld32(car + 0xF0) : 0;
-    const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
+    const u32 pit_zone = pit::zone_of(c104);
+    const bool on_track = pit::on_track(pit_zone);
+    const bool in_box = pit::stopped_in_box(pit::phase_of(c104));
     const bool finished_or_dnf = ((c104 & 0x0C000000u) != 0) || ((f0 & 0x8000u) != 0);
 
-    // Manual front-wing repair (Option A): once the player is committed inside the pit lane (pit_state == 2)
+    // Manual front-wing repair (Option A): once the player is committed inside the pit lane (first part)
     // with WING: REPAIR armed and the front wing still attached, mark parts 4 & 6 detached in phys+2432 / dmg
     // so the game's native pit-crew nosecone replacement (animation + extra stop time) triggers automatically.
     // Safety net: if the car exits the pit lane without stopping (e.g. drive-through penalty), restore them.
     if (phys && !finished_or_dnf && !is_replaying() && mem::readable(phys + 2432, 4)) {
-        if (pit_state == 2 && g_mfd.next_wing_repair && !g_mfd.wing_detached_for_pit) {
+        if (pit_zone == pit::kLaneStart && g_mfd.next_wing_repair && !g_mfd.wing_detached_for_pit) {
             const u32 mask = ld32(phys + 2432);
             if ((mask & 0x50u) == 0x50u) {
                 st32(phys + 2432, mask & ~0x50u);
@@ -1014,7 +1017,7 @@ void mfd_pad_filter(host::PadState& s) {
                 LOG_I("mfd: armed native nosecone swap in pit lane (phys+2432 0x%X->0x%X)",
                       mask, mask & ~0x50u);
             }
-        } else if (g_mfd.wing_detached_for_pit && (pit_state == 5 || pit_state == 0)) {
+        } else if (g_mfd.wing_detached_for_pit && (pit::leaving(pit_zone) || on_track)) {
             if (g_mfd.next_wing_repair) {
                 const u32 mask = ld32(phys + 2432);
                 st32(phys + 2432, mask | 0x50u);
@@ -1034,13 +1037,13 @@ void mfd_pad_filter(host::PadState& s) {
     if (phys && mem::readable(phys + 4220, 4)) {
         const float cur_fuel = ldf(phys + 2408);
         const float cap_fuel = ldf(phys + 4220);
-        if (g_mfd.interactive_fuel_active && (pit_state == 5 || pit_state == 0)) {
+        if (g_mfd.interactive_fuel_active && (pit::leaving(pit_zone) || on_track)) {
             LOG_I("mfd: interactive pit fuel finalized -> %.2f / %.2f kg (target %dL)",
                   cur_fuel, cap_fuel, g_mfd.next_fuel_laps);
             g_mfd.interactive_fuel_active = false;
             g_mfd.fuel_ref_kg = 0.0f;
         }
-        if (pit_state == 0 && !finished_or_dnf && std::isfinite(cur_fuel) && cur_fuel > 0.0f &&
+        if (on_track && !finished_or_dnf && std::isfinite(cur_fuel) && cur_fuel > 0.0f &&
             mem::readable(phys + 4032, 4)) {
             const float odo = ldf(phys + 4032);
             if (std::isfinite(odo) && odo >= 0.0f) {
@@ -1056,6 +1059,9 @@ void mfd_pad_filter(host::PadState& s) {
                     const float burn_per_m = (g_mfd.fuel_ref_kg - cur_fuel) / (odo - g_mfd.fuel_ref_odo);
                     const float per_lap = burn_per_m * (float)track_len;
                     if (std::isfinite(per_lap) && per_lap > 0.3f && per_lap < 25.0f) {
+                        if (g_mfd.fuel_kg_per_lap <= 0.0f)
+                            LOG_I("mfd: fuel use measured: %.2f kg per lap (estimate was %.2f)", per_lap,
+                                  estimate_fuel_kg_per_lap(phys));
                         g_mfd.fuel_kg_per_lap = per_lap;
                     }
                 }
@@ -1073,43 +1079,12 @@ void mfd_pad_filter(host::PadState& s) {
             if (wear_on || has_stops) g_rule.pit_stops_active = true;
         }
         if (g_rule.pit_stops_active && !g_rule.wet_waived) {
-            // Observe the player's live mounted tyre directly from physics wear-rate (phys + 0x37C:
-            // Hard ~0.070, Soft ~0.085, Inter ~0.35, Wet ~0.7875), which is always populated on track
-            // even when starting tyres were set in garage/quali without going through 0x10D3E8.
-            if (pit_state == 0 && !finished_or_dnf && phys && mem::readable(phys + 0x37C, 4)) {
-                const float orig_hi = ldf(phys + 0x37C);
-                if (std::isfinite(orig_hi) && orig_hi > 0.001f) {
-                    if (orig_hi >= 0.20f) {
-                        g_rule.wet_waived = true;
-                        LOG_I("tyre_rule: detected player on-track WET/INTER (hi=%.3f) -> dry two-compound rule waived",
-                              orig_hi);
-                    } else {
-                        const bool is_soft = (orig_hi >= 0.080f);
-                        bool changed = false;
-                        if (is_soft && !g_rule.human_used_soft) {
-                            g_rule.human_used_soft = true;
-                            changed = true;
-                        } else if (!is_soft && !g_rule.human_used_hard) {
-                            g_rule.human_used_hard = true;
-                            changed = true;
-                        }
-                        if (changed) {
-                            LOG_I("tyre_rule: detected player on-track %s (hi=%.3f, used S=%d H=%d)",
-                                  is_soft ? "SOFT" : "HARD", orig_hi,
-                                  g_rule.human_used_soft ? 1 : 0, g_rule.human_used_hard ? 1 : 0);
-                            if (g_rule.human_used_soft && g_rule.human_used_hard && !g_rule.satisfied_toast) {
-                                g_rule.satisfied_toast = true;
-                                push_rule_banner(overlay::PenaltySeverity::Info, "2007 TYRE RULE SATISFIED",
-                                                 "Both Soft & Hard compounds used", 4500);
-                            }
-                        }
-                    }
-                }
-            }
-            if (!g_rule.wet_waived && track_wetness_mfd() >= 0.25f) {
+            // (the mounted compound is observed per physics tick: hle_tyre_rule_observe_human. Not here: this also runs
+            // while the race loads, when the car still has a default tyre, and would count that one as used)
+            if (track_wetness_mfd() >= 0.25f) {
                 g_rule.wet_waived = true;
                 LOG_I("tyre_rule: track wetness >= 25%% -> mandatory dry two-compound rule waived");
-            } else if (!g_rule.wet_waived) {
+            } else {
                 const char* need = missing_compound_label();
                 const u32 total_laps = race_total_laps_mfd();
                 const int cur_lap = mem::readable(car + 0x5C, 2) ? (int)(s16)ld16(car + 0x5C) : 0;
@@ -1140,9 +1115,9 @@ void mfd_pad_filter(host::PadState& s) {
     const u64 ctl_us = g_ctl_last_us.load();
     const bool ctl_recent = (ctl_us != 0) && (now - ctl_us < 75000ull);
     const bool player_has_car = g_ctl_driving.load() ||
-                                (g_driven_in_session.load() && (pit_state == 1 || pit_state == 2));
+                                (g_driven_in_session.load() && !on_track);   // the game may steer in the pits
     const bool active_driving = ctl_recent && player_has_car && ticking && !finished_or_dnf && !is_replaying() &&
-                                (pit_state != 3 && pit_state != 4) &&
+                                !in_box &&
                                 (now >= g_mfd.pause_guard_until_us) &&
                                 !overlay::input_captured();
 

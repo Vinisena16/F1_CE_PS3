@@ -7,6 +7,7 @@
 #include "kernel.h"
 #include "mods.h"
 #include "photo.h"
+#include "pit_state.h"
 #include "rsx.h"
 
 #include <SDL3/SDL.h>
@@ -1577,9 +1578,8 @@ void sample_timing_tower(u64 now) {
             cs.prog = std::isfinite(prog_raw) ? std::clamp(prog_raw, 0.0f, 0.9999f) : 0.0f;
             cs.total_p = (double)cs.lap + (double)cs.prog;
             const u32 c104 = ld32(car + 0x68);
-            const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
             cs.is_dnf = (c104 & 0x08000000u) != 0;
-            cs.is_in_pit = (pit_state >= 1u && pit_state <= 5u);
+            cs.is_in_pit = !pit::on_track(pit::zone_of(c104));
             cs.stops_done = ld8(car + 0x8D);
             cs.best_ticks = (s16)ld16(car + 0xC8);
             cs.is_human = (ld32(car + 0x64) & 2u) != 0;
