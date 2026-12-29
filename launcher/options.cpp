@@ -266,6 +266,61 @@ std::vector<Option> make_options() {
                         {"110% (+10% faster)", "1.10"}}, 10,
                        "Fine-tunes AI cornering speed and simulated practice/qualifying times by a fixed percentage on "
                        "top of Original, Balanced, or Fast AI pace. 100% leaves the selected pace mode unchanged."));
+    {
+        Option o = choice(AI, "AI qualifying pace", "F1CE_AI_QUALI_SCALE",
+                          {{"90% (-10% slower)", "0.90"},
+                           {"92% (-8%)", "0.92"},
+                           {"94% (-6%)", "0.94"},
+                           {"96% (-4%)", "0.96"},
+                           {"98% (-2%)", "0.98"},
+                           {"99% (-1%)", "0.99"},
+                           {"100% (Default)", nullptr},
+                           {"101% (+1%)", "1.01"},
+                           {"102% (+2%)", "1.02"},
+                           {"103% (+3%)", "1.03"},
+                           {"104% (+4%)", "1.04"},
+                           {"105% (+5%)", "1.05"},
+                           {"106% (+6%)", "1.06"},
+                           {"108% (+8%)", "1.08"},
+                           {"110% (+10% faster)", "1.10"}}, 6,
+                          "Separate AI pace multiplier applied only in Practice and Qualifying (both live on-track cars "
+                          "and fast-forwarded simulated times), leaving Race pace untouched.");
+        o.experimental = true;
+        v.push_back(o);
+    }
+    {
+        Option o = choice(AI, "AI race pace", "F1CE_AI_RACE_SCALE",
+                          {{"90% (-10% slower)", "0.90"},
+                           {"92% (-8%)", "0.92"},
+                           {"94% (-6%)", "0.94"},
+                           {"95% (-5%)", "0.95"},
+                           {"96% (-4%)", "0.96"},
+                           {"97% (-3%)", "0.97"},
+                           {"98% (-2%)", "0.98"},
+                           {"99% (-1%)", "0.99"},
+                           {"100% (Default)", nullptr},
+                           {"101% (+1%)", "1.01"},
+                           {"102% (+2%)", "1.02"},
+                           {"104% (+4%)", "1.04"},
+                           {"106% (+6%)", "1.06"},
+                           {"108% (+8%)", "1.08"},
+                           {"110% (+10% faster)", "1.10"}}, 8,
+                          "Separate AI pace multiplier applied only during Races, leaving Qualifying and Practice "
+                          "untouched.");
+        o.experimental = true;
+        v.push_back(o);
+    }
+    {
+        Option o = choice(AI, "AI fuel weight effect", "F1CE_AI_FUEL_PACE",
+                          {{"Off (original)", nullptr},
+                           {"Mild (~1.5-2s full tank)", "mild"},
+                           {"Realistic (~2.5-3.5s full tank)", "realistic"},
+                           {"Strong (~4.0-5.0s full tank)", "strong"}}, 0,
+                          "Makes AI cars realistically slower on heavy fuel at the race start and right after "
+                          "refuelling, smoothly regaining pace as their fuel tank empties through each stint.");
+        o.experimental = true;
+        v.push_back(o);
+    }
     v.push_back(choice(AI, "AI wet pace", "F1CE_AI_WET_DROP",
                        {{"Original (PS3, -17%)", nullptr},
                         {"Realistic (-20%)", "0.20"},
