@@ -1465,6 +1465,21 @@ u32 hle_tyre_rule_grid_compound(u32 tl, u32 slot, u8 total_stops) {
     return comp;
 }
 
+// Is this mount part of a weekend's practice or qualifying? The race flags cannot tell: they are set only after the
+// grid tyres are on, and never in a race without pit stops (0xC81D0 = 0: tyre wear off, or a short realistic one).
+// Tyres go on at the world load of every mode (0xD3C20, no session yet) and again at the start of each session of a
+// weekend (0xC3054, called only by the weekend manager; its +0x1D80 = session 0..5, 5 = the race).
+bool weekend_practice_mount(u32 lr, u32 tl) {
+    static u32 practice_tl = 0;   // the track logic of the running practice / qualifying, for its pit stops too
+    if (lr == 0xD3D78u) {
+        practice_tl = 0;
+    } else if (lr >= 0xC3144u && lr <= 0xC3320u) {
+        const u32 mgr = mem::readable(kPlayerMgrPtr, 4) ? ld32(kPlayerMgrPtr) : 0;
+        practice_tl = mgr && mem::readable(mgr + 0x1D80, 4) && ld32(mgr + 0x1D80) < 5 ? tl : 0;
+    }
+    return tl && practice_tl == tl;
+}
+
 // 0x10D3E8(carPhys, tyre_type, dry_compound, skip_if_unchanged):
 // Native tyre mount routine called at session/grid start and on pit stops by both sub_00121870 (auto pit stop,
 // lr=0x121A34) and sub_005F833C (interactive pit stop, lr=0x5F84DC).
@@ -1493,6 +1508,7 @@ bool tyre_mount_hook(PPUContext& c) {
     u32 tyre_type = (u32)c.r[4];   // 0=Dry, 1=Inter, 2=Wet
     u32 dry_comp = (u32)c.r[5];    // 0=Hard, 1=Soft
     bool modified = false;
+    const bool practice = weekend_practice_mount(lr, tl);
 
     // 1) Human MFD pit-stop override
     NextTyre mfd_chosen = NextTyre::Auto;
@@ -1514,14 +1530,11 @@ bool tyre_mount_hook(PPUContext& c) {
         }
     }
 
-    if (realistic_2006 && !human && tyre_type == 0 && tl &&
-        mem::readable(tl + 2056, 8) && mem::readable(car + 0x9F, 1)) {
-        // 0x121898 rotates out the two highest bits before testing bit 61.
-        const bool race = (ld64(tl + 2056) & (1ull << 61)) != 0;
+    if (realistic_2006 && !human && tyre_type == 0 && tl && mem::readable(car + 0x9F, 1)) {
         const unsigned stops = ld8(car + 0x9F);
-        const u32 compound = !race || stops >= 2 ? 1u : 0u;
+        const u32 compound = practice || stops >= 2 ? 1u : 0u;
         LOG_I("tyre_rule 2006: AI slot %u %s, %u planned stops, %s%s", ld32(car + 0x6C),
-              race ? "race" : "non-race", stops, compound ? "Soft" : "Hard", is_pit ? " (pit)" : "");
+              practice ? "practice/qualifying" : "race", stops, compound ? "Soft" : "Hard", is_pit ? " (pit)" : "");
         if (compound != dry_comp) {
             c.r[5] = compound;  // native 0x10D51C checks the mounted dry compound too
             modified = true;
@@ -1529,14 +1542,13 @@ bool tyre_mount_hook(PPUContext& c) {
     }
 
     // 2) 2007+ Two-Compound Rule: AI dry Soft in Qualifying/Practice + Soft/Hard split on race grid & pits
-    if (rule_on && !is_race_session_mfd(car) && !human && tyre_type == 0) {
+    if (rule_on && practice && !human && tyre_type == 0) {
         if (dry_comp != 1u) {
-            c.r[5] = 1u;
-            c.r[6] = 0;
+            c.r[5] = 1u;   // (r6 stays: a pit stop on the same tyres keeps the native path)
             modified = true;
+            LOG_I("tyre_rule 2007+: AI slot %u practice/qualifying -> Soft", ld32(car + 0x6C));
         }
-    }
-    if (rule_on && is_race_session_mfd(car)) {
+    } else if (rule_on && is_race_session_mfd(car)) {
         const u8 total_stops = mem::readable(car + 0x9F, 1) ? ld8(car + 0x9F) : 0;
         if (total_stops > 0 || is_pit) g_rule.pit_stops_active = true;
 
