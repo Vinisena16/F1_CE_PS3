@@ -355,6 +355,7 @@ bool glb_meshes(const Glb& g, const Rules& rules, Model& m, int mat_base) {
         const std::string p = path.empty() ? node.str("name") : path + "." + node.str("name");
         if (rules.skip && rules.skip(lower(p))) return;
         const M4 w = mul(local_matrix(node), parent_m);
+        const bool mirrored = w[0] * (w[5] * w[10] - w[6] * w[9]) - w[1] * (w[4] * w[10] - w[6] * w[8]) + w[2] * (w[4] * w[9] - w[5] * w[8]) < 0;
         const size_t v0 = m.v.size(), p0 = m.prims.size();
         if (const Json* mi = node.get("mesh"); mi && (int)mi->num() < (int)meshes->a.size())
             for (const Json& pr : meshes->a[(int)mi->num()].get("primitives")->a) {
@@ -382,6 +383,8 @@ bool glb_meshes(const Glb& g, const Rules& rules, Model& m, int mat_base) {
                     for (size_t i = 0; i < nv; i++) prim.idx.push_back((uint32_t)(base + i));
                 }
                 prim.idx.resize(prim.idx.size() / 3 * 3);
+                if (mirrored)   // (glTF: the front of a mirrored node's triangles is the other side)
+                    for (size_t i = 0; i + 2 < prim.idx.size(); i += 3) std::swap(prim.idx[i + 1], prim.idx[i + 2]);
                 m.tris += prim.idx.size() / 3;
                 m.prims.push_back(std::move(prim));
             }
@@ -1015,6 +1018,7 @@ struct Setup {
     uint32_t a, b, c;
     int mat, x0, x1, y0, y1;
     float ax, ay, bx, by, cx, cy;
+    float back;                  // seen from its back: how much further its depth key counts (0: from its front)
     uint8_t base_lv, decal_lv;   // the mip levels
 };
 // the pixels of row y inside the triangle (a hair more, so that no gap opens between neighbours); false: none
@@ -1049,7 +1053,7 @@ void fill(const Model& m, const std::vector<SV>& sv, const Setup& t, int y, int 
     const float dx = (float)xa + 0.5f - t.ax, dy = (float)y + 0.5f - t.ay;
     const float w1 = dx * t.bx + dy * t.by, w2 = dx * t.cx + dy * t.cy;
     auto lin = [&](float a, float b, float c) { return Lin(t, w1, w2, a * A.iz, b * B.iz, c * C.iz); };
-    const Lin iz = lin(1, 1, 1), light = lin(A.light, B.light, C.light), dk(t, w1, w2, A.dz, B.dz, C.dz);
+    const Lin iz = lin(1, 1, 1), light = lin(A.light, B.light, C.light), dk(t, w1, w2, A.dz - t.back, B.dz - t.back, C.dz - t.back);
     const Lin u0 = lin(va.uv0[0], vb.uv0[0], vc.uv0[0]), v0 = lin(va.uv0[1], vb.uv0[1], vc.uv0[1]);
     const Lin u1 = lin(va.uv1[0], vb.uv1[0], vc.uv1[0]), v1 = lin(va.uv1[1], vb.uv1[1], vc.uv1[1]);
     const Level* base = mt.base ? &mt.base->levels[t.base_lv] : nullptr;
@@ -1128,6 +1132,10 @@ void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>
     for (int k = 0; k < 3; k++) L[k] = -f[k] * 0.75f + u[k] * 0.5f - r[k] * 0.35f;
     const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
     for (float& c : L) c /= ll;
+    // sides nearer to each other than this are one sheet: 8 mm of a 5 m car
+    float size2 = 0;
+    for (int k = 0; k < 3; k++) size2 += (m.mx[k] - m.mn[k]) * (m.mx[k] - m.mn[k]);
+    const float thin = 0.0015f * std::sqrt(size2);
     sv.resize(m.v.size());
     const size_t VN = 4096;
     p.run((int)((m.v.size() + VN - 1) / VN), [&](int part) {
@@ -1182,6 +1190,11 @@ void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>
             if (t.x0 > t.x1 || t.y0 > t.y1) continue;
             t.a = ix[0], t.b = ix[1], t.c = ix[2];
             t.mat = mat;
+            // the game does not draw the backs of triangles. Here they show (an open part is not a hole), but behind any
+            // front as good as in the same place: the two sides of a thin sheet, which are one in the low LODs, a wing's
+            // text mirrored through its other side
+            const float dz = std::max({A.dz, B.dz, C.dz});
+            t.back = area > 0 ? std::min(thin * dz * dz, 0.5f * std::min({A.dz, B.dz, C.dz})) : 0.0f;
             const float inv = 1.0f / area;
             t.ax = A.x, t.ay = A.y;
             t.bx = acy * inv, t.by = -acx * inv;
@@ -1233,7 +1246,7 @@ void render(const Model& m, const Camera& v, int W, int H, std::vector<uint32_t>
                 for (int y = std::max(y0, t.y0); y <= std::min(y1, t.y1); y++) {
                     if (!span(t, y, xa, xb)) continue;
                     const float dx = (float)xa + 0.5f - t.ax, dy = (float)y + 0.5f - t.ay;
-                    const Lin d(t, dx * t.bx + dy * t.by, dx * t.cx + dy * t.cy, A.dz, B.dz, C.dz);
+                    const Lin d(t, dx * t.bx + dy * t.by, dx * t.cx + dy * t.cy, A.dz - t.back, B.dz - t.back, C.dz - t.back);
                     float* __restrict z = &depth[(size_t)(y - y0) * W + xa];
                     uint32_t* __restrict id = &front[(size_t)(y - y0) * W + xa];
                     for (int i = 0, e = xb - xa; i <= e; i++) {
