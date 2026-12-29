@@ -71,7 +71,6 @@ constexpr u32 kCarHumanBit          = 2u;
 constexpr u32 kCarStatusFlagsOff    = 0x68u;        // 104
 constexpr u32 kCarDnfBit            = 0x08000000u;
 constexpr u32 kCarFinishedOrDnfMask = 0x0C000000u;
-constexpr u32 kCarPitStateShift     = 28u;
 constexpr u32 kCarSlotOff           = 0x6Cu;
 constexpr u32 kCarStopsDoneOff      = 0x8Du;
 constexpr u32 kCarBestLapOff        = 0xC8u;        // 0xC4 + 4
@@ -2499,6 +2498,7 @@ struct TvClassState {
     bool env_enabled = false;    // true when F1CE_TV_CLASSIFICATION is set (numeric or "manual")
     bool inited = false;
     u32 last_tl = 0;
+    u64 last_call_us = 0;        // of tv_class_on_lap: it does not run while the tower and this graphic are off
     int last_trigger_lap = -1;
     int auto_count = 0;          // alternates 0=Gaps, 1=Pit Stops on automatic triggers
     std::atomic<u64> start_us{0};
@@ -2544,7 +2544,14 @@ void tv_class_on_lap(u64 now, u32 tl, bool is_race_mode, int leader_lap) {
         g_tvc.last_tl = tl;
         g_tvc.last_trigger_lap = -1;
         g_tvc.auto_count = 0;
-        g_tvc.start_us.store(0, std::memory_order_relaxed);
+        // (a Shift+F8 newer than the last call belongs to this session: it is what started the sampling)
+        if (g_tvc.start_us.load(std::memory_order_relaxed) <= g_tvc.last_call_us)
+            g_tvc.start_us.store(0, std::memory_order_relaxed);
+    }
+    g_tvc.last_call_us = now;
+    if (leader_lap < g_tvc.last_trigger_lap) {   // the race was restarted
+        g_tvc.last_trigger_lap = -1;
+        g_tvc.auto_count = 0;
     }
     if (!is_race_mode || g_tvc.interval <= 0 || leader_lap < g_tvc.interval) return;
     if ((leader_lap % g_tvc.interval) == 0 && leader_lap != g_tvc.last_trigger_lap) {

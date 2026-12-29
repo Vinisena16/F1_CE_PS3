@@ -356,7 +356,7 @@ void init() {
 // Scripted input for automated tests: F1CE_INPUT="12:cross,16.5:down,20:start" presses each button
 // for 200 ms at the given time (seconds since start); "60:r2:120" holds R2 for 120 s; "f8" = the F8 key (debug_keys);
 // "f9", "shift+f9", "ctrl+f9": one F9 key event (sun exposure, posted by script_keys); "f2", "shift+f2", "ctrl+f2"
-// likewise for F2 (cockpit field of view); "p": the P key (Photo Mode); "ls_up" .. "rs_right": a stick pushed all the way.
+// likewise for F2 (cockpit field of view); "shift+f8": the TV race classification; "p": the P key (Photo Mode); "ls_up" .. "rs_right": a stick pushed all the way.
 static std::atomic<u64> input_clock_start{0};
 void input_clock_reset() { input_clock_start = time_usec(); }
 double input_time() { return (time_usec() - input_clock_start.load()) / 1e6; }
@@ -375,7 +375,7 @@ std::vector<ScriptedPress> parse_script() {
         {"f8", 0, (u16)DK_AI_TOGGLE},   // word 0: a debug key
         {"f9", 3, 0}, {"shift+f9", 3, SDL_KMOD_SHIFT}, {"ctrl+f9", 3, SDL_KMOD_CTRL},   // word 3: an F9 key event
         {"f2", 4, 0}, {"shift+f2", 4, SDL_KMOD_SHIFT}, {"ctrl+f2", 4, SDL_KMOD_CTRL},   // word 4: an F2 key event
-        {"p", 5, 0},   // word 5: a P key event
+        {"p", 5, 0}, {"shift+f8", 5, SDL_KMOD_SHIFT},   // word 5: a P or Shift+F8 key event
         {"ls_left", 6, 1}, {"ls_right", 6, 2}, {"ls_up", 6, 4}, {"ls_down", 6, 8},   // word 6: the sticks
         {"rs_left", 6, 16}, {"rs_right", 6, 32}, {"rs_up", 6, 64}, {"rs_down", 6, 128},
     };
@@ -415,7 +415,7 @@ void script_keys() {
         if (s[next].word < 3 || s[next].word > 5) continue;
         SDL_Event e{};
         e.type = SDL_EVENT_KEY_DOWN;
-        e.key.key = s[next].word == 3 ? SDLK_F9 : s[next].word == 4 ? SDLK_F2 : SDLK_P;
+        e.key.key = s[next].word == 3 ? SDLK_F9 : s[next].word == 4 ? SDLK_F2 : s[next].bit ? SDLK_F8 : SDLK_P;
         e.key.mod = s[next].bit;
         e.key.down = true;
         SDL_PushEvent(&e);
