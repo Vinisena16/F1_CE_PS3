@@ -2201,25 +2201,25 @@ void sample_weather_forecast(u64 now) {
     const bool is_race_bit = (sflags & (1ull << 61)) != 0;
     const bool is_f1tv_race = ((sflags & 0xF800000000000000ull) == (1ull << 59)) && total_laps >= 2 && total_laps <= 200;
     const bool is_race = is_race_bit || is_f1tv_race;
-    const u32 sess_idx = is_race ? 5u : 0u;
-    const u32 slot_base = weather + sess_idx * 752u + 0x68u;
-    const u32 slot_hdr = weather + sess_idx * 752u + 0x340u;
-    if (!mem::readable(slot_base, 752) || !mem::readable(slot_hdr, 24)) {
-        g_wx.valid = false;
-        return;
-    }
-    const s32 n = std::clamp((s32)ld32(slot_hdr + 8), 1, 6);
+    // As the game reads it (0xBD940, 0xBD974): a fixed weather (mode 1-4) is one state at +0x40, a variable one
+    // (0 or 5) is the phase list of the current session, whose place is at +0x1208 (0 in a Quick Race, 5 in a weekend's).
+    const u32 w_mode = ld32(weather + 0);
     int valid_phases = 0;
-    for (s32 k = 0; k < n; ++k) {
-        const u32 pslot = slot_base + (u32)(k * 92);
-        const s32 st = (s32)ld32(pslot + 80);
+    if (w_mode != 0 && w_mode != 5) {
+        const s32 st = mem::readable(weather + 0x40u, 4) ? (s32)ld32(weather + 0x40u) : 0;
         if (st >= 1 && st <= 4) g_wx.phases[valid_phases++] = st;
+    } else {
+        const u32 slot = mem::readable(weather + 0x1208u, 4) ? ld32(weather + 0x1208u) : 0;
+        const s32 n = slot && mem::readable(slot, 752) ? std::clamp((s32)ld32(slot + 736), 0, 6) : 0;
+        for (s32 k = 0; k < n; ++k) {
+            const s32 st = (s32)ld32(slot + (u32)(k * 92) + 80);
+            if (st >= 1 && st <= 4) g_wx.phases[valid_phases++] = st;
+        }
     }
     if (valid_phases <= 0) {
         g_wx.valid = false;
         return;
     }
-    const u32 w_mode = ld32(weather + 0);
     const float wet_raw = std::bit_cast<float>(ld32(weather + 0x24u));
     g_wx.wetness = std::isfinite(wet_raw) ? std::clamp(wet_raw, 0.0f, 1.0f) : 0.0f;
     g_wx.is_race = is_race;
