@@ -601,12 +601,13 @@ void update_dt_progress(PPUContext& c, u32 car) {
 
     // A stop in the box is a normal pit stop, not a Drive-Through (penalty_pitbox_hook normally prevents it)
     if (phase == 4 && !g_ps.stopped_in_box) {
+        constexpr u64 kBoxStopToastMs = 6000u;
         g_ps.stopped_in_box = true;
         g_ps.in_pit_lane = false;
         g_ps.last_banner_laps_left = -999;
         LOG_I("penalty: pit stop in box does not serve Drive-Through (lap %d)", cur_lap);
         show_toast(overlay::PenaltySeverity::DriveThrough, "DRIVE-THROUGH STILL ACTIVE",
-                   "Pit stop does not serve Drive-Through — pass through without stopping", 0);
+                   "Pit stop does not serve Drive-Through — pass through without stopping", kBoxStopToastMs);
     }
 
     if (in_lane(zone)) {
@@ -676,10 +677,23 @@ void penalty_test(u32 car) {
     }
 }
 
+bool is_replaying_pen() {
+    constexpr u32 kPlayerMgrPtr = 0x100DE2A0u;
+    if (!mem::readable(kPlayerMgrPtr, 4)) return false;
+    const u32 sess = ld32(kPlayerMgrPtr);
+    if (!sess || (sess & 3) || !mem::readable(sess + 0x28, 4)) return false;
+    return ld32(sess + 0x28) != 0;
+}
+
 void wrap_penalty_fn(PPUContext& c, void (*orig)(PPUContext& __restrict), bool update_tick) {
     const u32 car = (u32)c.r[3];
     if (!is_human_car(car)) {
         orig(c);
+        return;
+    }
+    if (is_replaying_pen()) {
+        orig(c);
+        strip_rev_limiter(car);
         return;
     }
     const u32 tick = cur_session_tick();
@@ -717,6 +731,7 @@ namespace {
 bool unserved_at_result(u32 car) {
     const PenaltyMode mode = penalty_mode();
     if (mode != PenaltyMode::drivethrough && mode != PenaltyMode::strict) return false;
+    if (is_replaying_pen()) return false;
     if (!g_ps.dt_active || g_ps.dq_issued || !car || car != g_ps.human_car || !is_human_car(car)) return false;
     ensure_session_fresh(car, cur_session_tick());
     // (0x04000000 classified, 0x08000000 retired, 0x0C000000 disqualified: the result is already final)
