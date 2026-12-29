@@ -809,6 +809,7 @@ bool penalty_pitbox_hook(PPUContext& c) {
     if (!pit_obj || !mem::readable(pit_obj + 8, 4)) return false;
     const u32 car = ld32(pit_obj + 8);
     if (car != g_ps.human_car || !is_human_car(car)) return false;
+    if (is_replaying_pen()) return false;   // a replay must not count as serving the penalty
 
     g_ps.in_pit_lane = true;
     LOG_I("penalty: Drive-Through pending: the car passes its pit box without a stop");
