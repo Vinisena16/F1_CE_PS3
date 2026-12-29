@@ -251,8 +251,10 @@ void ui_thread() {
                 mfd_key_tc();
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F7)
                 mfd_key_abs();
-            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F8)
-                overlay::toggle_timing_tower();
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F8) {
+                if (e.key.mod & SDL_KMOD_SHIFT) overlay::toggle_tv_classification();
+                else overlay::toggle_timing_tower();
+            }
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F12)
                 overlay::toggle_weather_forecast();
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F10) {   // display gamma (rsx::gamma), held = repeats

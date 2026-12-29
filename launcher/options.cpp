@@ -224,6 +224,22 @@ std::vector<Option> make_options() {
                         {"On (Pre-race + F12)", "1"}}, 0,
                        "Shows the race's multi-phase weather forecast (Start / Mid / Late & rain risk) on the "
                        "pre-race / grid screen. Press F12 anytime in-session to toggle it."));
+    v.push_back(choice(MODS, "TV race classification", "F1CE_TV_CLASSIFICATION",
+                       {{"Off", nullptr},
+                        {"Every 3 laps (Shift+F8)", "3"},
+                        {"Every 5 laps (Shift+F8)", "5"},
+                        {"Every 10 laps (Shift+F8)", "10"},
+                        {"Manual only (Shift+F8)", "manual"}}, 0,
+                       "Classic 2006 F1 TV broadcast bottom 2-column classification (8 drivers per page, cycling "
+                       "P1-8 / P9-16 / P17-22 with Gaps & Pit Stops) appearing periodically every N laps or on demand "
+                       "with Shift+F8."));
+    v.push_back(choice(MODS, "TV classification duration", "F1CE_TV_CLASSIFICATION_SECS",
+                       {{"3s per page", "3"},
+                        {"5s per page (Default)", nullptr},
+                        {"8s per page", "8"},
+                        {"10s per page", "10"}}, 1,
+                       "How long each 8-driver page (P1-8, P9-16, P17-22) of the 2006 TV race classification stays "
+                       "on screen."));
     v.push_back(choice(MODS, "Digital speedometer", "F1CE_SHOW_SPEED",
                        {{"Off", nullptr},
                         {"km/h", "kmh"},

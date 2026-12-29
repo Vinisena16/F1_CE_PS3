@@ -49,6 +49,8 @@ const std::map<std::string, EngineSound>& engine_values();
 
 // Driver 3-letter abbreviations from the active season pack's entities.bin (Section 0, word 6/8), keyed by id_hash.
 const std::map<u32, std::string>& driver_codes();
+// Driver broadcast surnames (e.g. "M Schumacher", "Alonso") from the active season pack's entities.bin (word 3/4).
+const std::map<u32, std::string>& driver_names();
 
 // Opt-in visual differentiation for Dry Soft tyres (F1CE_SOFT_TYRE_VISUALS).
 enum class SoftTyreVisuals { off = 0, pack, white_groove_2007, green_sidewall_2009, slick_green_2009 };
