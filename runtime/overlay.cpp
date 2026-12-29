@@ -4,6 +4,7 @@
 #include "overlay.h"
 
 bool is_f1tv_mode();
+bool replay_or_tv();   // hle_replay.cpp: F1 TV or a replay on screen
 
 #include "host.h"
 #include "kernel.h"
@@ -2645,7 +2646,8 @@ void draw_tv_classification(ImDrawList* dl, float W, float H, u64 now, bool show
     const float total_w = cols * col_w + (cols > 1 ? col_gap : 0.0f);
     const float body_h = rows_per_col * row_h;
 
-    const float bottom_pad = show_bar ? 76.0f * S : 28.0f * S;
+    // (F1 TV and replays: above the game's driver name box, y 568..627 of 720, and the replay bar below it)
+    const float bottom_pad = ::replay_or_tv() ? 160.0f * S : show_bar ? 76.0f * S : 28.0f * S;
     float x0 = (g_tvc_ui.x >= 0.0f) ? (g_tvc_ui.x * S) : ((W - total_w) * 0.5f);
     float y_body = (g_tvc_ui.y >= 0.0f) ? (g_tvc_ui.y * S) : (H - bottom_pad - body_h);
     x0 = std::clamp(x0, 4.0f, std::max(4.0f, W - total_w - 4.0f));
