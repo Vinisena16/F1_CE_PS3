@@ -72,6 +72,8 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x4F6128: "geom_ring_alloc_hook",   # hle_geom.cpp: the geometry jobs' output ring (its allocation only)
          0x438E10: "dl_setup_hook", 0x438790: "dl_data_end_hook",   # hle_geom.cpp: the recorded draws' buffers
          0x1BFC14: "points_hook",   # mods.cpp: championship points for a finishing position (season pack)
+         0x1CC818: "standings_driver_points_hook", 0x1CA5E0: "standings_team_points_hook",   # and the totals
+         0x1D241C: "standings_sort_hook",
          0x52D504: "gfx_pool_setup_hook", 0x4EEADC: "gfx_main_alloc_hook",   # hle_gfxmem.cpp: graphics memory
          0x4EEC20: "gfx_local_alloc_hook",
          0x2CED34: "photo_view_hook",   # hle_photo.cpp: the view of the frame (camera matrix, field of view)

@@ -1446,3 +1446,10 @@ in seconds) and a Watch a race session: paused frames differ only by a sub-pixel
 
 - Honda, Midland and Super Aguri share the game's `Alloy_Default` rims. The Rims & tyres page has a "Rims" choice and "Own rims for this car": copies of the pictures the car uses (`WHEELS/Alloys/Alloy_<team>_CA`, `_Blurred_CA`, `_N`), named in the car's record and added to the game by Build (`season_pack.py own_rims`, `own_rim_sources`). It works for every 2006 car that shares a rim picture (Ferrari, Toyota, Red Bull and Toro Rosso share a normal map).
 - "Build WHEELS" also builds the database, where a car's rims and tyre maker are named.
+
+## Points systems with more than 8 scoring places (2026-12-29)
+
+- Report: with `25 18 15 12 10 8 6 4 2 1` in a season pack's `points.txt`, 9th and 10th got no championship points. `points()` (0x1BFC14) was right, but 0x1CC4D8, which enters a race result into the standings, adds points only `if (position < 8)`, for drivers and teams.
+- Second limit: a driver's total is one byte (+0x1F22), enough for 18 x 10 but not for 25 a win (above 255 it would start again at 0).
+- Fix (`runtime/mods.cpp`, only with a pack's points system): totals are worked out from the standings' own count of finishes per position (+0x1D28 drivers, +0x1F7E teams), which the save holds too. Hooks: driver total 0x1CC818, team total 0x1CA5E0, driver sort 0x1D241C. The save's layout is unchanged; a season under way gets its missing points, and changing the pack's points system recounts the whole season.
+- Checked hidden, World Championship, Bahrain: 2010 table (9th 2, 10th 1, teams add up to 101) and a table with 300 for a win (totals of 300 and 580 shown and sorted). Not tried: career mode, loading an older save.

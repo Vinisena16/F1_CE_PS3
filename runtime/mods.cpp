@@ -572,10 +572,10 @@ s64 wad_size(const std::string& host_path) {
 }  // namespace mods
 
 // 0x1BFC14: points(u8 position, 0 = winner) -> r3; the game's table (0x1000461C) is 10 8 6 5 4 3 2 1 and only 8
-// places score (the limit is in the code). Every user goes through here: race results, standings, the "can still
+// places score (the limit is in the code). Every user goes through here: race results, the "can still
 // win the title" check (races left x (points(0) + points(1))). DATABASE/points.txt of the season pack replaces it:
 // the points of 1st, 2nd, ... separated by spaces or commas, '#' starts a comment; up to 22 places.
-bool points_hook(PPUContext& c) {
+static const std::vector<u32>& points_table() {
     static const std::vector<u32> table = [] {
         std::vector<u32> t;
         stdfs::path root = season_pack_root();
@@ -599,6 +599,11 @@ bool points_hook(PPUContext& c) {
         LOG_I("mods: points system from the season pack:%s", s.c_str());
         return t;
     }();
+    return table;
+}
+
+bool points_hook(PPUContext& c) {
+    const std::vector<u32>& table = points_table();
     if (table.empty()) return false;
     const u32 pos = (u32)c.r[3] & 0xFF;
     c.r[3] = pos < table.size() ? table[pos] : 0;
@@ -607,6 +612,100 @@ bool points_hook(PPUContext& c) {
         logged++;
         LOG_I("mods: points(%u) = %u", pos, (u32)c.r[3]);
     }
+    return true;
+}
+
+// The championship standings (career and World Championship) keep, per driver (23) and team (11), how often each of the 22
+// positions was reached (u8, +0x1D28 / +0x1F7E, 22 per entry) and the points added up (drivers u8 +0x1F22, teams u16
+// +0x1F68). 0x1CC4D8, which enters a race result, adds points for the first 8 places only, whatever points() says, and a
+// driver's byte ends at 255 (18 races x 10 = 180 in the original, x 25 = 450). With a pack's points system the totals are
+// therefore worked out from the position counts, which are complete and in the save too: the save's layout stays, and
+// a season under way gets the points it missed. The stored totals are only refreshed (drivers cut at 255) for a game
+// without the pack.
+void sub_001CCAD0(PPUContext& __restrict c);
+
+namespace {
+constexpr u32 ST_DRIVER_COUNTS = 0x1D28, ST_DRIVER_POINTS = 0x1F22, ST_TEAM_POINTS = 0x1F68,
+              ST_TEAM_COUNTS = 0x1F7E;
+constexpr u32 DRIVER_LIST = 0x70A4F8, TEAM_LIST = 0x70A4FC;   // -> vector of record pointers: +4 begin, +8 end
+constexpr u32 DRIVERS = 23, TEAMS_N = 11, PLACES = 22;
+
+// the entry of the record whose id is at rec + id_off; 0 when there is none, as the game does
+u32 record_index(u32 list, u32 id_off, u32 id) {
+    const u32 vec = ld32(list), begin = ld32(vec + 4), end = ld32(vec + 8);
+    for (u32 p = begin; p < end; p += 4)
+        if (ld32(ld32(p) + id_off) == id) return (p - begin) / 4;
+    return 0;
+}
+
+u32 standings_total(u32 counts, u32 entry) {
+    const std::vector<u32>& table = points_table();
+    u32 sum = 0;
+    for (u32 pos = 0; pos < PLACES && pos < table.size(); pos++) sum += ld8(counts + entry * PLACES + pos) * table[pos];
+    return sum;
+}
+
+void standings_refresh(u32 st) {
+    for (u32 i = 0; i < DRIVERS; i++)
+        st8(st + ST_DRIVER_POINTS + i, (u8)std::min<u32>(255, standings_total(st + ST_DRIVER_COUNTS, i)));
+    for (u32 i = 0; i < TEAMS_N; i++)
+        st16(st + ST_TEAM_POINTS + i * 2, (u16)standings_total(st + ST_TEAM_COUNTS, i));
+}
+}  // namespace
+
+// 0x1CC818: a driver's championship points (r3 = standings, r4 -> driver id) -> r3
+bool standings_driver_points_hook(PPUContext& c) {
+    if (points_table().empty()) return false;
+    const u32 st = (u32)c.r[3];
+    c.r[3] = standings_total(st + ST_DRIVER_COUNTS, record_index(DRIVER_LIST, 0xD8, ld32((u32)c.r[4])));
+    return true;
+}
+
+// 0x1CA5E0: a team's championship points (r3 = standings, r4 -> team id) -> r3
+bool standings_team_points_hook(PPUContext& c) {
+    if (points_table().empty()) return false;
+    const u32 st = (u32)c.r[3];
+    c.r[3] = standings_total(st + ST_TEAM_COUNTS, record_index(TEAM_LIST, 0x24, ld32((u32)c.r[4])));
+    return true;
+}
+
+// 0x1D241C: std::sort of the driver ids r3..r4 by championship order (r6 = standings), comparison compiled in: points,
+// then more wins, more second places ..., then 0x1CCAD0 (the order of entry). Its one caller, 0x1CCDD0, sorts the teams
+// right after it (0x1CBD4C, by the u16 totals), so those are refreshed here as well.
+bool standings_sort_hook(PPUContext& c) {
+    if (points_table().empty()) return false;
+    const u32 begin = (u32)c.r[3], n = ((u32)c.r[4] - begin) / 4, st = (u32)c.r[6];
+    standings_refresh(st);
+    struct Row {
+        u32 id, ea, points, counts;   // ea = the id's place in the unsorted array, for 0x1CCAD0
+    };
+    std::vector<Row> rows;
+    for (u32 i = 0; i < n; i++) {
+        const u32 ea = begin + i * 4, id = ld32(ea), entry = record_index(DRIVER_LIST, 0xD8, id);
+        rows.push_back({id, ea, standings_total(st + ST_DRIVER_COUNTS, entry), st + ST_DRIVER_COUNTS + entry * PLACES});
+    }
+    const u64 lr = c.lr;
+    const u32 fn = c.cur_fn;
+    auto before = [&](const Row& a, const Row& b) {
+        if (a.points != b.points) return a.points > b.points;
+        if (const int d = memcmp(gmem(a.counts), gmem(b.counts), PLACES)) return d > 0;
+        c.r[3] = st;
+        c.r[4] = a.ea;
+        c.r[5] = b.ea;
+        sub_001CCAD0(c);
+        return (u32)c.r[3] != 0;
+    };
+    // (insertion sort: 0x1CCAD0 says "before" both ways for two drivers without an entry, which std::sort may not get)
+    for (size_t i = 1; i < rows.size(); i++)
+        for (size_t k = i; k > 0 && before(rows[k], rows[k - 1]); k--) std::swap(rows[k], rows[k - 1]);
+    c.lr = lr;
+    c.cur_fn = fn;
+    std::string s;
+    for (u32 i = 0; i < n; i++) {
+        st32(begin + i * 4, rows[i].id);
+        s += " " + std::to_string(rows[i].points);
+    }
+    LOG_I("mods: championship standings, points in order:%s", s.c_str());
     return true;
 }
 
