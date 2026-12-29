@@ -253,6 +253,8 @@ void ui_thread() {
                 mfd_key_abs();
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F8)
                 overlay::toggle_timing_tower();
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_F12)
+                overlay::toggle_weather_forecast();
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F10) {   // display gamma (rsx::gamma), held = repeats
                 const float g = rsx::gamma_step((e.key.mod & SDL_KMOD_CTRL) ? 0.0f : (e.key.mod & SDL_KMOD_SHIFT) ? -0.05f : 0.05f);
                 char b[48];

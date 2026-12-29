@@ -219,6 +219,11 @@ std::vector<Option> make_options() {
                        "Maximum number of drivers shown in the timing tower without changing its width (shows a "
                        "continuous window centered around your car or watched driver). You can also drag the bottom "
                        "edge in-game."));
+    v.push_back(choice(MODS, "Pre-race weather forecast", "F1CE_WEATHER_FORECAST",
+                       {{"Off", nullptr},
+                        {"On (Pre-race + F12)", "1"}}, 0,
+                       "Shows the race's multi-phase weather forecast (Start / Mid / Late & rain risk) on the "
+                       "pre-race / grid screen. Press F12 anytime in-session to toggle it."));
     v.push_back(choice(MODS, "Digital speedometer", "F1CE_SHOW_SPEED",
                        {{"Off", nullptr},
                         {"km/h", "kmh"},

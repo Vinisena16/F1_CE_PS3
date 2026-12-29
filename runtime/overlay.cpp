@@ -2123,6 +2123,212 @@ void draw_timing_tower(ImDrawList* dl, float W, float H) {
     dl->AddLine(ImVec2(x0 + bw - g2, y1 - 1.0f), ImVec2(x0 + bw - 1.0f, y1 - g2), grip_col, g_thick);
 }
 
+// ------------------------------------------------------------------ Pre-race Weather Forecast (F1CE_WEATHER_FORECAST)
+struct WeatherForecastState {
+    bool valid = false;
+    bool is_race = false;
+    bool is_variable = false;
+    int num_phases = 0;
+    s32 phases[6] = {};     // 1=Sunny, 2=Overcast, 3=LightRain, 4=HeavyRain
+    float wetness = 0.0f;
+    u32 session_tick = 0;
+    int max_lap = 0;
+    u32 last_tl = 0;
+    u64 sample_at = 0;
+};
+WeatherForecastState g_wx;
+std::atomic<bool> g_wx_enabled{false};
+std::atomic<int> g_wx_manual{0};   // 0=auto (pre-race/grid), 1=forced on (F12), -1=forced off (F12)
+
+bool weather_forecast_env_on() {
+    static const bool on = !g_online_image && getenv("F1CE_WEATHER_FORECAST") &&
+                           atoi(getenv("F1CE_WEATHER_FORECAST")) != 0;
+    return on;
+}
+
+const char* wx_label(s32 st) {
+    switch (st) {
+        case 1: return "SUNNY";
+        case 2: return "OVERCAST";
+        case 3: return "LIGHT RAIN";
+        case 4: return "HEAVY RAIN";
+        default: return "UNKNOWN";
+    }
+}
+
+ImU32 wx_color(s32 st) {
+    switch (st) {
+        case 1: return IM_COL32(248, 206, 54, 255);    // Sunny gold
+        case 2: return IM_COL32(198, 206, 218, 255);   // Overcast silver
+        case 3: return IM_COL32(92, 186, 252, 255);    // Light rain sky-blue
+        case 4: return IM_COL32(54, 134, 248, 255);    // Heavy rain deep-blue
+        default: return IM_COL32(180, 185, 195, 255);
+    }
+}
+
+void sample_weather_forecast(u64 now) {
+    if (!g_wx_enabled.load(std::memory_order_relaxed) && g_wx_manual.load(std::memory_order_relaxed) <= 0) {
+        g_wx.valid = false;
+        return;
+    }
+    if (g_wx.sample_at && now - g_wx.sample_at < 250000) return;
+    g_wx.sample_at = now;
+
+    if (!mem::readable(0x100DB3B8, 4)) {
+        g_wx.valid = false;
+        g_wx.last_tl = 0;
+        g_wx_manual.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const u32 tl = ld32(0x100DB3B8);
+    if (!tl || !mem::readable(tl + 0x80C, 4) || !mem::readable(tl + 2056, 8)) {
+        g_wx.valid = false;
+        g_wx.last_tl = 0;
+        g_wx_manual.store(0, std::memory_order_relaxed);
+        return;
+    }
+    if (tl != g_wx.last_tl) {
+        g_wx.last_tl = tl;
+        g_wx_manual.store(0, std::memory_order_relaxed);
+    }
+    const u32 weather = ld32(tl + 0x80C);
+    if (!weather || !mem::readable(weather, 0x28)) {
+        g_wx.valid = false;
+        return;
+    }
+    const u64 sflags = ld64(tl + 2056);
+    const u32 total_laps = mem::readable(tl + 0x1A24, 4) ? ld32(tl + 0x1A24) : 0;
+    const bool is_race_bit = (sflags & (1ull << 61)) != 0;
+    const bool is_f1tv_race = ((sflags & 0xF800000000000000ull) == (1ull << 59)) && total_laps >= 2 && total_laps <= 200;
+    const bool is_race = is_race_bit || is_f1tv_race;
+    const u32 sess_idx = is_race ? 5u : 0u;
+    const u32 slot_base = weather + sess_idx * 752u + 0x68u;
+    const u32 slot_hdr = weather + sess_idx * 752u + 0x340u;
+    if (!mem::readable(slot_base, 752) || !mem::readable(slot_hdr, 24)) {
+        g_wx.valid = false;
+        return;
+    }
+    const s32 n = std::clamp((s32)ld32(slot_hdr + 8), 1, 6);
+    int valid_phases = 0;
+    for (s32 k = 0; k < n; ++k) {
+        const u32 pslot = slot_base + (u32)(k * 92);
+        const s32 st = (s32)ld32(pslot + 80);
+        if (st >= 1 && st <= 4) g_wx.phases[valid_phases++] = st;
+    }
+    if (valid_phases <= 0) {
+        g_wx.valid = false;
+        return;
+    }
+    const u32 w_mode = ld32(weather + 0);
+    const float wet_raw = std::bit_cast<float>(ld32(weather + 0x24u));
+    g_wx.wetness = std::isfinite(wet_raw) ? std::clamp(wet_raw, 0.0f, 1.0f) : 0.0f;
+    g_wx.is_race = is_race;
+    g_wx.is_variable = (w_mode == 0 || w_mode == 5 || valid_phases > 1);
+    g_wx.num_phases = valid_phases;
+    g_wx.session_tick = mem::readable(0x100DB35C, 4) ? ld32(0x100DB35C) : 0;
+
+    int max_lap = 0;
+    if (mem::readable(tl + 0x1AC8, 11 * 12)) {
+        for (int t = 0; t < 11; ++t) {
+            for (int s = 0; s < 2; ++s) {
+                const u32 car = ld32(tl + 0x1AC8 + (u32)(t * 12 + s * 4));
+                if (car && mem::readable(car + 0x60, 4)) {
+                    const int lap = (int)(s16)ld16(car + 0x5C);
+                    if (lap > max_lap) max_lap = lap;
+                }
+            }
+        }
+    }
+    g_wx.max_lap = max_lap;
+    g_wx.valid = true;
+}
+
+void draw_weather_forecast(ImDrawList* dl, float W, float H, bool lap_on, bool mfd_on) {
+    if (!g_wx.valid || g_wx.num_phases <= 0) return;
+    const float S = std::min(W / 1280.0f, H / 720.0f);
+    const float card_w = 212.0f * S;
+    const float hdr_h = 18.0f * S;
+    const float row_h = 17.0f * S;
+    const float foot_h = 16.0f * S;
+
+    struct WxRow { const char* tag; s32 state; };
+    WxRow rows[3];
+    int n_rows = 0;
+    if (g_wx.num_phases == 1) {
+        rows[n_rows++] = {"CONDITIONS", g_wx.phases[0]};
+    } else if (g_wx.num_phases == 2) {
+        rows[n_rows++] = {"START", g_wx.phases[0]};
+        rows[n_rows++] = {"LATE",  g_wx.phases[1]};
+    } else {
+        rows[n_rows++] = {"START", g_wx.phases[0]};
+        rows[n_rows++] = {"MID",   g_wx.phases[g_wx.num_phases / 2]};
+        rows[n_rows++] = {"LATE",  g_wx.phases[g_wx.num_phases - 1]};
+    }
+
+    const float card_h = hdr_h + n_rows * row_h + foot_h;
+    const float x0 = W - card_w - 14.0f * S;
+    float y_top = g_right_top;
+    if (lap_on) y_top += 76.0f;
+    if (mfd_on) y_top += 132.0f;
+    const float y0 = y_top * S;
+    const float x1 = x0 + card_w;
+    const float y1 = y0 + card_h;
+
+    // Header (F1 2006 slate-metallic broadcast style)
+    dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y0 + hdr_h),
+                                IM_COL32(84, 94, 118, 244), IM_COL32(84, 94, 118, 244),
+                                IM_COL32(52, 58, 76, 244), IM_COL32(52, 58, 76, 244));
+    const float hsz = 10.5f * S;
+    const char* title = g_wx.is_race ? "RACE FORECAST" : "WEATHER FORECAST";
+    text(dl, F.medium, hsz, ImVec2(x0 + 7.0f * S, y0 + 3.0f * S), WHITE, title);
+    const char* mode_tag = g_wx.is_variable ? "DYNAMIC" : "FIXED";
+    const float mtw = text_w(F.medium, 9.5f * S, mode_tag);
+    text(dl, F.medium, 9.5f * S, ImVec2(x1 - 7.0f * S - mtw, y0 + 3.5f * S), IM_COL32(210, 220, 238, 235), mode_tag);
+
+    // Body rows
+    const float rsz = 11.0f * S;
+    s32 max_rain = 0;
+    for (int i = 0; i < g_wx.num_phases; ++i)
+        if (g_wx.phases[i] > max_rain) max_rain = g_wx.phases[i];
+
+    for (int i = 0; i < n_rows; ++i) {
+        const float ry0 = y0 + hdr_h + i * row_h;
+        const float ry1 = ry0 + row_h;
+        const ImU32 bg = (i & 1) ? IM_COL32(28, 32, 42, 236) : IM_COL32(36, 41, 54, 236);
+        dl->AddRectFilled(ImVec2(x0, ry0), ImVec2(x1, ry1), bg);
+        text(dl, F.medium, rsz, ImVec2(x0 + 8.0f * S, ry0 + 2.5f * S), IM_COL32(198, 206, 220, 255), rows[i].tag);
+
+        const char* lbl = wx_label(rows[i].state);
+        const ImU32 col = wx_color(rows[i].state);
+        const float lw = text_w(F.medium, rsz, lbl);
+        const float lx = x1 - 8.0f * S - lw;
+        dl->AddCircleFilled(ImVec2(lx - 8.0f * S, (ry0 + ry1) * 0.5f), 3.3f * S, col);
+        text(dl, F.medium, rsz, ImVec2(lx, ry0 + 2.5f * S), col, lbl);
+        dl->AddLine(ImVec2(x0, ry1 - 1.0f), ImVec2(x1, ry1 - 1.0f), IM_COL32(90, 98, 116, 150), 1.0f);
+    }
+
+    // Footer bar (rain risk + F12 hint)
+    const float fy0 = y1 - foot_h;
+    dl->AddRectFilled(ImVec2(x0, fy0), ImVec2(x1, y1), IM_COL32(22, 25, 32, 242));
+    char fbuf[48];
+    if (g_wx.wetness >= 0.08f) {
+        snprintf(fbuf, sizeof(fbuf), "TRACK WET %d%%", (int)std::lround(g_wx.wetness * 100.0f));
+    } else if (max_rain >= 4) {
+        snprintf(fbuf, sizeof(fbuf), "RAIN RISK: HEAVY");
+    } else if (max_rain == 3) {
+        snprintf(fbuf, sizeof(fbuf), "RAIN RISK: LIGHT");
+    } else {
+        snprintf(fbuf, sizeof(fbuf), "RAIN RISK: DRY");
+    }
+    const ImU32 fcol = (max_rain >= 3 || g_wx.wetness >= 0.08f) ? IM_COL32(110, 198, 255, 255) : IM_COL32(180, 190, 206, 240);
+    text(dl, F.medium, 9.5f * S, ImVec2(x0 + 7.0f * S, fy0 + 2.5f * S), fcol, fbuf);
+    const char* hint = "F12";
+    const float hw = text_w(F.medium, 9.5f * S, hint);
+    text(dl, F.medium, 9.5f * S, ImVec2(x1 - 7.0f * S - hw, fy0 + 2.5f * S), IM_COL32(150, 158, 174, 210), hint);
+
+    f1_frame(dl, ImVec2(x0, y0), ImVec2(x1, y1), S);
+}
+
 // ------------------------------------------------------------------ Steward / Penalty banner (hle_penalties.cpp)
 PenaltyBanner g_pen;
 std::atomic<bool> g_pen_active{false};
@@ -2565,6 +2771,17 @@ void toggle_timing_tower() {
     LOG_I("overlay: %s", label);
 }
 
+void toggle_weather_forecast() {
+    if (g_online_image) return;
+    const int cur = g_wx_manual.load(std::memory_order_relaxed);
+    const bool auto_now = g_wx_enabled.load(std::memory_order_relaxed) && g_wx.valid && g_wx.is_race &&
+                          g_wx.max_lap <= 0 && g_wx.session_tick < 720;
+    const bool currently_shown = (cur > 0) || (cur == 0 && auto_now);
+    const int next = currently_shown ? -1 : 1;
+    g_wx_manual.store(next, std::memory_order_relaxed);
+    show_note(next > 0 ? "Weather Forecast: ON" : "Weather Forecast: OFF", 1300000);
+}
+
 void set_cover(bool on) { g_cover = on; }
 
 void show_note(const std::string& text, u64 duration_us) {
@@ -2645,7 +2862,14 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     const int tmode = g_tower_mode.load();
     const bool tower_on = !photo && g_tower.in_race && g_tower.count > 0 &&
                           (tmode == 2 || (tmode == 1 && now < g_tower.auto_until_us));
-    if (!g_open.load() && !g_bar_active.load() && !photo && !fps_on && !lap_on && !speed_on && !tower_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on)
+    static bool wx_init = false;
+    if (!wx_init) { g_wx_enabled.store(weather_forecast_env_on(), std::memory_order_relaxed); wx_init = true; }
+    sample_weather_forecast(now);
+    const int wx_man = g_wx_manual.load(std::memory_order_relaxed);
+    const bool wx_auto = g_wx_enabled.load(std::memory_order_relaxed) && g_wx.valid && g_wx.is_race &&
+                         g_wx.max_lap <= 0 && g_wx.session_tick < 720;
+    const bool wx_on = !photo && g_wx.valid && ((wx_man > 0) || (wx_man == 0 && wx_auto));
+    if (!g_open.load() && !g_bar_active.load() && !photo && !fps_on && !lap_on && !speed_on && !tower_on && !wx_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on)
         return false;
     std::lock_guard lk(g_m);
     static bool inited = false;
@@ -2667,7 +2891,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         bar_mouse((float)win_w, (float)win_h);
         show_bar = bar_visible((float)win_w, (float)win_h);
     }
-    if (!dialog && !show_bar && !show_photo && !fps_on && !lap_on && !speed_on && !tower_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on) return false;
+    if (!dialog && !show_bar && !show_photo && !fps_on && !lap_on && !speed_on && !tower_on && !wx_on && !pen_on && !mfd_on && !note_on && !cover_on && !tv_on) return false;
     if (!inited) { imgui_init(); inited = true; }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)win_w, (float)win_h);
@@ -2689,6 +2913,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
         draw_timing_tower(dl, (float)win_w, (float)win_h);
     }
     if (mfd_on && !dialog) draw_mfd(dl, (float)win_w, (float)win_h, now, lap_on);
+    if (wx_on && !dialog) draw_weather_forecast(dl, (float)win_w, (float)win_h, lap_on, mfd_on);
     if (pen_on && !dialog) draw_penalty_banner(dl, (float)win_w, (float)win_h);
     if (note_on && !dialog) draw_note(dl, (float)win_w, (float)win_h);
     ImGui::Render();

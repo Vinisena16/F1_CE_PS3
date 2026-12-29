@@ -328,6 +328,11 @@ Combo g_combos[] = {
       {L"5 rows", L"5"}}, 0, FRAMERATE,
      L"Maximum number of drivers shown in the timing tower without changing its width (shows a continuous window "
      L"centered around your car or watched driver). You can also drag the bottom edge in-game."},
+    {L"Pre-race weather forecast", L"F1CE_WEATHER_FORECAST",
+     {{L"Off", nullptr},
+      {L"On (Pre-race + F12)", L"1"}}, 0, FRAMERATE,
+     L"Shows the race's multi-phase weather forecast (Start / Mid / Late & rain risk) on the pre-race / grid "
+     L"screen. Press F12 anytime in-session to toggle it."},
     // in-game cameras (runtime/hle_camera.cpp): the second TV pod camera of the view cycle as a broadcast T-cam, and
     // the right stick turning the chase cameras
     {L"Onboard TV camera", L"F1CE_TVCAM",
