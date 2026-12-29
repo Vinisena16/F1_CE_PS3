@@ -51,7 +51,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0xBF5C8: "weather_forecast_hook", 0x151640: "ai_pit_stop_hook",
          0x14ECE4: "oil_slick_alloc_hook",   # hle_ai.cpp
          0x12E6D4: "penalty_tick_hook", 0x130EAC: "penalty_flags_hook",
-         0x12B90C: "penalty_finish_hook",
+         0x5EBF30: "penalty_line_hook", 0x607120: "penalty_line_hook", 0x614574: "penalty_results_hook",
          0x120658: "penalty_issue_hook", 0x151BDC: "penalty_pitbox_hook",
          0x10CBBC: "mechanical_failures_hook",   # hle_penalties.cpp
          0x10D3E8: "tyre_mount_hook", 0x5F833C: "interactive_pit_tick_hook",   # hle_mfd.cpp

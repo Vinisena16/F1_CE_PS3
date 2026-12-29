@@ -171,6 +171,19 @@ float expected_segment_time(float p0, float p1) {
     return (dp * (float)track_length_m()) / 52.0f;
 }
 
+// Pit zone of a car (car +0x68, top 4 bits, set from the ground under it). A visit goes 6 -> 3 -> 2 -> 1 -> 5 -> 4 -> 6:
+//   6 = on the track in a race (7 = before the start / until it is on the racing track, 0 in other sessions),
+//   3 = entry road, 2 / 1 = pit lane, 5 / 4 = exit.
+// Up to 0.9 this code took 0 for the track and 3 for a stop in the box: no Drive-Through could be served, and after a
+// pit visit the deadline was never checked again. The box itself is the pit phase (car +0x68, bits 23-25): 4 = the car
+// stands in its box (set by 0x151640, with the time in +0x84), 7 = released.
+u32 pit_zone(u32 car) { return ld32(car + 0x68) >> 28; }
+u32 pit_phase(u32 car) { return (ld32(car + 0x68) >> 23) & 7u; }
+bool on_track(u32 zone) { return zone == 0 || zone > 5; }
+bool in_lane(u32 zone) { return zone == 1 || zone == 2; }
+
+int penalty_test_mode();
+
 struct PenaltyState {
     u32 track_logic = 0;
     u32 human_car = 0;
@@ -182,6 +195,7 @@ struct PenaltyState {
     bool in_pit_lane = false;
     bool stopped_in_box = false;
     bool dq_issued = false;
+    u32 last_zone = 6, last_phase = 0;
     int dt_deadline_lap = 0;
     int last_banner_laps_left = -999;
 
@@ -575,30 +589,26 @@ void update_dt_progress(PPUContext& c, u32 car) {
         return;
     }
 
-    const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
+    const u32 zone = pit_zone(car), phase = pit_phase(car);
     const int cur_lap = (int)(s16)ld16(car + 0x5C);
-
-    // Check lap deadline before entering pit lane (covers both track pit_state==0 and pit entry pit_state==1)
-    if (!g_ps.in_pit_lane && !g_ps.stopped_in_box && pit_state != 2 && pit_state != 3 && pit_state != 4 &&
-        cur_lap > g_ps.dt_deadline_lap) {
-        disqualify_unserved_drive_through(c, car, "lap deadline");
-        return;
+    if (zone != g_ps.last_zone || phase != g_ps.last_phase) {
+        LOG_I("penalty: Drive-Through pending: pit zone %u phase %u -> zone %u phase %u, service %u (lap %d, deadline lap %d)",
+              g_ps.last_zone, g_ps.last_phase, zone, phase, ld8(car + 0xF7), cur_lap, g_ps.dt_deadline_lap);
+        g_ps.last_zone = zone;
+        g_ps.last_phase = phase;
     }
 
-    // Stopping in the pit box (states 3/4) is a normal pit stop, NOT a Drive-Through
-    if (pit_state == 3 || pit_state == 4) {
-        if (!g_ps.stopped_in_box) {
-            g_ps.stopped_in_box = true;
-            g_ps.in_pit_lane = false;
-            g_ps.last_banner_laps_left = -999;
-            LOG_I("penalty: pit stop in box (state %u) does not serve Drive-Through (lap %d)", pit_state, cur_lap);
-            show_toast(overlay::PenaltySeverity::DriveThrough, "DRIVE-THROUGH STILL ACTIVE",
-                       "Pit stop does not serve Drive-Through — pass through without stopping", 0);
-        }
-        return;
+    // A stop in the box is a normal pit stop, not a Drive-Through (penalty_pitbox_hook normally prevents it)
+    if (phase == 4 && !g_ps.stopped_in_box) {
+        g_ps.stopped_in_box = true;
+        g_ps.in_pit_lane = false;
+        g_ps.last_banner_laps_left = -999;
+        LOG_I("penalty: pit stop in box does not serve Drive-Through (lap %d)", cur_lap);
+        show_toast(overlay::PenaltySeverity::DriveThrough, "DRIVE-THROUGH STILL ACTIVE",
+                   "Pit stop does not serve Drive-Through — pass through without stopping", 0);
     }
 
-    if (pit_state == 2) {
+    if (in_lane(zone)) {
         if (!g_ps.stopped_in_box && !g_ps.in_pit_lane) {
             g_ps.in_pit_lane = true;
             LOG_I("penalty: player entered pit lane to serve Drive-Through (lap %d)", cur_lap);
@@ -607,18 +617,61 @@ void update_dt_progress(PPUContext& c, u32 car) {
         return;
     }
 
-    if (g_ps.in_pit_lane && (pit_state == 5 || pit_state == 0)) {
+    // Out of the lane again (exit or track) without a stop
+    if (g_ps.in_pit_lane && zone != 3) {
         complete_drive_through(car);
         return;
     }
 
-    if (pit_state == 0) {
+    // The deadline counts on the track only: a car on the entry road is about to serve the penalty
+    if (on_track(zone)) {
         g_ps.stopped_in_box = false;
+        if (cur_lap > g_ps.dt_deadline_lap) {
+            disqualify_unserved_drive_through(c, car, "lap deadline");
+            return;
+        }
         const int laps_left = std::max(0, g_ps.dt_deadline_lap - cur_lap);
         if (laps_left != g_ps.last_banner_laps_left) {
             g_ps.last_banner_laps_left = laps_left;
             update_dt_banner(laps_left);
         }
+    }
+}
+
+// F1CE_PENALTY_TEST (developer, scripted tests with F1CE_AI_DRIVE):
+//   1 = an unserved Drive-Through on the last lap (F1CE_LAST_LAP), so that the race finish disqualifies the car
+//   2 = a Drive-Through and a visit to the pits at the end of the first lap, which serves it
+//   3 = the same, but the car stops in its box (penalty_pitbox_hook off): not served, disqualified after the lap
+int penalty_test_mode() {
+    static const int mode = [] {
+        const char* e = getenv("F1CE_PENALTY_TEST");
+        return e ? atoi(e) : 0;
+    }();
+    return mode;
+}
+
+void penalty_test(u32 car) {
+    const int mode = penalty_test_mode();
+    if (mode >= 2 && g_ps.dt_active && on_track(pit_zone(car))) {
+        // what 0x152990 does for the AI's own cars at the pit entry (track data +0x15C6 = its place): next pit stage
+        // (car +0x8C bits 2-6) = 2, turn in
+        const int at = (s16)ld16(car + 0x60), entry = (s16)ld16(ld32(0x10112988) + 0x15C6);
+        if (at >= entry && at < entry + 5) st32(car + 0x8C, (ld32(car + 0x8C) & 0xFFFF0F83u) | 0x1009u);
+    }
+    // keep a stop with service planned until the car stands in its box (0x125DF8 plans 3 = drive through without one)
+    const u32 zone = pit_zone(car), phase = pit_phase(car);
+    if (mode >= 2 && g_ps.dt_active && !g_ps.stopped_in_box && (zone == 3 || in_lane(zone)) && phase != 4 && phase != 7) {
+        st8(car + 0xF7, 1);
+        st32(car + 0x8C, (ld32(car + 0x8C) & ~2u) | 1u);
+        st32(car + 0x90, (ld32(car + 0x90) & 0xC7FFFFFFu) | (1u << 27));
+    }
+    if (!mode || g_ps.dt_active || g_ps.dq_issued) return;
+    const u32 laps = race_total_laps();
+    const int cur_lap = (int)(s16)ld16(car + 0x5C);
+    if (mode == 1 && laps && cur_lap == (int)laps - 1) issue_drive_through(car, laps, "F1CE_PENALTY_TEST");
+    if (mode >= 2 && laps && cur_lap == 0 && ldf(car + 0x54) > 0.2f && ldf(car + 0x54) < 0.5f) {
+        issue_drive_through(car, laps, "F1CE_PENALTY_TEST");
+        g_ps.dt_deadline_lap = 0;
     }
 }
 
@@ -646,6 +699,7 @@ void wrap_penalty_fn(PPUContext& c, void (*orig)(PPUContext& __restrict), bool u
     strip_rev_limiter(car);
     if (new_pen) on_offence(car, tick, severe_cut);
     if (update_tick) {
+        penalty_test(car);
         update_giveback(car, tick);
         update_dt_progress(c, car);
     }
@@ -653,27 +707,52 @@ void wrap_penalty_fn(PPUContext& c, void (*orig)(PPUContext& __restrict), bool u
 
 }  // namespace
 
-// 0x12B90C(car, position): native classified-finish finalization, also used
-// when skipping to results. Intercept before it sets car+0x68 to 0x04000000:
-// 0x12BBE0 refuses to disqualify a car once any terminal state is set.
-// Real retirements already carry 0x08000000 and keep their original cause.
-bool penalty_finish_hook(PPUContext& c) {
+// An unserved Drive-Through when the car's result becomes final = disqualification. It has to come before the game
+// starts to classify the car, never from inside that (0x12B90C, as up to 0.9): the finish-line code went on and added
+// the car to the results table as a finisher, and the final fill (0x612D08), which adds the disqualified cars itself,
+// added it again. The table has room for 22 cars (0x30 bytes each) and its count right behind them (+0x424): the 23rd
+// entry overwrote the count, and the next writes went to random memory (crash seconds later, anywhere).
+namespace {
+bool unserved_at_result(u32 car) {
     const PenaltyMode mode = penalty_mode();
     if (mode != PenaltyMode::drivethrough && mode != PenaltyMode::strict) return false;
-    const u32 car = (u32)c.r[3];
-    if (!g_ps.dt_active || g_ps.dq_issued || car != g_ps.human_car || !is_human_car(car)) return false;
+    if (!g_ps.dt_active || g_ps.dq_issued || !car || car != g_ps.human_car || !is_human_car(car)) return false;
     ensure_session_fresh(car, cur_session_tick());
+    // (0x04000000 classified, 0x08000000 retired, 0x0C000000 disqualified: the result is already final)
     if (!g_ps.dt_active || (ld32(car + 0x68) & 0x0C000000u) != 0) return false;
-
     // A pit exit and the finish can occur in the same tick. Credit a completed
     // lane pass before judging the pending penalty; entering alone is insufficient.
-    const u32 pit_state = (ld32(car + 0x68) >> 28) & 0xFu;
-    if (g_ps.in_pit_lane && (pit_state == 5 || pit_state == 0)) {
-        complete_drive_through(car);
-        return false;
-    }
-    disqualify_unserved_drive_through(c, car, "race finish");
-    return true; // keep native DSQ; do not overwrite it with a classified finish
+    const u32 zone = pit_zone(car);
+    return !(g_ps.in_pit_lane && !in_lane(zone) && zone != 3);
+}
+}  // namespace
+
+// 0x5EBF30 / 0x607120 (race session, car): a car crosses the line (method +0x70 of the Quick Race and of the
+// championship / career session). When this crossing ends the car's race the penalty is judged first: the handler
+// returns at once for a disqualified car, as after any black flag during the race.
+bool penalty_line_hook(PPUContext& c) {
+    const u32 session = (u32)c.r[3], car = (u32)c.r[4];
+    if (!g_ps.dt_active || !unserved_at_result(car)) return false;
+    if (c.cur_fn == 0x607120 && ld32(session + 0x1D80) != 5) return false;   // (not the race of the weekend)
+    const u32 tl = ld32(session + 0x34);
+    const int running = (int)ld32(tl + 0x1A28) - ld8(tl + 0x1A56) - ld8(tl + 0x1A57) - ld8(tl + 0x1A55);
+    const bool finish = (int)(s16)ld16(car + 0x5C) == (int)ld32(tl + 0x1A24) || ld32(tl + 0x1AC0) == 2 ||
+                        (running == 1 && ld8(car + 0x5E) == 0);
+    if (finish) disqualify_unserved_drive_through(c, car, "race finish");
+    return false;
+}
+
+// 0x614574 (counter, results table, cars): the results are completed with the cars still on track (the race is over or
+// the player skipped the rest). The session's own reaction to a black flag (hand-over, end of race) is left out: the
+// race is ending already (session +0x28 set makes it return at once).
+bool penalty_results_hook(PPUContext& c) {
+    if (!g_ps.dt_active || !unserved_at_result(g_ps.human_car)) return false;
+    const u32 car = g_ps.human_car, session = ld32(car + 0x14);
+    const u32 ending = ld32(session + 0x28);
+    st32(session + 0x28, 1);
+    disqualify_unserved_drive_through(c, car, "results");
+    st32(session + 0x28, ending);
+    return false;
 }
 
 bool penalty_tick_hook(PPUContext& c) {
@@ -708,17 +787,15 @@ bool penalty_issue_hook(PPUContext& c) {
 // (no tyre change / no refuel) and transition straight into pit-exit release (L_151C7C state).
 bool penalty_pitbox_hook(PPUContext& c) {
     static thread_local bool inside = false;
-    if (inside || penalty_mode() == PenaltyMode::original || !g_ps.dt_active) return false;
+    if (inside || penalty_mode() == PenaltyMode::original || !g_ps.dt_active || penalty_test_mode() == 3) return false;
 
     const u32 pit_obj = (u32)c.r[3];
     if (!pit_obj || !mem::readable(pit_obj + 8, 4)) return false;
     const u32 car = ld32(pit_obj + 8);
     if (car != g_ps.human_car || !is_human_car(car)) return false;
 
-    const u32 pit_state = (ld32(car + 0x68) >> 28) & 0xFu;
-    if (pit_state != 2) return false;
-
     g_ps.in_pit_lane = true;
+    LOG_I("penalty: Drive-Through pending: the car passes its pit box without a stop");
     // Apply exact L_151C7C pass-through state (release straight to pit exit without calling 0x121870 service)
     u32 c140 = ld32(car + 140);
     c140 = (c140 & ~0x7Cu) | 0x0Cu | 0x02u;
