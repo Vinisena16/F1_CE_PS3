@@ -53,6 +53,8 @@ __attribute__((weak)) void sub_001BFDB0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000CB0E4(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0010D3E8(PPUContext& __restrict c);
 bool hle_2006_tyres_enabled();
+bool hle_tyre_rule_enabled();
+u32 hle_tyre_rule_grid_compound(u32 tl, u32 slot, u8 total_stops);
 void reliability_grid_start(u32 track_logic);
 __attribute__((weak)) void sub_0011E7B0(PPUContext& __restrict c);
 __attribute__((weak)) void sub_000E22B0(PPUContext& __restrict c);
@@ -926,14 +928,16 @@ bool career_trial_target_hook(PPUContext& c) {
 bool ai_pit_strategies_hook(PPUContext& c) {
     static thread_local bool inside = false;
     if (!inside) reliability_grid_start((u32)c.r[3]);
-    if (inside || (!strategies_enabled() && !hle_2006_tyres_enabled())) return false;
+    if (inside || (!strategies_enabled() && !hle_2006_tyres_enabled() && !hle_tyre_rule_enabled())) return false;
     const u32 track_logic = (u32)c.r[3];
     inside = true;
     sub_000CB0E4(c);
     inside = false;
     if (strategies_enabled()) diversify_pit_strategies(c, track_logic);
     // Grid tyres may already be fitted when retail assigns the pit strategy. Only revisit dry AI tyres.
-    if (hle_2006_tyres_enabled() && sub_0010D3E8 && track_logic &&
+    const bool revisit_2006 = hle_2006_tyres_enabled();
+    const bool revisit_2007 = hle_tyre_rule_enabled();
+    if ((revisit_2006 || revisit_2007) && sub_0010D3E8 && track_logic &&
         mem::readable(track_logic + 0x1AC8, 11 * 12) && (ld64(track_logic + 2056) & (1ull << 61))) {
         const auto humans = collect_human_entities();
         unsigned hard = 0, soft = 0;
@@ -943,7 +947,16 @@ bool ai_pit_strategies_hook(PPUContext& c) {
                 if (!car || !mem::readable(car, 0xA0) || is_human_car(track_logic, car, humans)) continue;
                 const u32 phys = ld32(car + 28);
                 if (!phys || !mem::readable(phys + 2489, 2) || ld8(phys + 2489) != 0) continue;
-                const u32 compound = ld8(car + 0x9F) >= 2 ? 1u : 0u;
+                const u8 stops = ld8(car + 0x9F);
+                u32 compound = 0u;
+                if (revisit_2007) {
+                    if (stops == 0) continue;
+                    const u32 slot = ld32(car + 0x6C);
+                    if (slot >= 22) continue;
+                    compound = hle_tyre_rule_grid_compound(track_logic, slot, stops);
+                } else {
+                    compound = stops >= 2 ? 1u : 0u;
+                }
                 if (ld8(phys + 2490) != compound) {
                     PPUContext mount = c;
                     mount.r[3] = phys;
@@ -956,7 +969,8 @@ bool ai_pit_strategies_hook(PPUContext& c) {
                 else ++hard;
             }
         }
-        LOG_I("tyre_rule 2006: race grid after strategy assignment: %u Soft, %u Hard (dry AI)", soft, hard);
+        LOG_I("tyre_rule %s: race grid after strategy assignment: %u Soft, %u Hard (dry AI)",
+              revisit_2007 ? "2007+" : "2006", soft, hard);
     }
     return true;
 }
