@@ -85,6 +85,7 @@ set(RUNTIME_SOURCES
   runtime/hle_physics.cpp
   runtime/hle_handling.cpp
   runtime/hle_ai.cpp
+  runtime/hle_soft_tyres.cpp
   runtime/hle_penalties.cpp
   runtime/hle_mfd.cpp
   runtime/hle_career_suspend.cpp

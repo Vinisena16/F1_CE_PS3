@@ -28,10 +28,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
 
@@ -45,8 +47,329 @@ std::string lower(std::string s) {
     return s;
 }
 u64 align_up(u64 v) { return (v + ALIGN - 1) & ~(ALIGN - 1); }
+u16 be16(const u8* p) { return (u16)((u16)p[0] << 8 | p[1]); }
 u32 be32(const u8* p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
 void put_be32(u8* p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
+
+// LZSS decoder matching the game's Wad reader (0x41208) and tools/wad.py.
+std::vector<u8> lzss_decode(const u8* src, size_t src_len, size_t out_size) {
+    std::vector<u8> out;
+    out.reserve(out_size);
+    size_t bit_pos = 0;
+    const size_t total_bits = src_len * 8;
+    auto read_bits = [&](int n) -> u32 {
+        u32 v = 0;
+        for (int i = 0; i < n; ++i) {
+            u32 b = 0;
+            if (bit_pos < total_bits) b = (src[bit_pos >> 3] >> (7 - (bit_pos & 7))) & 1u;
+            ++bit_pos;
+            v = (v << 1) | b;
+        }
+        return v;
+    };
+    while (out.size() < out_size) {
+        if (read_bits(1)) {
+            out.push_back((u8)read_bits(8));
+        } else {
+            const u32 wp = read_bits(13);
+            const u32 ln = read_bits(4) + 3;
+            const int n = (int)out.size();
+            const int start = n - 1 - ((n - (int)wp) & 0x1FFF);
+            for (u32 k = 0; k < ln && out.size() < out_size; ++k) {
+                const int j = start + (int)k;
+                out.push_back(j >= 0 && j < (int)out.size() ? out[(size_t)j] : 0);
+            }
+        }
+    }
+    return out;
+}
+
+// DXT1 helpers for on-the-fly Soft tyre GTF synthesis (2007-08 white groove, 2009+ green sidewall).
+u16 pack_rgb565(int r, int g, int b) {
+    r = std::clamp(r, 0, 255);
+    g = std::clamp(g, 0, 255);
+    b = std::clamp(b, 0, 255);
+    return (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+void unpack_rgb565(u16 c, int& r, int& g, int& b) {
+    const int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+    r = (r5 << 3) | (r5 >> 2);
+    g = (g6 << 2) | (g6 >> 4);
+    b = (b5 << 3) | (b5 >> 2);
+}
+void decode_dxt1_block(const u8* blk, u8 rgb[16][3]) {
+    const u16 c0 = (u16)(blk[0] | (blk[1] << 8));
+    const u16 c1 = (u16)(blk[2] | (blk[3] << 8));
+    const u32 bits = (u32)blk[4] | ((u32)blk[5] << 8) | ((u32)blk[6] << 16) | ((u32)blk[7] << 24);
+    int pal[4][3];
+    unpack_rgb565(c0, pal[0][0], pal[0][1], pal[0][2]);
+    unpack_rgb565(c1, pal[1][0], pal[1][1], pal[1][2]);
+    if (c0 > c1) {
+        for (int k = 0; k < 3; ++k) {
+            pal[2][k] = (2 * pal[0][k] + pal[1][k] + 1) / 3;
+            pal[3][k] = (pal[0][k] + 2 * pal[1][k] + 1) / 3;
+        }
+    } else {
+        for (int k = 0; k < 3; ++k) {
+            pal[2][k] = (pal[0][k] + pal[1][k]) / 2;
+            pal[3][k] = 0;
+        }
+    }
+    for (int i = 0; i < 16; ++i) {
+        const u32 idx = (bits >> (2 * i)) & 3u;
+        rgb[i][0] = (u8)pal[idx][0];
+        rgb[i][1] = (u8)pal[idx][1];
+        rgb[i][2] = (u8)pal[idx][2];
+    }
+}
+void encode_dxt1_block(const u8 rgb[16][3], u8* blk) {
+    int lo_i = 0, hi_i = 0;
+    int lo_l = 1 << 30, hi_l = -1;
+    for (int i = 0; i < 16; ++i) {
+        const int lum = rgb[i][0] * 77 + rgb[i][1] * 150 + rgb[i][2] * 29;
+        if (lum < lo_l) { lo_l = lum; lo_i = i; }
+        if (lum > hi_l) { hi_l = lum; hi_i = i; }
+    }
+    u16 c0 = pack_rgb565(rgb[hi_i][0], rgb[hi_i][1], rgb[hi_i][2]);
+    u16 c1 = pack_rgb565(rgb[lo_i][0], rgb[lo_i][1], rgb[lo_i][2]);
+    if (c0 < c1) std::swap(c0, c1);
+    u32 bits = 0;
+    if (c0 != c1) {
+        int pal[4][3];
+        unpack_rgb565(c0, pal[0][0], pal[0][1], pal[0][2]);
+        unpack_rgb565(c1, pal[1][0], pal[1][1], pal[1][2]);
+        for (int k = 0; k < 3; ++k) {
+            pal[2][k] = (2 * pal[0][k] + pal[1][k] + 1) / 3;
+            pal[3][k] = (pal[0][k] + 2 * pal[1][k] + 1) / 3;
+        }
+        for (int i = 0; i < 16; ++i) {
+            int best = 0, best_d = 1 << 30;
+            for (int p = 0; p < 4; ++p) {
+                const int dr = (int)rgb[i][0] - pal[p][0];
+                const int dg = (int)rgb[i][1] - pal[p][1];
+                const int db = (int)rgb[i][2] - pal[p][2];
+                const int d = dr * dr + dg * dg + db * db;
+                if (d < best_d) { best_d = d; best = p; }
+            }
+            bits |= ((u32)best << (2 * i));
+        }
+    }
+    blk[0] = (u8)(c0 & 0xFF); blk[1] = (u8)(c0 >> 8);
+    blk[2] = (u8)(c1 & 0xFF); blk[3] = (u8)(c1 >> 8);
+    blk[4] = (u8)(bits & 0xFF); blk[5] = (u8)((bits >> 8) & 0xFF);
+    blk[6] = (u8)((bits >> 16) & 0xFF); blk[7] = (u8)((bits >> 24) & 0xFF);
+}
+
+bool gtf_paint_white_groove(std::vector<u8>& gtf) {
+    if (gtf.size() < 36) return false;
+    const u32 data_off = be32(&gtf[16]);
+    const u32 data_sz = be32(&gtf[20]);
+    const u8 fmt = gtf[24];
+    const u8 mips = gtf[25];
+    const u16 w0 = be16(&gtf[32]);
+    const u16 h0 = be16(&gtf[34]);
+    if (fmt != 0x86 || w0 < 8 || h0 < 4 || data_off + data_sz > gtf.size()) return false;
+    const u16 c0 = pack_rgb565(255, 255, 255);
+    const u16 c1 = pack_rgb565(240, 240, 240);  // c0 > c1 ensures strictly opaque 4-color DXT1 mode
+    u8 solid_white[8] = {(u8)(c0 & 0xFF), (u8)(c0 >> 8),
+                         (u8)(c1 & 0xFF), (u8)(c1 >> 8), 0, 0, 0, 0};
+    size_t off = data_off;
+    u32 mw = w0, mh = h0;
+    for (u8 m = 0; m < mips; ++m) {
+        const u32 bx_n = std::max<u32>(1, (mw + 3) / 4);
+        const u32 by_n = std::max<u32>(1, (mh + 3) / 4);
+        const size_t mip_sz = (size_t)bx_n * by_n * 8;
+        if (off + mip_sz > gtf.size()) break;
+        if (mw >= 16 && mh >= 4) {
+            // Paint the inner-middle groove (groove 2: x in [99..108] at 256px -> blocks x in [96..111], u in [0.375, 0.4375]).
+            for (u32 by = 0; by < by_n; ++by) {
+                for (u32 bx = 0; bx < bx_n; ++bx) {
+                    const float u_mid = ((float)bx * 4.0f + 2.0f) / (float)mw;
+                    if (u_mid >= 0.375f && u_mid <= 0.4375f) {
+                        memcpy(&gtf[off + ((size_t)by * bx_n + bx) * 8], solid_white, 8);
+                    }
+                }
+            }
+        }
+        off += mip_sz;
+        mw = std::max<u32>(1, mw >> 1);
+        mh = std::max<u32>(1, mh >> 1);
+    }
+    return true;
+}
+
+bool gtf_paint_green_sidewall(std::vector<u8>& gtf) {
+    if (gtf.size() < 36) return false;
+    const u32 data_off = be32(&gtf[16]);
+    const u32 data_sz = be32(&gtf[20]);
+    const u8 fmt = gtf[24];
+    const u8 mips = gtf[25];
+    const u16 w0 = be16(&gtf[32]);
+    const u16 h0 = be16(&gtf[34]);
+    if (fmt != 0x86 || w0 < 16 || h0 < 8 || data_off + data_sz > gtf.size()) return false;
+    constexpr float kRIn = 0.432f, kROut = 0.468f, kAA = 0.004f;
+    constexpr float kGr = 38.0f, kGg = 196.0f, kGb = 56.0f;
+    size_t off = data_off;
+    u32 mw = w0, mh = h0;
+    for (u8 m = 0; m < mips; ++m) {
+        const u32 bx_n = std::max<u32>(1, (mw + 3) / 4);
+        const u32 by_n = std::max<u32>(1, (mh + 3) / 4);
+        const size_t mip_sz = (size_t)bx_n * by_n * 8;
+        if (off + mip_sz > gtf.size()) break;
+        if (mw >= 16 && mh >= 8) {
+            const float half_w = (float)mw * 0.5f;
+            const float inv_hw = 1.0f / half_w;
+            const float inv_h = 1.0f / (float)mh;
+            for (u32 by = 0; by < by_n; ++by) {
+                for (u32 bx = 0; bx < bx_n; ++bx) {
+                    float alpha[16];
+                    bool hit = false;
+                    for (int py = 0; py < 4; ++py) {
+                        const float v = ((float)(by * 4 + py) + 0.5f) * inv_h;
+                        for (int px = 0; px < 4; ++px) {
+                            const float xf = (float)(bx * 4 + px) + 0.5f;
+                            const bool right = xf >= half_w;
+                            const float u = (right ? (xf - half_w) : xf) * inv_hw;
+                            const float cx = right ? 0.4951f : 0.4854f;
+                            const float cy = right ? 0.5020f : 0.5000f;
+                            const float du = u - cx, dv = v - cy;
+                            const float r = std::sqrt(du * du + dv * dv);
+                            float a = 0.0f;
+                            if (r >= kRIn - kAA && r <= kROut + kAA) {
+                                const float a_in = std::clamp((r - (kRIn - kAA)) / (2.0f * kAA), 0.0f, 1.0f);
+                                const float a_out = std::clamp(((kROut + kAA) - r) / (2.0f * kAA), 0.0f, 1.0f);
+                                a = std::min(a_in, a_out);
+                                if (a > 0.001f) hit = true;
+                            }
+                            alpha[py * 4 + px] = a;
+                        }
+                    }
+                    if (!hit) continue;
+                    u8* blk = &gtf[off + ((size_t)by * bx_n + bx) * 8];
+                    u8 rgb[16][3];
+                    decode_dxt1_block(blk, rgb);
+                    for (int i = 0; i < 16; ++i) {
+                        const float a = alpha[i];
+                        if (a <= 0.001f) continue;
+                        rgb[i][0] = (u8)std::clamp((int)std::lround(rgb[i][0] * (1.0f - a) + kGr * a), 0, 255);
+                        rgb[i][1] = (u8)std::clamp((int)std::lround(rgb[i][1] * (1.0f - a) + kGg * a), 0, 255);
+                        rgb[i][2] = (u8)std::clamp((int)std::lround(rgb[i][2] * (1.0f - a) + kGb * a), 0, 255);
+                    }
+                    encode_dxt1_block(rgb, blk);
+                }
+            }
+        }
+        off += mip_sz;
+        mw = std::max<u32>(1, mw >> 1);
+        mh = std::max<u32>(1, mh >> 1);
+    }
+    return true;
+}
+
+// Smooths out the 4 grooves in Default_TyreTred_Dry_Blur*_{CA,S,N}.gtf to produce glass-smooth 2009+ slicks.
+// Handles both DXT1 (fmt=0x86, 8 B/block: CA and S) and DXT5nm (fmt=0x88, 16 B/block: normal map N).
+bool gtf_make_slick_tred(std::vector<u8>& gtf, bool is_normal) {
+    if (gtf.size() < 36) return false;
+    const u32 data_off = be32(&gtf[16]);
+    const u32 data_sz = be32(&gtf[20]);
+    const u8 fmt = gtf[24];
+    const u8 mips = gtf[25];
+    const u16 w0 = be16(&gtf[32]);
+    const u16 h0 = be16(&gtf[34]);
+    const size_t blk_sz = (fmt == 0x86) ? 8 : (fmt == 0x88) ? 16 : 0;
+    if (blk_sz == 0 || w0 < 16 || h0 < 4 || data_off + data_sz > gtf.size()) return false;
+    size_t off = data_off;
+    u32 mw = w0, mh = h0;
+    for (u8 m = 0; m < mips; ++m) {
+        const u32 bx_n = std::max<u32>(1, (mw + 3) / 4);
+        const u32 by_n = std::max<u32>(1, (mh + 3) / 4);
+        const size_t mip_sz = (size_t)bx_n * by_n * blk_sz;
+        if (off + mip_sz > gtf.size()) break;
+        if (mw >= 16 && mh >= 4) {
+            const u32 x0 = (u32)std::lround((float)bx_n * 0.09f);
+            const u32 x1 = (u32)std::lround((float)bx_n * 0.91f);
+            if (!is_normal) {
+                // Copy clean center rubber band (u ~ 0.47..0.53, between groove 2 & 3) across the grooved span.
+                const u32 ref_bx = bx_n / 2;
+                for (u32 by = 0; by < by_n; ++by) {
+                    const u8* ref = &gtf[off + ((size_t)by * bx_n + ref_bx) * blk_sz];
+                    for (u32 bx = x0; bx < x1; ++bx) {
+                        if (bx == ref_bx) continue;
+                        memcpy(&gtf[off + ((size_t)by * bx_n + bx) * blk_sz], ref, blk_sz);
+                    }
+                }
+            } else {
+                // Fit a continuous linear normal gradient from left shoulder to right shoulder (zero groove bevels).
+                const u32 r_bx = std::min(x1, bx_n - 1);
+                const u8* l_blk = &gtf[off + (size_t)x0 * blk_sz];
+                const u8* r_blk = &gtf[off + (size_t)r_bx * blk_sz];
+                const size_t rgb_off = (fmt == 0x88) ? 8 : 0;
+                u8 left_rgb[16][3], right_rgb[16][3];
+                decode_dxt1_block(l_blk + rgb_off, left_rgb);
+                decode_dxt1_block(r_blk + rgb_off, right_rgb);
+                float l_avg[3] = {0, 0, 0}, r_avg[3] = {0, 0, 0};
+                for (int i = 0; i < 16; ++i) {
+                    for (int k = 0; k < 3; ++k) { l_avg[k] += left_rgb[i][k]; r_avg[k] += right_rgb[i][k]; }
+                }
+                for (int k = 0; k < 3; ++k) { l_avg[k] /= 16.0f; r_avg[k] /= 16.0f; }
+                const float a_left  = (fmt == 0x88) ? 0.5f * ((float)l_blk[0] + (float)l_blk[1]) : 128.0f;
+                const float a_right = (fmt == 0x88) ? 0.5f * ((float)r_blk[0] + (float)r_blk[1]) : 128.0f;
+                const float span = std::max(1.0f, (float)(x1 - x0));
+                for (u32 bx = x0; bx < x1; ++bx) {
+                    const float t_mid = ((float)(bx - x0) + 0.5f) / span;
+                    const int nr = std::clamp((int)std::lround(l_avg[0] + (r_avg[0] - l_avg[0]) * t_mid), 0, 255);
+                    const int ng = std::clamp((int)std::lround(l_avg[1] + (r_avg[1] - l_avg[1]) * t_mid), 0, 255);
+                    const int nb = std::clamp((int)std::lround(l_avg[2] + (r_avg[2] - l_avg[2]) * t_mid), 0, 255);
+                    const u16 c = pack_rgb565(nr, ng, nb);
+                    u8 blk[16] = {};
+                    if (fmt == 0x88) {
+                        const int a_lo = std::clamp((int)std::lround(a_left + (a_right - a_left) * ((float)(bx - x0) / span)), 0, 255);
+                        const int a_hi = std::clamp((int)std::lround(a_left + (a_right - a_left) * ((float)(bx - x0 + 1) / span)), 0, 255);
+                        const u8 a0 = (u8)std::max(a_lo, a_hi);
+                        const u8 a1 = (u8)std::min(a_lo, a_hi);
+                        blk[0] = a0;
+                        blk[1] = a1;
+                        if (a0 > a1) {
+                            const bool asc = (a_hi >= a_lo);
+                            // 8-value DXT5 alpha ramp: idx 0=a0, 1=a1, 2=6/7 a0+1/7 a1 .. 7=1/7 a0+6/7 a1
+                            const u8 col_idx[4] = {
+                                asc ? (u8)1 : (u8)0,
+                                asc ? (u8)6 : (u8)3,
+                                asc ? (u8)4 : (u8)5,
+                                asc ? (u8)0 : (u8)1,
+                            };
+                            u64 abits = 0;
+                            for (int py = 0; py < 4; ++py) {
+                                for (int px = 0; px < 4; ++px) {
+                                    abits |= ((u64)col_idx[px] << (3 * (py * 4 + px)));
+                                }
+                            }
+                            for (int k = 0; k < 6; ++k) blk[2 + k] = (u8)((abits >> (8 * k)) & 0xFF);
+                        }
+                    }
+                    blk[rgb_off + 0] = (u8)(c & 0xFF);
+                    blk[rgb_off + 1] = (u8)(c >> 8);
+                    blk[rgb_off + 2] = (u8)(c & 0xFF);
+                    blk[rgb_off + 3] = (u8)(c >> 8);
+                    for (u32 by = 0; by < by_n; ++by) {
+                        memcpy(&gtf[off + ((size_t)by * bx_n + bx) * blk_sz], blk, blk_sz);
+                    }
+                }
+            }
+        }
+        off += mip_sz;
+        mw = std::max<u32>(1, mw >> 1);
+        mh = std::max<u32>(1, mh >> 1);
+    }
+    return true;
+}
+
+std::mutex g_soft_hashes_mu;
+std::unordered_set<u32> g_soft_hashes;
+void record_soft_hash(u32 h) {
+    std::lock_guard lk(g_soft_hashes_mu);
+    g_soft_hashes.insert(h);
+}
 
 FILE* open_read(const stdfs::path& p) {
 #ifdef _WIN32
@@ -183,12 +506,41 @@ struct WadLayout {
     std::vector<u8> head;            // rebuilt header + table, padded to `base`
     u64 base = 0;                    // virtual offset of the original file's byte 0
     u64 orig_size = 0;
-    struct Added { u64 off, size; stdfs::path path; };
+    struct Added { u64 off, size; stdfs::path path; std::vector<u8> mem; };
     std::vector<Added> added;        // ascending offsets
     u64 total = 0;
 };
 
-std::shared_ptr<const WadLayout> build_layout(const std::string& host, const std::map<u32, stdfs::path>& repl) {
+bool read_wad_entry_bytes(FILE* base_f, const std::vector<u8>& tab, const std::map<u32, size_t>& slot,
+                          const std::map<u32, stdfs::path>& repl, u32 h, std::vector<u8>& out) {
+    auto r = repl.find(h);
+    if (r != repl.end()) {
+        std::error_code ec;
+        const u64 sz = stdfs::file_size(r->second, ec);
+        if (ec || sz == 0 || sz > 32 * 1024 * 1024) return false;
+        FILE* pf = open_read(r->second);
+        if (!pf) return false;
+        out.resize((size_t)sz);
+        const bool ok = fread(out.data(), 1, out.size(), pf) == out.size();
+        fclose(pf);
+        return ok;
+    }
+    auto s = slot.find(h);
+    if (s == slot.end()) return false;
+    const u8* e = &tab[s->second * 16];
+    const u32 off = be32(e + 4);
+    const u32 sz = be32(e + 8);
+    const u32 stored = be32(e + 12);
+    if (sz == 0 || sz > 32 * 1024 * 1024 || stored == 0 || stored > 32 * 1024 * 1024) return false;
+    if (!seek(base_f, off)) return false;
+    std::vector<u8> raw(stored);
+    if (fread(raw.data(), 1, raw.size(), base_f) != raw.size()) return false;
+    out = (stored == sz) ? std::move(raw) : lzss_decode(raw.data(), raw.size(), sz);
+    return out.size() == sz;
+}
+
+std::shared_ptr<const WadLayout> build_layout(const std::string& host, const std::map<u32, stdfs::path>& repl,
+                                              const std::string& wad_fname_lower) {
     FILE* f = open_read(stdfs::u8path(host));
     if (!f) return nullptr;
     u8 hdr[8];
@@ -201,17 +553,98 @@ std::shared_ptr<const WadLayout> build_layout(const std::string& host, const std
     } else ok = false;
     std::error_code ec;
     u64 orig_size = stdfs::file_size(stdfs::u8path(host), ec);
-    fclose(f);
     if (!ok || ec) {
+        fclose(f);
         LOG_W("mods: %s is not an archive, left as is", host.c_str());
         return nullptr;
     }
-    auto L = std::make_shared<WadLayout>();
     std::map<u32, size_t> slot;                                  // hash -> entry index
     for (u32 i = 0; i < count; i++) slot[be32(&tab[i * 16])] = i;
+
+    std::map<u32, std::vector<u8>> mem_repl;
+    const auto stv = mods::soft_tyre_visuals();
+    if ((wad_fname_lower == "offline.wad" || wad_fname_lower == "stream.wad") &&
+        (stv == mods::SoftTyreVisuals::white_groove_2007 ||
+         stv == mods::SoftTyreVisuals::green_sidewall_2009 ||
+         stv == mods::SoftTyreVisuals::slick_green_2009)) {
+        if (stv == mods::SoftTyreVisuals::white_groove_2007) {
+            const u32 h_dst = mods::name_hash("Models/TextureSwaps/Wheels/Tred/Default_TyreTred_DrySoft_Blur0_CA.gtf");
+            if (!repl.count(h_dst)) {
+                const u32 h_src = mods::name_hash("Models/TextureSwaps/Wheels/Tred/Default_TyreTred_Dry_Blur0_CA.gtf");
+                std::vector<u8> bytes;
+                if (read_wad_entry_bytes(f, tab, slot, repl, h_src, bytes) && gtf_paint_white_groove(bytes)) {
+                    mem_repl[h_dst] = std::move(bytes);
+                    record_soft_hash(h_dst);
+                }
+            }
+        } else {
+            // 2009+ Green sidewall (Soft); if slick_green_2009, also convert Dry treads (CA/N/S) to smooth slicks.
+            if (stv == mods::SoftTyreVisuals::slick_green_2009) {
+                for (int b = 0; b < 3; ++b) {
+                    const struct { const char* suf; bool is_normal; } kKinds[] = {
+                        {"CA", false}, {"S", false}, {"N", true},
+                    };
+                    for (const auto& k : kKinds) {
+                        char p[128];
+                        snprintf(p, sizeof p, "Models/TextureSwaps/Wheels/Tred/Default_TyreTred_Dry_Blur%d_%s.gtf", b, k.suf);
+                        const u32 h = mods::name_hash(p);
+                        std::vector<u8> bytes;
+                        if (read_wad_entry_bytes(f, tab, slot, repl, h, bytes) && gtf_make_slick_tred(bytes, k.is_normal)) {
+                            mem_repl[h] = std::move(bytes);
+                        }
+                    }
+                }
+            }
+            for (const char* maker : {"BS", "M"}) {
+                for (int b = 0; b < 4; ++b) {
+                    char dst_p[128], src_p[128];
+                    snprintf(dst_p, sizeof dst_p,
+                             "Models/TextureSwaps/Wheels/SideWalls/Default_SideWall_%s_Soft_Blur%d.gtf", maker, b);
+                    snprintf(src_p, sizeof src_p,
+                             "Models/TextureSwaps/Wheels/SideWalls/Default_SideWall_%s_Blur%d.gtf", maker, b);
+                    const u32 h_dst = mods::name_hash(dst_p);
+                    if (!repl.count(h_dst)) {
+                        const u32 h_src = mods::name_hash(src_p);
+                        std::vector<u8> bytes;
+                        if (read_wad_entry_bytes(f, tab, slot, repl, h_src, bytes) && gtf_paint_green_sidewall(bytes)) {
+                            mem_repl[h_dst] = std::move(bytes);
+                            record_soft_hash(h_dst);
+                        }
+                    }
+                }
+            }
+            // Also synthesize Soft green sidewalls for 0.9 custom tyre makers (<Name>_SideWall_Blur0..3.gtf).
+            for (const auto& [h_src, p_src] : repl) {
+                if (slot.count(h_src)) continue;  // skip stock/classic sidewalls
+                const std::string fn = lower(PATH_STR(p_src.filename()));
+                const size_t pos = fn.find("_sidewall_blur");
+                if (pos == std::string::npos || fn.find("_soft_blur") != std::string::npos) continue;
+                if (fn.size() != pos + 19 || fn.compare(fn.size() - 4, 4, ".gtf") != 0) continue;
+                const char blur_ch = fn[pos + 14];
+                if (blur_ch < '0' || blur_ch > '3') continue;
+                const std::string dst_p = "Models/TextureSwaps/Wheels/SideWalls/" +
+                                          fn.substr(0, pos + 9) + "_Soft_Blur" + blur_ch + ".gtf";
+                const u32 h_dst = mods::name_hash(dst_p);
+                if (!repl.count(h_dst) && !mem_repl.count(h_dst)) {
+                    std::vector<u8> bytes;
+                    if (read_wad_entry_bytes(f, tab, slot, repl, h_src, bytes) && gtf_paint_green_sidewall(bytes)) {
+                        mem_repl[h_dst] = std::move(bytes);
+                        record_soft_hash(h_dst);
+                    }
+                }
+            }
+        }
+    }
+    fclose(f);
+
+    if (repl.empty() && mem_repl.empty()) return nullptr;
+
+    auto L = std::make_shared<WadLayout>();
     size_t n_new = 0;
     for (auto& [h, p] : repl)
         if (!slot.count(h)) n_new++;
+    for (auto& [h, b] : mem_repl)
+        if (!slot.count(h) && !repl.count(h)) n_new++;
     u32 n = count + (u32)n_new;
     L->base = align_up(8 + (u64)n * 16);
     L->orig_size = orig_size;
@@ -236,7 +669,20 @@ std::shared_ptr<const WadLayout> build_layout(const std::string& host, const std
         put_be32(e + 4, (u32)off);
         put_be32(e + 8, (u32)sz);
         put_be32(e + 12, (u32)sz);                               // stored == size: the game reads it raw
-        L->added.push_back({off, sz, p});
+        L->added.push_back({off, sz, p, {}});
+        off = align_up(off + sz);
+    }
+    for (auto& [h, bytes] : mem_repl) {
+        const u64 sz = bytes.size();
+        if (sz == 0 || sz >= 0xFFFFFFFFull) continue;
+        auto s = slot.find(h);
+        u8* e = &L->head[8 + (s != slot.end() ? s->second : next++) * 16];
+        replaced += s != slot.end();
+        put_be32(e, h);
+        put_be32(e + 4, (u32)off);
+        put_be32(e + 8, (u32)sz);
+        put_be32(e + 12, (u32)sz);
+        L->added.push_back({off, sz, {}, std::move(bytes)});
         off = align_up(off + sz);
     }
     L->total = off;
@@ -251,15 +697,21 @@ std::shared_ptr<const WadLayout> build_layout(const std::string& host, const std
 
 std::shared_ptr<const WadLayout> layout_for(const std::string& host) {
     const auto& ix = index();
-    if (ix.wads.empty()) return nullptr;
-    auto w = ix.wads.find(lower(PATH_STR(stdfs::u8path(host).filename())));
-    if (w == ix.wads.end()) return nullptr;
+    const std::string fname = lower(PATH_STR(stdfs::u8path(host).filename()));
+    const auto w = ix.wads.find(fname);
+    const auto stv = mods::soft_tyre_visuals();
+    const bool need_soft = (stv == mods::SoftTyreVisuals::white_groove_2007 ||
+                            stv == mods::SoftTyreVisuals::green_sidewall_2009 ||
+                            stv == mods::SoftTyreVisuals::slick_green_2009) &&
+                           (fname == "offline.wad" || fname == "stream.wad");
+    if (w == ix.wads.end() && !need_soft) return nullptr;
     static std::mutex m;
     static std::unordered_map<std::string, std::shared_ptr<const WadLayout>> cache;
     std::lock_guard lk(m);
     auto c = cache.find(host);
     if (c != cache.end()) return c->second;
-    return cache[host] = build_layout(host, w->second);
+    static const std::map<u32, stdfs::path> kEmpty;
+    return cache[host] = build_layout(host, w != ix.wads.end() ? w->second : kEmpty, fname);
 }
 
 struct VirtualWad final : mods::VirtualFile {
@@ -291,14 +743,18 @@ struct VirtualWad final : mods::VirtualFile {
                 size_t i = (size_t)(it - L->added.begin());
                 if (i > 0 && off < L->added[i - 1].off + L->added[i - 1].size) {
                     const auto& a = L->added[i - 1];
-                    if (cur_i != i - 1) {
-                        if (cur) fclose(cur);
-                        cur = open_read(a.path);
-                        cur_i = i - 1;
-                    }
                     got = (size_t)std::min<u64>(want, a.off + a.size - off);
-                    got = cur && seek(cur, off - a.off) ? fread(out + done, 1, got, cur) : 0;
-                    if (!got) break;
+                    if (!a.mem.empty()) {
+                        memcpy(out + done, a.mem.data() + (off - a.off), got);
+                    } else {
+                        if (cur_i != i - 1) {
+                            if (cur) fclose(cur);
+                            cur = open_read(a.path);
+                            cur_i = i - 1;
+                        }
+                        got = cur && seek(cur, off - a.off) ? fread(out + done, 1, got, cur) : 0;
+                        if (!got) break;
+                    }
                 } else {
                     u64 end = i < L->added.size() ? L->added[i].off : L->total;
                     got = (size_t)std::min<u64>(want, end - off);
@@ -834,6 +1290,47 @@ const std::map<u32, std::string>& mods::driver_codes() {
         return codes;
     }();
     return v;
+}
+
+mods::SoftTyreVisuals mods::soft_tyre_visuals() {
+    static const SoftTyreVisuals mode = [] {
+        const char* e = getenv("F1CE_SOFT_TYRE_VISUALS");
+        if (!e || !*e) return SoftTyreVisuals::off;
+        const std::string s = lower(e);
+        if (s == "0" || s == "off" || s == "original") return SoftTyreVisuals::off;
+        if (s == "pack" || s == "custom") {
+            LOG_I("soft tyre visuals: enabled (custom from season pack)");
+            return SoftTyreVisuals::pack;
+        }
+        if (s == "2007" || s == "white" || s == "groove") {
+            LOG_I("soft tyre visuals: enabled (2007-08 white groove preset)");
+            return SoftTyreVisuals::white_groove_2007;
+        }
+        if (s == "2009_slick" || s == "slick" || s == "slick_2009") {
+            LOG_I("soft tyre visuals: enabled (2009+ slicks + green sidewall preset)");
+            return SoftTyreVisuals::slick_green_2009;
+        }
+        if (s == "2009" || s == "green" || s == "sidewall") {
+            LOG_I("soft tyre visuals: enabled (2009+ green sidewall preset)");
+            return SoftTyreVisuals::green_sidewall_2009;
+        }
+        return SoftTyreVisuals::off;
+    }();
+    return mode;
+}
+
+bool mods::has_soft_tyre_entry(u32 hash) {
+    if (soft_tyre_visuals() == SoftTyreVisuals::off) return false;
+    {
+        std::lock_guard lk(g_soft_hashes_mu);
+        if (g_soft_hashes.count(hash)) return true;
+    }
+    const auto& ix = index();
+    for (const char* wad_name : {"offline.wad", "stream.wad"}) {
+        auto wit = ix.wads.find(wad_name);
+        if (wit != ix.wads.end() && wit->second.count(hash)) return true;
+    }
+    return false;
 }
 
 // probe at 0x4A528: Wad::open (0x4A4B8, r30 = the archive) is about to hash the entry name, r4 = {u32 length,

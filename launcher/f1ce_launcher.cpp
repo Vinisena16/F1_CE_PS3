@@ -253,6 +253,15 @@ Combo g_combos[] = {
      L"2006 Realistic gives AI Soft tyres in dry practice and qualifying and selects race tyres by stop count. "
      L"2007+ splits AI dry tyres across Soft and Hard and enforces the mandatory "
      L"two-compound rule for player and AI in dry races (automatically waived in wet races)."},
+    {L"Soft tyre visuals", L"F1CE_SOFT_TYRE_VISUALS",
+     {{L"Off (original)", nullptr},
+      {L"2007-08 White groove (Soft)", L"2007"},
+      {L"2009+ Green sidewall (Soft)", L"2009"},
+      {L"2009+ Slicks + Green sidewall (Soft)", L"2009_slick"},
+      {L"From Season Pack (custom)", L"pack"}}, 0, GAME,
+     L"Visually distinguishes Dry Soft tyres from Dry Hard tyres per car (player, AI, and pit stops). "
+     L"2007-08 paints the inner groove white on Soft tyres; 2009+ adds a green sidewall ring on Soft tyres "
+     L"(optionally converting dry treads to smooth slicks on top of any pack). Custom loads pack *Soft*.gtf files."},
     {L"Dynamic weather", L"F1CE_WEATHER_DYN",
      {{L"Original (PS3)", nullptr},
       {L"Realistic (more showers)", L"realistic"},
