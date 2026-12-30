@@ -118,7 +118,7 @@ straight to a Quick Race with the circuit, driver, weather and rules you picked 
 
 | Video | Mods | AI and race rules |
 |---|---|---|
-| ![Launcher, Video page: renderer, resolution, texture and detail settings](docs/images/launcher-video.png) | ![Launcher, Mods page: season pack, TV logo, classic cars, career start, environment](docs/images/launcher-mods.png) | ![Launcher, AI page: AI pace, tyre wear, penalties, mechanical failures](docs/images/launcher-ai.png) |
+| ![Launcher, Video page: renderer, resolution, texture and detail settings](docs/images/launcher-video.png) | ![Launcher, Mods page: season pack, TV logo, classic cars, career start, environment](docs/images/launcher-mods.png) | ![Launcher, Enhancements page: AI pace, pit strategies, tyre wear](docs/images/launcher-ai.png) |
 
 ### Display and graphics
 

@@ -11,7 +11,7 @@ class Ini;
 
 namespace opts {
 // TOP_BAND: in no section, set from the launcher's top band (the theme)
-enum Page { GENERAL, VIDEO, MODS, AI, QUICK_RACE, KEYBOARD, GAMEPAD, WHEEL, MULTIPLAYER, DEVELOPER, PAGES, TOP_BAND = PAGES };
+enum Page { GENERAL, VIDEO, MODS, ENHANCEMENTS, QUICK_RACE, KEYBOARD, GAMEPAD, WHEEL, MULTIPLAYER, DEVELOPER, PAGES, TOP_BAND = PAGES };
 // HEADER: a group title in a page's list; ACTION: a button row (the launcher's own: not saved, not passed)
 enum Kind { CHOICE, TOGGLE, TEXT, HEADER, ACTION };
 

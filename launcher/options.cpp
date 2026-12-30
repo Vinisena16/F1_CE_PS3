@@ -257,13 +257,14 @@ std::vector<Option> make_options() {
         v.push_back(o);
     }
 
-    // ---------------------------------------------------------------- AI
-    v.push_back(choice(AI, "AI pace", "F1CE_AI_PACE",
+    // ---------------------------------------------------------------- Enhancements
+    v.push_back(header(ENHANCEMENTS, "AI"));
+    v.push_back(choice(ENHANCEMENTS, "AI pace", "F1CE_AI_PACE",
                        {{"Original", nullptr}, {"Balanced (Melbourne/Suzuka)", "balanced"}, {"Fast", "fast"}}, 0,
                        "Balances weak AI circuits (Magny-Cours, Bahrain, Hungary, Nürburgring, etc.) up to the Melbourne "
                        "and Suzuka Hard-AI benchmark by lifting under-baked corner speeds in each track's speed table. "
                        "Fast: raises AI cornering pace across every track."));
-    v.push_back(choice(AI, "AI pace scale", "F1CE_AI_PACE_SCALE",
+    v.push_back(choice(ENHANCEMENTS, "AI pace scale", "F1CE_AI_PACE_SCALE",
                        {{"90% (-10% slower)", "0.90"},
                         {"91% (-9%)", "0.91"},
                         {"92% (-8%)", "0.92"},
@@ -288,7 +289,7 @@ std::vector<Option> make_options() {
                        "Fine-tunes AI cornering speed and simulated practice/qualifying times by a fixed percentage on "
                        "top of Original, Balanced, or Fast AI pace. 100% leaves the selected pace mode unchanged."));
     {
-        Option o = choice(AI, "AI qualifying pace", "F1CE_AI_QUALI_SCALE",
+        Option o = choice(ENHANCEMENTS, "AI qualifying pace", "F1CE_AI_QUALI_SCALE",
                           {{"90% (-10% slower)", "0.90"},
                            {"92% (-8%)", "0.92"},
                            {"94% (-6%)", "0.94"},
@@ -310,7 +311,7 @@ std::vector<Option> make_options() {
         v.push_back(o);
     }
     {
-        Option o = choice(AI, "AI race pace", "F1CE_AI_RACE_SCALE",
+        Option o = choice(ENHANCEMENTS, "AI race pace", "F1CE_AI_RACE_SCALE",
                           {{"90% (-10% slower)", "0.90"},
                            {"92% (-8%)", "0.92"},
                            {"94% (-6%)", "0.94"},
@@ -332,7 +333,7 @@ std::vector<Option> make_options() {
         v.push_back(o);
     }
     {
-        Option o = choice(AI, "AI fuel weight effect", "F1CE_AI_FUEL_PACE",
+        Option o = choice(ENHANCEMENTS, "AI fuel weight effect", "F1CE_AI_FUEL_PACE",
                           {{"Off (original)", nullptr},
                            {"Mild (~1.5-2s full tank)", "mild"},
                            {"Realistic (~2.5-3.5s full tank)", "realistic"},
@@ -342,7 +343,7 @@ std::vector<Option> make_options() {
         o.experimental = true;
         v.push_back(o);
     }
-    v.push_back(choice(AI, "AI wet pace", "F1CE_AI_WET_DROP",
+    v.push_back(choice(ENHANCEMENTS, "AI wet pace", "F1CE_AI_WET_DROP",
                        {{"Original (PS3, -17%)", nullptr},
                         {"Realistic (-20%)", "0.20"},
                         {"Balanced (-22%)", "0.22"},
@@ -351,7 +352,7 @@ std::vector<Option> make_options() {
                        "In the original game AI only slows by 17% in full heavy rain, ignores puddles/aquaplaning, and "
                        "skips rain slowdown above 288 km/h. Realistic (-20%) matches human wet pace; Balanced (-22%), "
                        "Cautious (-25%), and Very cautious (-30%) give extra margin in heavy rain."));
-    v.push_back(choice(AI, "AI pit strategies", "F1CE_AI_STRATEGIES",
+    v.push_back(choice(ENHANCEMENTS, "AI pit strategies", "F1CE_AI_STRATEGIES",
                        {{"Original", nullptr},
                         {"Realistic variety (1/2/3-stop)", "1"},
                         {"Realistic + Q3 surprise light fuel", "2"}}, 0,
@@ -359,13 +360,14 @@ std::vector<Option> make_options() {
                        "variety mixes 1-stop, 2-stop and 3-stop strategies across the grid (50%/75%/100% races), "
                        "staggering teammates and recalculating stint fuel automatically. 'Q3 surprise light fuel' also "
                        "gives midfield/backmarker cars qualifying in the Top 6 a lighter 2/3-stop strategy."));
-    v.push_back(choice(AI, "AI pit stop speed", "F1CE_AI_PIT_SPEED",
+    v.push_back(choice(ENHANCEMENTS, "AI pit stop speed", "F1CE_AI_PIT_SPEED",
                        {{"Original (PS3)", nullptr},
                         {"Faster (-0.7s)", "0.7"},
                         {"Fast (-1.0s)", "1.0"}}, 0,
                        "Shortens AI pit-box stop durations by 0.7 s or 1.0 s so AI pit stops remain competitive "
                        "against fast human interactive pit stops. Leaves the player's pit stop untouched."));
-    v.push_back(choice(AI, "Tyre wear", "F1CE_TYRE_WEAR",
+    v.push_back(header(ENHANCEMENTS, "Tyres"));
+    v.push_back(choice(ENHANCEMENTS, "Tyre wear", "F1CE_TYRE_WEAR",
                        {{"Original", nullptr},
                         {"Mild (1.5x + grip drop)", "1.5"},
                         {"Medium (2.0x + grip drop)", "2.0"},
@@ -374,14 +376,14 @@ std::vector<Option> make_options() {
                        "In the original game dry tyres wear very slowly and lose only 6.5-7.5% grip at 100% wear. "
                        "1.5x is ideal for 50% scaled races; 2.0x-2.5x suits 100% realistic races. Lowers the grip-drop "
                        "threshold, raises end-of-stint grip loss (soft wears faster than hard), and degrades AI tyres fairly."));
-    v.push_back(choice(AI, "Soft tyre grip", "F1CE_SOFT_GRIP",
+    v.push_back(choice(ENHANCEMENTS, "Soft tyre grip", "F1CE_SOFT_GRIP",
                        {{"Off (original PS3)", nullptr},
                         {"Mild (+1.1% closer to Hard)", "1.011"},
                         {"On (+2.1% balanced Soft pace)", "1"}}, 0,
                        "Boosts Dry Soft peak grip across practice, qualifying and races (fades on wet surfaces). "
                        "Mild (+1.1%, ~3.4% above Hard) narrows the Soft vs Hard lap-time gap by ~0.6-0.8 s compared "
                        "to On (+2.1%, ~4.4% above Hard). AI fresh Soft target cornering speed gains 0.8%."));
-    v.push_back(choice(AI, "Tyre compound rule", "F1CE_TYRE_RULE",
+    v.push_back(choice(ENHANCEMENTS, "Tyre compound rule", "F1CE_TYRE_RULE",
                        {{"Original (2006)", nullptr},
                         {"2007+ (Soft + Hard mandatory)", "2007"},
                         {"2006 Realistic (AI uses Soft & Hard)", "2006"}}, 0,
@@ -390,7 +392,7 @@ std::vector<Option> make_options() {
                        "2007+ splits the AI grid across Soft and Hard with realistic Soft cornering pace/degradation and "
                        "requires both player and AI to use at least one Soft and one Hard compound in dry races (waived if "
                        "Intermediate or Wet tyres are used or the track gets wet)."));
-    v.push_back(choice(AI, "Soft tyre visuals", "F1CE_SOFT_TYRE_VISUALS",
+    v.push_back(choice(ENHANCEMENTS, "Soft tyre visuals", "F1CE_SOFT_TYRE_VISUALS",
                        {{"Off (original)", nullptr},
                         {"2007-08 White groove (Soft)", "2007"},
                         {"2009+ Green sidewall (Soft)", "2009"},
@@ -400,7 +402,8 @@ std::vector<Option> make_options() {
                        "2007-08 paints the inner groove white on Soft tyres; 2009+ adds a green sidewall ring on Soft "
                        "tyres (optionally converting dry treads to smooth slicks on top of any pack). Custom loads "
                        "pack-supplied *Soft*.gtf files."));
-    v.push_back(choice(AI, "Dynamic weather", "F1CE_WEATHER_DYN",
+    v.push_back(header(ENHANCEMENTS, "Quality Of Life"));
+    v.push_back(choice(ENHANCEMENTS, "Dynamic weather", "F1CE_WEATHER_DYN",
                        {{"Original (PS3)", nullptr},
                         {"Realistic (more showers)", "realistic"},
                         {"Dramatic (frequent changes)", "dramatic"}}, 0,
@@ -408,7 +411,7 @@ std::vector<Option> make_options() {
                        "750-second weather phases to transition from dry to rain. Realistic (~25-35% showers) and Dramatic "
                        "(~50-60% changeable races) raise dynamic transition frequency while preserving track climates "
                        "(e.g. Bahrain stays dry) and respecting fixed weather selections."));
-    v.push_back(choice(AI, "Penalty system", "F1CE_PENALTY_MODE",
+    v.push_back(choice(ENHANCEMENTS, "Penalty system", "F1CE_PENALTY_MODE",
                        {{"Original (PS3, rev limiter)", nullptr},
                         {"Drive-Through (2 warnings)", "drivethrough"},
                         {"Strict Drive-Through (0 warnings)", "strict"},
@@ -418,27 +421,27 @@ std::vector<Option> make_options() {
                        "offence (pass through pit lane within 3 laps without stopping, or get Black Flagged). Blatant "
                        "shortcuts (>= 0.45 s gained or overtaking off-track) open a 5 s Give Back Time window or issue "
                        "an immediate Drive-Through. In Practice/Qualifying, cuts simply invalidate the lap time."));
-    v.push_back(choice(AI, "Mechanical failures", "F1CE_RELIABILITY",
+    v.push_back(choice(ENHANCEMENTS, "Mechanical failures", "F1CE_RELIABILITY",
                        {{"Original (PS3)", nullptr},
                         {"Realistic (2006 teams, 2-lap protection)", "realistic"},
                         {"Realistic (2006 teams, no lap protection)", "realistic_full"},
                         {"High (dramatic)", "high"}}, 0,
                        "Realistic gives player and AI one team-based failure draw per race (with 2-lap opening protection "
                        "or eligible from lap 1 with no lap protection). High increases native component failure rates."));
-    v.push_back(choice(AI, "Auto gearbox (broken gear)", "F1CE_AUTO_GEAR_FIX",
+    v.push_back(choice(ENHANCEMENTS, "Auto gearbox (broken gear)", "F1CE_AUTO_GEAR_FIX",
                        {{"Original (PS3)", nullptr},
                         {"Anti-ping-pong hysteresis (auto only)", "1"}}, 0,
                        "Adds a short hysteresis hold after automatic gearbox skips a broken intermediate gear (2nd-6th) "
                        "so RPM can stabilise instead of bouncing back and forth (e.g. 1st <-> 3rd). Leaves manual "
                        "gearbox, AI cars, and 1st/7th gear failures untouched."));
-    v.push_back(choice(AI, "Oil stains", "F1CE_OIL_STAINS",
+    v.push_back(choice(ENHANCEMENTS, "Oil stains", "F1CE_OIL_STAINS",
                        {{"Original (PS3)", nullptr},
                         {"Fair (AI also loses grip)", "fair"},
                         {"Off (no oil on track)", "off"}}, 0,
                        "Controls oil slicks left on track after engine failures. Fair keeps oil slicks and makes AI cars "
                        "also lose tyre grip when driving over oil. Off prevents oil slicks from spawning while keeping "
                        "engine smoke and retirements intact."));
-    v.push_back(choice(AI, "On-track MFD", "F1CE_ONTRACK_MFD",
+    v.push_back(choice(ENHANCEMENTS, "On-track MFD", "F1CE_ONTRACK_MFD",
                        {{"Off (original)", nullptr},
                         {"Integrated MFD (Tyres, Bias, TC, ABS, Fuel, Wing)", "1"},
                         {"Quick D-Pad (Tyres only)", "quick"},
@@ -448,7 +451,7 @@ std::vector<Option> make_options() {
                        "Up/Down selects the row, Left/Right adjusts live, auto-hides after 5 s. "
                        "Quick D-Pad: 1-tap pit tyres (Up=SOFT, Down=HARD, Left=INTER, Right=WET). "
                        "Keyboard only leaves the gamepad D-Pad completely untouched for the original game controls."));
-    v.push_back(choice(AI, "Career mid-race save", "F1CE_CAREER_SUSPEND",
+    v.push_back(choice(ENHANCEMENTS, "Career mid-race save", "F1CE_CAREER_SUSPEND",
                        {{"Off (original)", nullptr},
                         {"Enabled (experimental)", "1"},
                         {"Enabled + auto-close after save", "autoexit"}}, 0,
@@ -456,7 +459,7 @@ std::vector<Option> make_options() {
                        "optional race states (penalties, 2006 reliability, 2007 tyre rule, dynamic weather, MFD). "
                        "'Auto-close after save' closes the game cleanly once a mid-race save finishes so the next "
                        "launch resumes from a clean memory state."));
-    v.push_back(choice(AI, "Engine telemetry (MFD)", "F1CE_ENGINE_HUD",
+    v.push_back(choice(ENHANCEMENTS, "Engine telemetry (MFD)", "F1CE_ENGINE_HUD",
                        {{"Off", nullptr},
                         {"Status (OK / Warning)", "status"},
                         {"Debug (% to failure)", "debug"}}, 0,

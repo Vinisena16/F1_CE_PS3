@@ -816,7 +816,7 @@ void profile_dialog() {
 }
 
 // ---------------------------------------------------------------- the frame
-const char* const SECTION_NAMES[opts::PAGES] = {"GENERAL", "VIDEO",          "MODS",        "AI",       "QUICK RACE",
+const char* const SECTION_NAMES[opts::PAGES] = {"GENERAL", "VIDEO",          "MODS",        "ENHANCEMENTS", "QUICK RACE",
                                                 "KEYBOARD", "GAMEPAD", "STEERING WHEEL", "MULTIPLAYER", "DEVELOPER"};
 std::vector<int> sections() {
     std::vector<int> v;
