@@ -39,6 +39,8 @@ __attribute__((weak)) void sub_0010FB48(PPUContext& __restrict c);
 __attribute__((weak)) void sub_005F833C(PPUContext& __restrict c);
 bool hle_tyre_rule_enabled();   // hle_ai.cpp (F1CE_TYRE_RULE=2007)
 bool hle_2006_tyres_enabled();
+bool hle_tv_race(u32 track_logic);
+void soft_tyres_pit_mount(u32 phys);   // hle_soft_tyres.cpp
 
 namespace {
 
@@ -140,6 +142,7 @@ bool get_replay_tick(u32& out_tick, bool& out_playing) {
 
 bool is_human_car(u32 car) {
     if (!car || (car & 3) || !mem::readable(car + 0x70, 4)) return false;
+    if (mem::readable(kTrackLogicPtr, 4) && hle_tv_race(ld32(kTrackLogicPtr))) return false;   // (F1 TV: nobody plays)
     if (ld32(car + 0x64) & 2u) return true;
     if (!mem::readable(kTrackLogicPtr, 4)) return false;
     const u32 tl = ld32(kTrackLogicPtr);
@@ -620,13 +623,16 @@ std::string format_fuel_label(u32 phys) {
     return buf;
 }
 
+// The fitted tyres: type +2489 (0 dry, 1 intermediate, 2 wet), dry compound +2490 (1 = Soft). Not the wear rate +0x37C:
+// while the AI drives the car (grid, pit lane) that is the "ai" tyre record's, the same as the Soft's.
 const char* current_tyre_label(u32 phys) {
-    if (!phys || !mem::readable(phys + 0x37C, 4)) return nullptr;
-    const float hi = ldf(phys + 0x37C);
-    if (!std::isfinite(hi) || hi <= 0.001f) return nullptr;
-    if (hi >= 0.55f) return "WET";
-    if (hi >= 0.20f) return "INTER";
-    return (hi >= 0.080f) ? "SOFT" : "HARD";
+    if (!phys || !mem::readable(phys + 2489, 2)) return nullptr;
+    switch (ld8(phys + 2489)) {
+        case 0: return ld8(phys + 2490) == 1 ? "SOFT" : "HARD";
+        case 1: return "INTER";
+        case 2: return "WET";
+        default: return nullptr;
+    }
 }
 
 void push_menu_overlay(u32 car, u32 phys, const char* custom_note, u64 popup_ms) {
@@ -1480,6 +1486,47 @@ bool weekend_practice_mount(u32 lr, u32 tl) {
     return tl && practice_tl == tl;
 }
 
+// 2007+ rule: the dry compound an AI car gets at its stop number stops_done + 1, so that both are used by the last one.
+u32 ai_pit_compound(u32 slot, u32 stops_done, u32 total_stops) {
+    if (stops_done < kMaxCachedAiStops && g_rule.ai_pit_choice[slot][stops_done] != kPitChoiceUnset)
+        return g_rule.ai_pit_choice[slot][stops_done] == kPitChoiceSoft ? 1u : 0u;
+    if (stops_done + 1 >= total_stops) {
+        if (!g_rule.ai_used_soft[slot]) return 1u;
+        if (!g_rule.ai_used_hard[slot]) return 0u;
+        return 1u;   // sprint to the flag on Soft if both already used
+    }
+    return g_rule.ai_cur_comp[slot] == 1u ? 0u : 1u;   // intermediate stop (2/3-stoppers): the other one
+}
+
+// The dry compound (0 Hard, 1 Soft) the car's next pit stop mounts, by the rules of tyre_mount_hook: the game mounts it
+// late in the stop, the pit crew shows the new wheels long before (hle_soft_tyres.cpp).
+u32 hle_next_pit_compound(u32 phys) {
+    if (!phys || !mem::readable(phys + 4444, 4)) return 0;
+    const u32 car = ld32(phys + 4444);
+    if (!car || (car & 3) || !mem::readable(car + 0x9F, 1)) return 0;
+    if (is_human_car(car)) {
+        if (mfd_mode() != MfdMode::off && g_mfd.next_tyre != NextTyre::Auto) return g_mfd.next_tyre == NextTyre::Soft;
+        // 0x121870 mounts Hard, unless the player works the stop (0x5F833C: the compound of the car setup)
+        const u32 automatic = mem::readable(0x7096CC, 4) ? ld32(0x7096CC) : 0;   // (0x1218DC: TOC - 23148)
+        if (!automatic || !mem::readable(automatic, 4) || ld32(automatic) != 0) return 0;
+        const u32 mgr = mem::readable(kPlayerMgrPtr, 4) ? ld32(kPlayerMgrPtr) : 0;
+        const u32 head = mgr && mem::readable(mgr + 0x44, 4) ? ld32(mgr + 0x44) : 0;   // the human drivers
+        if (!head || !mem::readable(head, 12)) return 0;
+        for (u32 n = ld32(head), k = 0; n && n != head && k < 64 && mem::readable(n, 12); n = ld32(n), k++) {
+            const u32 drv = ld32(n + 8);
+            if (drv && mem::readable(drv + 0x220, 16) && ld32(drv + 0x220) == car) return ld32(drv + 0x22C) == 1;
+        }
+        return 0;
+    }
+    const u32 tl = mem::readable(kTrackLogicPtr, 4) ? ld32(kTrackLogicPtr) : 0;
+    const u32 stops = ld8(car + 0x9F), slot = ld32(car + 0x6C);
+    const bool practice = weekend_practice_mount(0, tl);
+    if (hle_2006_tyres_enabled()) return practice || stops >= 2;
+    if (!hle_tyre_rule_enabled()) return 0;
+    if (practice) return 1;
+    return is_race_session_mfd(car) && stops > 0 && slot < 22 ? ai_pit_compound(slot, ld8(car + 0x8D), stops) : 0;
+}
+
 // 0x10D3E8(carPhys, tyre_type, dry_compound, skip_if_unchanged):
 // Native tyre mount routine called at session/grid start and on pit stops by both sub_00121870 (auto pit stop,
 // lr=0x121A34) and sub_005F833C (interactive pit stop, lr=0x5F84DC).
@@ -1491,6 +1538,7 @@ bool tyre_mount_hook(PPUContext& c) {
     const bool mfd_on = (mfd_mode() != MfdMode::off);
     const bool rule_on = hle_tyre_rule_enabled();
     const bool realistic_2006 = hle_2006_tyres_enabled();
+    if (!inside && ((u32)c.lr == 0x121A34u || (u32)c.lr == 0x5F84DCu)) soft_tyres_pit_mount((u32)c.r[3]);
     if (inside || (!mfd_on && !rule_on && !realistic_2006)) return false;
 
     const u32 lr = (u32)c.lr;
@@ -1576,22 +1624,9 @@ bool tyre_mount_hook(PPUContext& c) {
                     // Memorize each (slot, stops_done) choice so replay rewinds replay the exact same compound.
                     const u8 stops_done = mem::readable(car + 0x8D, 1) ? ld8(car + 0x8D) : 0;
                     const bool replaying = is_replaying();
-                    if (stops_done < kMaxCachedAiStops && g_rule.ai_pit_choice[slot][stops_done] != kPitChoiceUnset) {
-                        dry_comp = (g_rule.ai_pit_choice[slot][stops_done] == kPitChoiceSoft) ? 1u : 0u;
-                    } else {
-                        const bool final_stop = (stops_done + 1 >= total_stops);
-                        if (final_stop) {
-                            if (!g_rule.ai_used_soft[slot]) dry_comp = 1u;
-                            else if (!g_rule.ai_used_hard[slot]) dry_comp = 0u;
-                            else dry_comp = 1u;   // sprint to the flag on Soft if both already used
-                        } else {
-                            // Intermediate stop (2/3-stoppers): alternate from current compound
-                            dry_comp = (g_rule.ai_cur_comp[slot] == 1u) ? 0u : 1u;
-                        }
-                        if (!replaying && stops_done < kMaxCachedAiStops) {
-                            g_rule.ai_pit_choice[slot][stops_done] = (dry_comp == 1u) ? kPitChoiceSoft : kPitChoiceHard;
-                        }
-                    }
+                    dry_comp = ai_pit_compound(slot, stops_done, total_stops);
+                    if (!replaying && stops_done < kMaxCachedAiStops)
+                        g_rule.ai_pit_choice[slot][stops_done] = (dry_comp == 1u) ? kPitChoiceSoft : kPitChoiceHard;
                     c.r[5] = dry_comp;
                     c.r[6] = 0;
                     modified = true;

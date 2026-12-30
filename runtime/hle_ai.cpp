@@ -924,9 +924,18 @@ bool career_trial_target_hook(PPUContext& c) {
     return true;
 }
 
+// F1 TV's Watch a race has no player, but the game marks one of its cars as the player's (the camera starts on it).
+// Its session (0x618440) assigns the strategies too, from 0x618AE0; bit 62 is set in the player's own races only.
+static u32 g_tv_race_tl = 0;
+bool hle_tv_race(u32 track_logic) {
+    return track_logic && track_logic == g_tv_race_tl && !(ld64(track_logic + 2056) & (1ull << 62));
+}
+
 // 0xCB0E4(trackLogic): assigns initial pit stop strategies & stint fuel to every AI car before a race.
 bool ai_pit_strategies_hook(PPUContext& c) {
     static thread_local bool inside = false;
+    const bool tv_race = (u32)c.lr == 0x618AE4u;
+    if (!inside) g_tv_race_tl = tv_race ? (u32)c.r[3] : 0;
     if (!inside) reliability_grid_start((u32)c.r[3]);
     if (inside || (!strategies_enabled() && !hle_2006_tyres_enabled() && !hle_tyre_rule_enabled())) return false;
     const u32 track_logic = (u32)c.r[3];
@@ -944,7 +953,7 @@ bool ai_pit_strategies_hook(PPUContext& c) {
         for (unsigned team = 0; team < 11; ++team) {
             for (unsigned seat = 0; seat < 2; ++seat) {
                 const u32 car = ld32(track_logic + 0x1AC8 + team * 12 + seat * 4);
-                if (!car || !mem::readable(car, 0xA0) || is_human_car(track_logic, car, humans)) continue;
+                if (!car || !mem::readable(car, 0xA0) || (!tv_race && is_human_car(track_logic, car, humans))) continue;
                 const u32 phys = ld32(car + 28);
                 if (!phys || !mem::readable(phys + 2489, 2) || ld8(phys + 2489) != 0) continue;
                 const u8 stops = ld8(car + 0x9F);

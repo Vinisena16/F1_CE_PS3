@@ -19,11 +19,12 @@
 //  - wheel_tex_load_hook (0x2E639C) loads any available Soft Texture* handles via the game's own loader
 //    and stores them in a host-side map keyed by WheelTexMgr address (zero change to guest struct layouts).
 //  - wheel_tex_destroy_hook (0x2E3ED4) releases those Soft Texture* handles with the exact refcount/dtor sequence.
-//  - wheel_tex_update_hook (0x3082DC) swaps the per-wheel active pointers at +0x8C..+0xCB whenever a car is
-//    running Dry Soft (tyreType == 0 && phys+2489 == 0 && phys+2490 == 1), preserving exact blur levels (0..3),
-//    pit-stop compound switches, and Wet/Inter/classic-car textures untouched.
+//  - wheel_tex_update_hook (0x3082DC, before every draw of a car's wheels) swaps the per-wheel active pointers at
+//    +0x8C..+0xCB when they are Dry Soft, preserving exact blur levels (0..3) and Wet/Inter/classic-car textures.
+//    The compound is phys+2489 (type, 0 = dry) and phys+2490 (1 = Soft), set by the mount 0x10D3E8. The wear rate
+//    phys+0x37C says nothing about it: while the AI has the car (grid, pit lane, F1 TV) it is the "ai" tyre record's
+//    0.085, the same as the Soft's.
 #include <array>
-#include <bit>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -38,7 +39,8 @@ __attribute__((weak)) void sub_003082DC(PPUContext& __restrict c);
 __attribute__((weak)) void sub_0041C46C(PPUContext& __restrict c);
 __attribute__((weak)) void sub_00418394(PPUContext& __restrict c);
 __attribute__((weak)) void sub_004F61E4(PPUContext& __restrict c);
-bool is_f1tv_mode();
+
+u32 hle_next_pit_compound(u32 phys);   // hle_mfd.cpp
 
 namespace {
 
@@ -53,7 +55,14 @@ struct SoftWheelTextures {
     }
 };
 
+// The tyres a car had before its latest stop, taken when the game mounts the new ones (the crew still carries them).
+struct PitStop {
+    s16 lap = 0;
+    bool was_soft = false;
+};
+
 std::mutex g_mu;
+std::unordered_map<u32, PitStop> g_stops;   // by car physics
 std::unordered_map<u32, SoftWheelTextures> g_soft_wheels;
 
 struct SavedRegs {
@@ -172,7 +181,42 @@ void release_all(PPUContext& c, const SoftWheelTextures& s) {
     for (u32 t : s.sidewall) release_wheel_tex(c, t);
 }
 
+bool soft_mounted(u32 phys) { return ld8(phys + 2489) == 0 && ld8(phys + 2490) == 1; }
+
+// Which wheels does this 0x3082DC call dress? The car's own (0x308D1C) show the mounted compound. The pit crew
+// (0x325A04) draws the old wheels, then the new ones (its call at 0x325D30): the game mounts the new tyres late in the
+// stop and knows only their type before that, so until then the new wheels get the planned compound, and after it the
+// old wheels keep the one they had.
+bool draw_soft(u32 phys, u32 lr) {
+    const bool mounted = soft_mounted(phys);
+    const u32 car = mem::readable(phys + 4444, 4) ? ld32(phys + 4444) : 0;
+    if (!car || (car & 3) || !mem::readable(car + 0x5C, 0x10)) return mounted;
+    const s16 lap = (s16)ld16(car + 0x5C);
+    bool fitted = false, was_soft = false;
+    {
+        std::lock_guard lk(g_mu);
+        auto it = g_stops.find(phys);
+        if (it != g_stops.end()) {
+            // over: a new approach to the box, or another lap (the lane can cross the line), race or replay position
+            if (((ld32(car + 0x68) >> 23) & 7) == 3 || lap < it->second.lap || lap > it->second.lap + 1) g_stops.erase(it);
+            else fitted = true, was_soft = it->second.was_soft;
+        }
+    }
+    if (lr == 0x325D34u) return fitted ? mounted : hle_next_pit_compound(phys) == 1;
+    if (lr == 0x325BB4u || lr == 0x325F10u) return fitted ? was_soft : mounted;
+    return mounted;
+}
+
 }  // namespace
+
+// tyre_mount_hook (hle_mfd.cpp): a pit stop is about to mount the new tyres.
+void soft_tyres_pit_mount(u32 phys) {
+    if (mods::soft_tyre_visuals() == mods::SoftTyreVisuals::off || !phys || !mem::readable(phys + 4444, 4)) return;
+    const u32 car = ld32(phys + 4444);
+    if (!car || !mem::readable(car + 0x5C, 2)) return;
+    std::lock_guard lk(g_mu);
+    g_stops[phys] = {(s16)ld16(car + 0x5C), soft_mounted(phys)};
+}
 
 // Post-hook on WheelTexMgr::Load (0x2E639C).
 bool wheel_tex_load_hook(PPUContext& c) {
@@ -286,47 +330,7 @@ bool wheel_tex_update_hook(PPUContext& c) {
     if (tyre_type == 0 && car_vis && mem::readable(car_vis + 36, 4)) {
         const u32 phys = ld32(car_vis + 36);
         if (phys && mem::readable(phys + 2489, 2)) {
-            const u8 ttype = ld8(phys + 2489);
-            u8 dry_cmp = ld8(phys + 2490);
-            const u32 car = mem::readable(phys + 4444, 4) ? ld32(phys + 4444) : 0;
-            const u32 tl = mem::readable(0x100DB3B8, 4) ? ld32(0x100DB3B8) : 0;
-            const u64 sflags = (tl && mem::readable(tl + 2056, 8)) ? ld64(tl + 2056) : 0;
-            const u32 total_laps = (tl && mem::readable(tl + 0x1A24, 4)) ? ld32(tl + 0x1A24) : 0;
-            const bool is_f1tv = ::is_f1tv_mode() ||
-                                 (((sflags & 0xF800000000000000ull) == (1ull << 59)) && total_laps >= 2 && total_laps <= 200);
-            // In F1 TV (Watch Race), the game sets car+0x64 bit 1 on one AI car as a camera anchor, so treat all
-            // 22 cars as AI and split their initial dry compound deterministically when 2007+ tyre rule is enabled.
-            if (is_f1tv && ttype == 0 && dry_cmp == 0 && car && !(car & 3u) &&
-                mem::readable(car + 0x6C, 4) && mem::readable(car + 0x9F, 1) && mem::readable(car + 0x8D, 1)) {
-                static const bool rule_2007 = [] {
-                    const char* e = getenv("F1CE_TYRE_RULE");
-                    return e && (!strcmp(e, "2007") || !strcmp(e, "1") || !strcmp(e, "on"));
-                }();
-                const u8 total_stops = ld8(car + 0x9F);
-                const u8 stops_done = ld8(car + 0x8D);
-                const u32 slot = ld32(car + 0x6C);
-                if (rule_2007 && total_stops > 0 && stops_done == 0 && slot < 22) {
-                    static u32 s_f1tv_tl = 0;
-                    static u32 s_f1tv_assigned = 0;
-                    if (tl != s_f1tv_tl) { s_f1tv_tl = tl; s_f1tv_assigned = 0; }
-                    if (!(s_f1tv_assigned & (1u << slot))) {
-                        s_f1tv_assigned |= (1u << slot);
-                        const u32 h = (slot * 2654435761u) ^ (tl * 40503u);
-                        const u32 soft_chance = (total_stops >= 2) ? 65u : 35u;
-                        if ((h % 100u) < soft_chance) {
-                            dry_cmp = 1;
-                            st8(phys + 2490, 1);
-                        }
-                    }
-                }
-            }
-            // For AI cars, phys+2490 (dry_cmp) is authoritative (0=Hard, 1=Soft) because sub_0010D3E8 does not
-            // update phys+0x37C (wear_hi) when mounting AI Hard tyres. For the human car at grid start, phys+2490
-            // may still be 0 while wear_hi already reflects the garage choice (Hard ~0.070, Soft ~0.085).
-            const bool is_human = !is_f1tv && car && !(car & 3u) && mem::readable(car + 0x64, 4) && ((ld32(car + 0x64) & 2u) != 0);
-            const float wear_hi = (is_human && mem::readable(phys + 0x37C, 4)) ? std::bit_cast<float>(ld32(phys + 0x37C)) : 0.0f;
-            const bool is_dry_soft = (ttype == 0) && (dry_cmp == 1 || (is_human && wear_hi >= 0.080f && wear_hi < 0.20f));
-            if (is_dry_soft) {
+            if (draw_soft(phys, (u32)c.lr)) {
                 mgr = car_vis + 0x32E0u;
                 SoftWheelTextures soft{};
                 bool found = false;
@@ -353,8 +357,8 @@ bool wheel_tex_update_hook(PPUContext& c) {
                     static bool logged_once = false;
                     if (!logged_once) {
                         logged_once = true;
-                        LOG_I("soft tyre visuals: active swap on mgr=%08x (dry_cmp=%u wear_hi=%.3f tred_ca=%08x sw0=%08x)",
-                              mgr, dry_cmp, wear_hi, soft.tred_ca, soft.sidewall[0]);
+                        LOG_I("soft tyre visuals: active swap on mgr=%08x (tred_ca=%08x sw0=%08x)", mgr, soft.tred_ca,
+                              soft.sidewall[0]);
                     }
                 }
             }
