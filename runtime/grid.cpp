@@ -21,6 +21,8 @@
 #include "kernel.h"
 #include "mods.h"
 
+bool set_settings_string(u32 obj, const char* s);   // hle_quickrace.cpp
+
 namespace {
 constexpr u32 TEAMS = 0x1011087C;   // vector of team record pointers: +4 begin, +8 end
 constexpr u32 PARTS = 0x6AE0, PART = 48, PLAYERS = 0x6A80, MAX_PARTS = 22;
@@ -44,14 +46,47 @@ double game_group(const std::string& team) {
         if (team == (const char*)gmem(ld32(ld32(p) + 0xC))) return by_position[n];
     return 4;
 }
+
+// The race looks a player's car up in the participants by driver and team id (0x1E187C) and takes the first one, the
+// car on pole position, when none has both: a driver with the team of another season (a profile last used without the
+// pack) gets the team the grid has him in.
+void fix_player_teams(u32 settings, u32 n) {
+    const u32 count = std::min<u32>(ld32(settings + 0x10), 2);
+    for (u32 pl = 0; pl < count; pl++) {
+        const std::string driver = get_string(settings + PLAYERS + pl * PART);
+        const std::string team = get_string(settings + PLAYERS + pl * PART + 24);
+        std::string grid_team;
+        for (u32 i = 0; i < n && grid_team != team; i++)
+            if (get_string(settings + PARTS + i * PART) == driver) grid_team = get_string(settings + PARTS + i * PART + 24);
+        if (driver.empty() || grid_team.empty() || grid_team == team) continue;
+        const bool ok = set_settings_string(settings + PLAYERS + pl * PART + 24, grid_team.c_str());
+        LOG_I("grid: player %u, %s: team %s -> %s%s", pl + 1, driver.c_str(), team.c_str(), grid_team.c_str(),
+              ok ? "" : " not stored");
+    }
+}
 }  // namespace
+
+// the id of the team a driver races for this season (the first 11 records; classic and online teams follow), empty
+// when the database is not loaded or has him in no team
+std::string season_team_of(const std::string& driver) {
+    const u32 begin = ld32(TEAMS + 4), end = ld32(TEAMS + 8);
+    for (u32 p = begin, n = 0; begin && p < end && n < 11; p += 4, n++) {
+        const u32 team = ld32(p), pool = ld32(team + 0xC);
+        for (u32 field : {0x40u, 0x44u}) {   // driver1, driver2: offsets into the string pool
+            const u32 off = ld32(team + field);
+            if (off != 0xFFFFFFFF && driver == (const char*)gmem(pool + off)) return (const char*)gmem(pool);
+        }
+    }
+    return {};
+}
 
 // probe at 0x1F8220 in 0x1F8170 (game.entrantcount(n)): r30 = the race settings, r0 = n, about to be stored
 void grid_entrants_probe(PPUContext& c) {
-    const mods::GridValues& v = mods::grid_values();
-    if (v.teams.empty() && v.drivers.empty()) return;
     const u32 settings = (u32)c.r[30], n = (u32)c.r[0];
     if (n < 2 || n > MAX_PARTS) return;
+    fix_player_teams(settings, n);
+    const mods::GridValues& v = mods::grid_values();
+    if (v.teams.empty() && v.drivers.empty()) return;
     const std::string players[2] = {get_string(settings + PLAYERS), get_string(settings + PLAYERS + PART)};
     struct Part {
         std::string driver, team;

@@ -10,7 +10,8 @@
 // The game keeps the Quick Race settings in an object whose address is stored at 0x10138748 (found by comparing
 // memory snapshots while changing the menu): +0x14 track index (2006 calendar order), +0x6C race distance (float
 // fraction), +0x70 the Difficulty screen as bits (below), +0x6A80 / +0x6A98 driver and team id strings ({length,
-// data, 0, begin, end, capacity end}, 16-byte buffers). The values are written on every pad read until the first 3D
+// data, 0, begin, end, capacity end}, 16-byte buffers; the team is the driver's in the loaded database, season packs
+// have other line-ups). The values are written on every pad read until the first 3D
 // scene after them (the race), so the menu may show other choices than the race uses. A setting the player changes in
 // the menu is no longer overridden (the menu wins): a change counts as the player's when a d-pad direction or the left
 // stick moved in the 2 s before it (the game also writes these values itself, e.g. the profile's last race).
@@ -25,6 +26,7 @@
 #include "rsx.h"
 
 bool quick_start_on();
+std::string season_team_of(const std::string& driver);   // grid.cpp
 
 namespace {
 const char* const kTracks[] = {"bahrain", "malaysia", "melbourne", "sanmarino", "nurburgring", "spain",
@@ -122,6 +124,9 @@ bool set_string(u32 obj, const char* s) {
     st32(obj + 16, begin + (u32)n + 1);
     return true;
 }
+}  // namespace
+bool set_settings_string(u32 obj, const char* s) { return set_string(obj, s); }   // (for grid.cpp)
+namespace {
 std::string get_string(u32 obj) {
     u32 n = ld32(obj), begin = ld32(obj + 12);
     if (n > 64 || begin < 0x10000) return {};
@@ -175,11 +180,13 @@ void quick_race_overrides(u32 digital1, u32 lx, u32 ly) {
         }
         st32(s + 0x70, v);
     }
-    if (c.driver && driver.keep(get_string(s + 0x6A80), c.driver->id, "driver") &&
-        !(set_string(s + 0x6A80, c.driver->id) && set_string(s + 0x6A98, c.driver->team))) {
-        static bool warned = false;
-        if (!warned) LOG_W("quick race override: driver strings not where expected");
-        warned = true;
+    if (c.driver && driver.keep(get_string(s + 0x6A80), c.driver->id, "driver")) {
+        const std::string team = season_team_of(c.driver->id);   // empty until the database is loaded
+        if (!set_string(s + 0x6A80, c.driver->id) || !set_string(s + 0x6A98, team.empty() ? c.driver->team : team.c_str())) {
+            static bool warned = false;
+            if (!warned) LOG_W("quick race override: driver strings not where expected");
+            warned = true;
+        }
     }
     if (poke && strchr(poke, ':')) st32(s + (u32)strtoul(poke, nullptr, 16), (u32)strtoul(strchr(poke, ':') + 1, nullptr, 16));
     applied = true;
