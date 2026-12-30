@@ -5,14 +5,15 @@
 #include "ppu_runtime.h"
 #include "wheel_config.h"
 
+#include <string>
 #include <vector>
 
 namespace buttons {
 // ---- the controllers (the window's thread: host_sdl.cpp, wheel_sdl.cpp)
 void configure(const inputcfg::Config& in, const wheelcfg::Config& w);   // the keyboard, gamepad and wheel bindings
-void pad_connected(SDL_GamepadType type);          // the pad in use changed: its icons from now on
+void pad_connected(SDL_GamepadType type, const char* name);   // the pad in use changed: its icons from now on
 void pad_removed();                                // no pad is left
-void wheel_connected(const wheelcfg::Config& w);   // the wheel and its button numbers
+void wheel_connected(const wheelcfg::Config& w, const char* name);   // the wheel and its button numbers
 void wheel_removed();
 enum Device { KEYBOARD, PAD, WHEEL };
 void test_devices();                               // F1CE_BUTTONS_TEST, every pass of the event loop
@@ -23,6 +24,7 @@ glyphs::Style style();       // F1CE_BUTTONS, else the device used last
 glyphs::Style pad_style();   // the same for hints about the gamepad while the keyboard was used last
 bool forced();               // F1CE_BUTTONS is set
 glyphs::Glyph glyph(inputcfg::Control c, glyphs::Style s);   // what triggers this pad control
+std::string controller_name(const std::string& game);   // for the Controls menu; game: the game's "SIXAXIS..." text
 u32 version();               // changes when any icon does
 
 // ---- the game's icon textures (the renderers)

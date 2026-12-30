@@ -114,11 +114,15 @@ set(RUNTIME_SOURCES
 )
 if(F1CE_HOST STREQUAL "SDL")
   list(APPEND RUNTIME_SOURCES runtime/host_sdl.cpp runtime/wheel_sdl.cpp runtime/rsx.cpp runtime/rsx_common.cpp runtime/rsx_gl.cpp)
-  # system dialogs over the game (runtime/overlay.cpp): Dear ImGui layout, the launcher's fonts built in
+  # system dialogs over the game (runtime/overlay.cpp): Dear ImGui layout, the launcher's fonts built in; the controllers' pictures (runtime/buttons.cpp)
   set(OVERLAY_GEN ${CMAKE_CURRENT_BINARY_DIR}/overlay_gen)
   foreach(embed font_black_italic|third_party/exo2/Exo2-BlackItalic.ttf
                 font_semibold_italic|third_party/exo2/Exo2-SemiBoldItalic.ttf
-                font_medium|third_party/exo2/Exo2-Medium.ttf)
+                font_medium|third_party/exo2/Exo2-Medium.ttf
+                pad_xbox_png|runtime/controllers/xbox.png
+                pad_switch_png|runtime/controllers/switch.png
+                pad_dualsense_png|runtime/controllers/dualsense.png
+                pad_wheel_png|runtime/controllers/wheel.png)
     string(REPLACE "|" ";" embed ${embed})
     list(GET embed 0 name)
     list(GET embed 1 src)

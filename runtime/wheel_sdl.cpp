@@ -212,7 +212,7 @@ void open_wheel() {
           g_haptic ? "on" : g_cfg.ffb ? "unavailable" : "off", feat, g_cfg.range, g_cfg.lock, g_cfg.steer_axis,
           g_cfg.throttle.axis, g_cfg.brake.axis, g_cfg.clutch.axis);
     g_logged_none = false;
-    buttons::wheel_connected(g_cfg);
+    buttons::wheel_connected(g_cfg, SDL_GetJoystickName(g_joy));
     open_pedals();
 }
 

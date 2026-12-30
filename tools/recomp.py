@@ -69,6 +69,7 @@ HOOKS = {0x109BF4: "pit_fuel_hook",
          0x5A9120: "lua_os_exit_hook", 0x5A566C: "lua_print_hook",
          0x58DE18: "lua_rawrunprotected_hook", 0x58DDA4: "lua_throw_hook",
          0x5A8EF0: "lua_os_getenv_hook", 0x585A54: "lua_pool_hook",   # hle_frontend.cpp
+         0x3B268: "localised_text_hook",   # hle_frontend.cpp: the controller's name in the menus
          0x551FC4: "job_queue_hook", 0x54FEF0: "job_pool_hook", 0x54FF0C: "pool_reset_hook",   # hle_geom.cpp: the frame job buffers get more room
          0x4F6128: "geom_ring_alloc_hook",   # hle_geom.cpp: the geometry jobs' output ring (its allocation only)
          0x438E10: "dl_setup_hook", 0x438790: "dl_data_end_hook",   # hle_geom.cpp: the recorded draws' buffers
@@ -1039,7 +1040,8 @@ if __name__ == "__main__":
         # of the engine, so none of EBOOT's hook, probe or spin-loop addresses apply to it; its own are below
         OUT = ROOT / "generated_online"
         HOOKS = {0x139900: "car_tick_hook", 0xD6218: "wheel_update_hook",   # hle_physics.cpp: 60 fps shake filter
-                 0x6C5464: "rain_droplet_hook"}   # hle_gfxopts.cpp (EBOOT 0x64F3F0, the same code)
+                 0x6C5464: "rain_droplet_hook",   # hle_gfxopts.cpp (EBOOT 0x64F3F0, the same code)
+                 0x3BDC0: "localised_text_hook"}   # hle_frontend.cpp (EBOOT 0x3B268, the same code)
         # game loop 0x341e10 -> tick loop 0x1a192c (the main loop 0x1a2674 is not used): ticks per frame (hle_gcm.cpp),
         # shake filter before each tick and after the frame's last one
         PROBES = {0x342214: "online_ticks_probe", 0x1A1974: "shake_tick_probe", 0x1A19AC: "shake_frame_probe",

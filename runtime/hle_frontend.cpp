@@ -19,9 +19,11 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 
+#include "buttons.h"
 #include "host.h"
 #include "kernel.h"
 #include "photo.h"
@@ -249,6 +251,7 @@ function H.patchLifecycle(cls, isTextMenu)
   if onActivate ~= nil then
     cls.onActivate = function(self)
       H.unfocus()
+      S.activeMenu = self
       if isTextMenu and H.isMainMenu(self) then
         Q.onMainMenu = true
         S.mainMenu = self
@@ -276,6 +279,9 @@ function H.patchLifecycle(cls, isTextMenu)
   local onDeactivate = cls.onDeactivate
   if onDeactivate ~= nil then
     cls.onDeactivate = function(self)
+      if S.activeMenu == self then
+        S.activeMenu = nil
+      end
       if isTextMenu and (S.mainMenu == self or H.isMainMenu(self)) then
         Q.onMainMenu = false
         S.mainMenu = nil
@@ -432,6 +438,25 @@ function H.drawQuit(nb)
   end
 end
 
+-- the controller in use changed: its name (localised_text_hook) in the title and in the menu that show it
+function H.renamePad()
+  local key = "MEN_CON_WIRELESS"
+  local old, new = S.padName, localised.string(key)
+  S.padName = new
+  if old == nil or old == new then
+    return
+  end
+  if gNavigationTitle ~= nil and gNavigationTitle.title == old then
+    gNavigationTitle.setText(key, 0.2)
+  end
+  local rows = S.activeMenu ~= nil and S.activeMenu.mMenuObjects or {}
+  for i = 1, table.getn(rows) do
+    if rows[i].mTitle == key then
+      rows[i].mLTitle = new
+    end
+  end
+end
+
 function H.patchNavigation(env)
   local nb = rawget(env, "NavigationButtons")
   if nb == nil or Q.navPatched == tostring(nb) then
@@ -442,6 +467,13 @@ function H.patchNavigation(env)
   local onRender = nb.onRender
   nb.onRender = function(self)
     onRender(self)
+    if os.getenv("F1CE_PAD_CHANGED") or S.padName == nil then
+      local ok, err = pcall(H.renamePad)
+      if not ok then
+        S.padName = ""
+        H.report(err)
+      end
+    end
     -- (the 3D preview screens, driver and team select, trophies, unlocks, hide the title and draw too little for
     -- F1CE_SCENE3D)
     local o = gNavBarOverride
@@ -2230,7 +2262,12 @@ bool lua_os_getenv_hook(PPUContext& c) {
         text = team_id(name.substr(13));
         if (text.empty()) return false;
     } else if (name == "F1CE_SETTINGS_PATCH") run_lua(c, L, settings_source(), "the settings rows"), value = true;
-    else if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
+    else if (name == "F1CE_PAD_CHANGED") {   // since the last call
+        static u32 seen = 0;
+        const u32 v = buttons::version();
+        value = v != seen;
+        seen = v;
+    } else if (name == "F1CE_SCENE3D") value = rsx::g_last_frame_draws >= 800;
     else if (name == "F1CE_UNLOCK_ALL") value = unlock_all;
     else if (name == "F1CE_EXTRA_CIRCUIT") {
         // 0x1011085C (TOC - 19068, GetTrackInfo 0x1E1BD4): std::vector<TrackInfo*> {_, begin, end} loaded from entities.bin
@@ -2256,6 +2293,32 @@ bool lua_os_getenv_hook(PPUContext& c) {
     st32(top + 4, value ? 1 : 0);
     st32(L + 8, top + 8);
     c.r[3] = 1;
+    return true;
+}
+
+// 0x3B268 (ONLINE.BIN 0x3BDC0): a text of the game's language by its key; strings are {u32 length, u32 ea}, r3 = where the
+// result goes, r4 = the key (the result when there is no such text). The Controls menu's "SIXAXIS WIRELESS CONTROLLER"
+// becomes the name of the controller in use (buttons.cpp).
+bool localised_text_hook(PPUContext& c) {
+    static const char KEY[] = "MEN_CON_WIRELESS";
+    static thread_local bool inside = false;
+    const u32 ea = (u32)c.r[4], out = (u32)c.r[3];
+    if (c.r[4] >> 32 != sizeof(KEY) - 1 || inside || memcmp(gmem(ea), KEY, sizeof(KEY) - 1)) return false;
+    const PPUContext saved = c;
+    inside = true;
+    call_indirect(c, g_online_image ? 0x3BDC0 : 0x3B268);   // the game's own text first
+    inside = false;
+    c = saved;
+    const std::string game = gstr(ld32(out + 4), 160), name = buttons::controller_name(game);
+    if (name != game) {
+        static std::mutex m;
+        static std::map<std::string, u32> copies;   // (never freed: one copy per name)
+        std::lock_guard lk(m);
+        u32& text = copies[name];
+        if (!text) text = guest_string(name);
+        st32(out, (u32)name.size());
+        st32(out + 4, text);
+    }
     return true;
 }
 

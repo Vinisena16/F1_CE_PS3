@@ -10,8 +10,10 @@
 //  - Frontend/Textures/Dualshock_Btn_Layout (1024x512) and Sixaxis (512x256): the Controls screen, the icons beside the
 //    actions with the lines from the sticks, and the pad behind them (1 texel each, the pad 257 right and 144 down);
 //  - Animations/pitcrew/Overlays/Buttons (256x256): the interactive pit stop.
-// The PlayStation style keeps the game's own pictures, except for controls bound to another input in the launcher. The
-// textures are stored bottom row first.
+// The PlayStation style keeps the game's own pictures, except for controls bound to another input in the launcher and the
+// pad itself with a DualSense. The other pads and the wheel are the pictures of runtime/controllers
+// (tools/controller_art.py). The textures are stored bottom row first.
+// The menus' "SIXAXIS WIRELESS CONTROLLER" becomes the controller's name (controller_name; hook in hle_frontend.cpp).
 #include "buttons.h"
 
 #include <atomic>
@@ -20,6 +22,10 @@
 #include "host.h"
 #include "kernel.h"
 #include "overlay.h"
+#include "pad_dualsense_png.h"   // runtime/controllers (CMakeLists.txt)
+#include "pad_switch_png.h"
+#include "pad_wheel_png.h"
+#include "pad_xbox_png.h"
 #include "rsx.h"
 
 namespace buttons {
@@ -34,6 +40,8 @@ wheelcfg::Config g_wheel;                     // (g_m)
 std::atomic<int> g_device{KEYBOARD}, g_pad{glyphs::XBOX};
 std::atomic<bool> g_have_pad{false}, g_have_wheel{false};
 std::atomic<u32> g_version{1};
+std::atomic<int> g_ps{3};                     // which PlayStation pad: 3 (or none), 4, 5
+std::string g_pad_name, g_wheel_name;         // (g_m) as shown on the Controls screen, empty: by the style
 
 int forced_style() {
     static const int v = [] {
@@ -46,6 +54,18 @@ void set_device(Device d) {
     if (g_device.exchange(d) == d || forced_style() >= 0) return;
     g_version++;
     LOG_I("buttons: %s icons", glyphs::STYLE_KEYS[style()]);
+}
+
+// a device's own name as the menu shows it: capitals; empty for the names drivers give any pad
+std::string shown_name(const char* name) {
+    std::string n;
+    for (const char* p = name; p && *p && n.size() < 40; p++)
+        if (*p >= ' ' && *p <= '~') n += *p >= 'a' && *p <= 'z' ? (char)(*p - 32) : *p;
+    while (!n.empty() && n.back() == ' ') n.pop_back();
+    auto has = [&](const char* t) { return n.find(t) != std::string::npos; };
+    if (has("XINPUT") || has("VIRTUAL") || n == "CONTROLLER" || n == "GAMEPAD") return {};
+    if ((has("XBOX") || has("X-BOX")) && n.rfind("XBOX", 0) != 0) return has("360") ? "XBOX 360 CONTROLLER" : "";
+    return n;
 }
 
 // the wheel's button for a pad control (as the G25 the game sees: the paddles are L1 / R1 in Photo Mode and replays)
@@ -81,20 +101,28 @@ void configure(const Config& in, const wheelcfg::Config& w) {
     g_version++;
     LOG_I("buttons: %s icons%s", glyphs::STYLE_KEYS[style()], forced() ? " (F1CE_BUTTONS)" : "");
 }
-void pad_connected(SDL_GamepadType type) {
+void pad_connected(SDL_GamepadType type, const char* name) {
     const Style s = glyphs::pad_style(type);
+    const int ps = type == SDL_GAMEPAD_TYPE_PS5 ? 5 : type == SDL_GAMEPAD_TYPE_PS4 ? 4 : 3;
+    {
+        std::lock_guard lk(g_m);
+        g_pad_name = s == glyphs::XBOX ? shown_name(name) : std::string();
+        if (s == glyphs::SWITCH && type != SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO) g_pad_name = "NINTENDO JOY-CON";
+    }
     g_have_pad = true;
-    if (g_pad.exchange(s) != s) g_version++;
+    const bool changed = g_pad.exchange(s) != s;
+    if (g_ps.exchange(ps) != ps || changed) g_version++;
     set_device(PAD);
 }
 void pad_removed() {
     g_have_pad = false;
     if (g_device == PAD) set_device(g_have_wheel ? WHEEL : KEYBOARD);
 }
-void wheel_connected(const wheelcfg::Config& w) {
+void wheel_connected(const wheelcfg::Config& w, const char* name) {
     {
         std::lock_guard lk(g_m);
         g_wheel = w;
+        g_wheel_name = shown_name(name);
     }
     g_version++;
     g_have_wheel = true;
@@ -104,16 +132,19 @@ void wheel_removed() {
     g_have_wheel = false;
     if (g_device == WHEEL) set_device(g_have_pad ? PAD : KEYBOARD);
 }
-// debug: F1CE_BUTTONS_TEST=<s>:<style>,... changes the device in use at those times (F1CE_INPUT's clock)
+// debug: F1CE_BUTTONS_TEST=<s>:<style>,... changes the device in use at those times (F1CE_INPUT's clock); also
+// dualsense and dualshock4
 void test_devices() {
     static const char* p = getenv("F1CE_BUTTONS_TEST");
     if (!p || !*p || host::input_time() < atof(p)) return;
     const char *c = strchr(p, ':'), *e = strchr(p, ',');
     const std::string name = !c ? std::string() : e ? std::string(c + 1, e) : std::string(c + 1);
     p = e ? e + 1 : nullptr;
+    if (name == "dualsense") return pad_connected(SDL_GAMEPAD_TYPE_PS5, nullptr);
+    if (name == "dualshock4") return pad_connected(SDL_GAMEPAD_TYPE_PS4, nullptr);
     Style s;
     if (!glyphs::parse_style(name.c_str(), s)) return;
-    if (s < glyphs::KEYBOARD && g_pad.exchange(s) != s) g_version++;
+    if (s < glyphs::KEYBOARD) return pad_connected(s == glyphs::XBOX ? SDL_GAMEPAD_TYPE_XBOXONE : s == glyphs::SWITCH ? SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO : SDL_GAMEPAD_TYPE_PS3, nullptr);
     set_device(s == glyphs::KEYBOARD ? KEYBOARD : s == glyphs::WHEEL ? WHEEL : PAD);
 }
 void used(Device d) {
@@ -129,6 +160,30 @@ Style style() {
 Style pad_style() {
     const Style s = style();
     return s != glyphs::KEYBOARD ? s : (Style)g_pad.load(std::memory_order_relaxed);
+}
+// the controller's name for the Controls menu. game: the game's text in its language, "SIXAXIS(TM) WIRELESS CONTROLLER"
+std::string controller_name(const std::string& game) {
+    static const char SIXAXIS[] = "SIXAXIS\xE2\x84\xA2";
+    const Style s = style();
+    std::lock_guard lk(g_m);
+    if (s == glyphs::PLAYSTATION) {
+        const int ps = g_ps;
+        size_t at = game.find(SIXAXIS), n = sizeof(SIXAXIS) - 1;
+        if (at == std::string::npos) at = game.find("SIXAXIS"), n = 7;   // (the Japanese text)
+        if (ps == 3 || at == std::string::npos) return game;
+        return std::string(game).replace(at, n, ps == 5 ? "DUALSENSE\xE2\x84\xA2" : "DUALSHOCK\xC2\xAE" "4");
+    }
+    if (s == glyphs::XBOX) return g_pad == glyphs::XBOX && !g_pad_name.empty() ? g_pad_name : "XBOX CONTROLLER";
+    if (s == glyphs::SWITCH) return g_pad == glyphs::SWITCH && !g_pad_name.empty() ? g_pad_name : "NINTENDO SWITCH PRO CONTROLLER";
+    if (s == glyphs::WHEEL && g_have_wheel && !g_wheel_name.empty()) return g_wheel_name;
+    // the language, by the game's text
+    static const struct { const char *mark, *keyboard, *wheel; } WORDS[] = {
+        {"WIRELESS-CONTROLLER", "TASTATUR", "LENKRAD"}, {"SANS FIL", "CLAVIER", "VOLANT"},
+        {"CONTROLLER WIRELESS", "TASTIERA", "VOLANTE"}, {"MANDO", "TECLADO", "VOLANTE"}, {"SEM FIO", "TECLADO", "VOLANTE"},
+        {"LANGATON", "N\xC3\x84PP\xC3\x84IMIST\xC3\x96", "OHJAUSPY\xC3\x96R\xC3\x84"}};
+    for (const auto& w : WORDS)
+        if (game.find(w.mark) != std::string::npos) return s == glyphs::KEYBOARD ? w.keyboard : w.wheel;
+    return s == glyphs::KEYBOARD ? "KEYBOARD" : "STEERING WHEEL";
 }
 u32 version() { return g_version.load(std::memory_order_relaxed); }
 
@@ -197,120 +252,115 @@ void limb(ImDrawList* dl, ImVec2 a, float ra, ImVec2 b, float rb, ImU32 col) {
     dl->PathFillConvex(col);
 }
 
-constexpr ImU32 BODY = IM_COL32(0, 0, 0, 255), PART = IM_COL32(64, 64, 64, 255), LINE = IM_COL32(150, 150, 150, 255);
+constexpr ImU32 BODY = IM_COL32(0, 0, 0, 255), PART = IM_COL32(64, 64, 64, 255), LINE = IM_COL32(150, 150, 150, 255),
+                CALLOUT = IM_COL32(225, 228, 232, 255);
 
-// where the Controls screen's lines start: the sticks of the drawn pad (in the 512x256 pad picture), the pedals and the
-// rim of the wheel
-struct Callouts { ImVec2 left, right; };
-Callouts callouts(Style s) {
-    if (s == glyphs::XBOX || s == glyphs::SWITCH) return {{167, 112}, {303, 172}};
-    if (s == glyphs::WHEEL) return {{210, 164}, {303, 214}};
-    return {{210, 186}, {303, 186}};
+// the pictures of the controllers (tools/controller_art.py): the 512x256 of the game's Sixaxis picture at twice the size
+enum Art { A_XBOX, A_SWITCH, A_DUALSENSE, A_WHEEL, ARTS, NO_ART = ARTS };
+Art art_of(Style s) {   // NO_ART: the keyboard, drawn below, and the game's own pad
+    return s == glyphs::XBOX ? A_XBOX : s == glyphs::SWITCH ? A_SWITCH : s == glyphs::WHEEL ? A_WHEEL
+         : s == glyphs::PLAYSTATION && g_ps == 5 ? A_DUALSENSE : NO_ART;
+}
+constexpr int ART_W = 1024, ART_H = 512;
+const std::vector<u32>& art_pixels(Art a) {   // straight RGBA8, top row first (the renderer's thread)
+    static const struct { const unsigned char* p; unsigned n; } FILES[ARTS] = {
+        {pad_xbox_png, pad_xbox_png_size}, {pad_switch_png, pad_switch_png_size}, {pad_dualsense_png, pad_dualsense_png_size},
+        {pad_wheel_png, pad_wheel_png_size}};
+    static std::vector<u32> px[ARTS];
+    std::vector<u32>& out = px[a];
+    if (!out.empty()) return out;
+    out.assign((size_t)ART_W * ART_H, 0);
+    SDL_Surface* const png = SDL_LoadPNG_IO(SDL_IOFromConstMem(FILES[a].p, FILES[a].n), true);
+    SDL_Surface* const s = png ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : nullptr;
+    if (s && s->w == ART_W && s->h == ART_H)
+        for (int y = 0; y < ART_H; y++) memcpy(&out[(size_t)y * ART_W], (const u8*)s->pixels + (size_t)y * s->pitch, ART_W * 4);
+    else LOG_W("buttons: controller picture %d: %s", (int)a, SDL_GetError());
+    SDL_DestroySurface(s);
+    SDL_DestroySurface(png);
+    return out;
 }
 
-// the controller of the Controls screen, 512x256 (what the game's Sixaxis picture covers: x 85..428, y 12..245)
-void draw_pad(ImDrawList* dl, const overlay::ImageFonts& f, float k, Style s) {
+// where the Controls screen's lines start, in the 512x256 pad picture: the sticks (as controller_art.py prints them),
+// the wheel's rim and the pedals
+struct Callouts { ImVec2 left, right; };
+Callouts callouts(Art a) {
+    switch (a) {
+        case A_XBOX: return {{169, 76}, {301, 127}};
+        case A_SWITCH: return {{164, 82}, {301, 127}};
+        case A_DUALSENSE: return {{201.5f, 127.5f}, {311.5f, 127.5f}};
+        default: return {{195, 184}, {338, 226}};
+    }
+}
+
+// the keyboard of the Controls screen, 512x256 (what the game's Sixaxis picture covers: x 85..428, y 12..245)
+void draw_keyboard(ImDrawList* dl, const overlay::ImageFonts& f, float k) {
     auto P = [&](float x, float y) { return ImVec2(x * k, y * k); };
-    const float t = 1.2f * k;
-    if (s == glyphs::KEYBOARD) {
-        dl->AddRectFilled(P(88, 60), P(426, 190), BODY, 10 * k);
-        dl->AddRect(P(88, 60), P(426, 190), LINE, 10 * k, t);
-        // the keys the player uses are lit
-        std::vector<int> used;
-        {
-            std::lock_guard lk(g_m);
-            for (int c = 0; c < PAD_CONTROLS; c++)
-                for (int sc : g_in.keys[c])
-                    if (sc > 0) used.push_back(sc);
-        }
-        auto cap = [&](float x, float y, float w, int sc) {
-            const bool on = std::find(used.begin(), used.end(), sc) != used.end();
-            dl->AddRectFilled(P(x, y), P(x + w, y + 17), on ? IM_COL32(211, 47, 47, 255) : PART, 3 * k);
-            const Glyph g = glyphs::key(sc);
-            const ImVec2 c = P(x + w / 2, y + 8.5f);
-            if (g.shape == glyphs::K_ARROW) glyphs::arrow(dl, c, 5 * k, g.dir, glyphs::MARK);
-            else if (g.shape == glyphs::CAP && sc) glyphs::text_in(dl, f.semi, c, (w / 2 - 2) * k, 5 * k, 12 * k, glyphs::MARK, g.text);
-        };
-        static const int ROW1[] = {30, 31, 32, 33, 34, 35, 36, 37, 38, 39}, ROW2[] = {20, 26, 8, 21, 23, 28, 24, 12, 18, 19},
-                         ROW3[] = {4, 22, 7, 9, 10, 11, 13, 14, 15}, ROW4[] = {29, 27, 6, 25, 5, 17, 16};
-        const float p = 20;
-        cap(98, 70, 17, 41);
-        for (int i = 0; i < 10; i++) cap(98 + p * (i + 1), 70, 17, ROW1[i]);
-        cap(98 + p * 11, 70, 32, 42);
-        cap(98, 93, 25, 43);
-        for (int i = 0; i < 10; i++) cap(126 + p * i, 93, 17, ROW2[i]);
-        cap(98, 116, 31, 57);
-        for (int i = 0; i < 9; i++) cap(132 + p * i, 116, 17, ROW3[i]);
-        cap(132 + p * 9, 116, 38, 40);
-        cap(98, 139, 41, 225);
-        for (int i = 0; i < 7; i++) cap(142 + p * i, 139, 17, ROW4[i]);
-        cap(142 + p * 7, 139, 68, 229);
-        cap(98, 162, 27, 224);
-        cap(128, 162, 27, 226);
-        cap(158, 162, 100, 44);
-        cap(261, 162, 27, 230);
-        cap(378, 139, 17, 82);
-        cap(358, 162, 17, 80);
-        cap(378, 162, 17, 81);
-        cap(398, 162, 17, 79);
-        return;
+    dl->AddRectFilled(P(88, 60), P(426, 192), IM_COL32(8, 9, 10, 255), 9 * k);   // the case: its front edge, the top, a lit rim
+    dl->AddRectFilled(P(88, 60), P(426, 188), IM_COL32(52, 56, 60, 255), 9 * k);
+    dl->AddRectFilled(P(89, 61.5f), P(425, 187), IM_COL32(34, 37, 40, 255), 8 * k);
+    dl->AddRectFilled(P(94, 66), P(420, 183), IM_COL32(12, 13, 14, 255), 5 * k);   // the well of the keys
+    // the keys the player uses are lit
+    std::vector<int> used;
+    {
+        std::lock_guard lk(g_m);
+        for (int c = 0; c < PAD_CONTROLS; c++)
+            for (int sc : g_in.keys[c])
+                if (sc > 0) used.push_back(sc);
     }
-    if (s == glyphs::WHEEL) {
-        const ImVec2 c = P(256, 98);
-        dl->AddCircle(c, 76 * k, BODY, 96, 17 * k);
-        dl->AddCircle(c, 84.5f * k, LINE, 96, t);
-        dl->AddCircle(c, 67.5f * k, LINE, 96, t);
-        limb(dl, P(188, 94), 9 * k, P(256, 98), 22 * k, BODY);
-        limb(dl, P(324, 94), 9 * k, P(256, 98), 22 * k, BODY);
-        limb(dl, P(256, 166), 9 * k, P(256, 98), 22 * k, BODY);
-        dl->AddCircle(c, 19 * k, LINE, 48, t);
-        for (int i = 0; i < 3; i++) {
-            dl->AddCircleFilled(P(206, 86 + 11.0f * i), 4 * k, PART);
-            dl->AddCircleFilled(P(306, 86 + 11.0f * i), 4 * k, PART);
-        }
-        for (int i = 0; i < 2; i++) {   // the pedals
-            const float x = 288.0f + 32 * i;
-            dl->AddRectFilled(P(x, 196), P(x + 24, 236), BODY, 4 * k);
-            dl->AddRect(P(x, 196), P(x + 24, 236), LINE, 4 * k, t);
-            for (int j = 0; j < 3; j++) dl->AddLine(P(x + 6, 206 + 9.0f * j), P(x + 18, 206 + 9.0f * j), PART, 3 * k);
-        }
-        return;
-    }
-    // a gamepad: the sticks offset as on Xbox and Switch pads (PlayStation, with rebound controls: the game's own picture)
-    const Callouts at = callouts(s);
-    const ImVec2 dpad{214, 172}, face{358, 112};
-    for (float side : {-1.0f, 1.0f}) {   // triggers, shoulders, grips
-        limb(dl, P(256 + side * 112, 36), 13 * k, P(256 + side * 78, 32), 12 * k, BODY);
-        limb(dl, P(256 + side * 112, 36), 11 * k, P(256 + side * 78, 32), 10 * k, PART);
-        limb(dl, P(256 + side * 122, 58), 13 * k, P(256 + side * 60, 48), 11 * k, BODY);
-        limb(dl, P(256 + side * 118, 57), 7 * k, P(256 + side * 66, 48), 6 * k, PART);
-        limb(dl, P(256 + side * 98, 112), 58 * k, P(256 + side * 134, 208), 32 * k, BODY);
-    }
-    dl->AddRectFilled(P(150, 54), P(362, 196), BODY, 26 * k);
-    auto stick = [&](ImVec2 c) {
-        dl->AddCircleFilled(P(c.x, c.y), 30 * k, BODY, 48);
-        dl->AddCircle(P(c.x, c.y), 30 * k, LINE, 48, t);
-        dl->AddCircleFilled(P(c.x, c.y), 23 * k, PART, 48);
-        dl->AddCircle(P(c.x, c.y), 17 * k, IM_COL32(100, 100, 100, 255), 48, t);
+    auto cap = [&](float x, float y, float w, int sc) {
+        const bool on = std::find(used.begin(), used.end(), sc) != used.end();
+        // (the key's sides, darker below, and its dished top)
+        dl->AddRectFilled(P(x, y), P(x + w, y + 18), on ? IM_COL32(110, 16, 16, 255) : IM_COL32(30, 32, 35, 255), 3 * k);
+        dl->AddRectFilled(P(x, y), P(x + w, y + 9), on ? IM_COL32(236, 92, 84, 255) : IM_COL32(104, 109, 114, 255), 3 * k);
+        dl->AddRectFilled(P(x + 0.7f, y + 0.9f), P(x + w - 0.7f, y + 16), on ? IM_COL32(168, 30, 30, 255) : IM_COL32(52, 55, 59, 255), 2.6f * k);
+        dl->AddRectFilled(P(x + 2, y + 1.5f), P(x + w - 2, y + 14), on ? IM_COL32(211, 47, 47, 255) : IM_COL32(68, 72, 76, 255), 2.4f * k);
+        const Glyph g = glyphs::key(sc);
+        const ImVec2 c = P(x + w / 2, y + 7.8f);
+        if (g.shape == glyphs::K_ARROW) glyphs::arrow(dl, c, 5 * k, g.dir, glyphs::MARK);
+        else if (g.shape == glyphs::CAP && sc) glyphs::text_in(dl, f.semi, c, (w / 2 - 2) * k, 5 * k, 12 * k, glyphs::MARK, g.text);
     };
-    stick(at.left);
-    stick(at.right);
-    dl->AddRectFilled(P(dpad.x - 8, dpad.y - 25), P(dpad.x + 8, dpad.y + 25), PART, 3 * k);
-    dl->AddRectFilled(P(dpad.x - 25, dpad.y - 8), P(dpad.x + 25, dpad.y + 8), PART, 3 * k);
-    for (int d = 0; d < 4; d++) {
-        static const float D[4][2] = {{0, -17}, {0, 17}, {-17, 0}, {17, 0}};
-        glyphs::arrow(dl, P(dpad.x + D[d][0], dpad.y + D[d][1]), 5 * k, d, LINE);
+    static const int ROW1[] = {30, 31, 32, 33, 34, 35, 36, 37, 38, 39}, ROW2[] = {20, 26, 8, 21, 23, 28, 24, 12, 18, 19},
+                     ROW3[] = {4, 22, 7, 9, 10, 11, 13, 14, 15}, ROW4[] = {29, 27, 6, 25, 5, 17, 16};
+    const float p = 20;
+    cap(98, 70, 17, 41);
+    for (int i = 0; i < 10; i++) cap(98 + p * (i + 1), 70, 17, ROW1[i]);
+    cap(98 + p * 11, 70, 32, 42);
+    cap(98, 93, 25, 43);
+    for (int i = 0; i < 10; i++) cap(126 + p * i, 93, 17, ROW2[i]);
+    cap(98, 116, 31, 57);
+    for (int i = 0; i < 9; i++) cap(132 + p * i, 116, 17, ROW3[i]);
+    cap(132 + p * 9, 116, 38, 40);
+    cap(98, 139, 41, 225);
+    for (int i = 0; i < 7; i++) cap(142 + p * i, 139, 17, ROW4[i]);
+    cap(142 + p * 7, 139, 68, 229);
+    cap(98, 162, 27, 224);
+    cap(128, 162, 27, 226);
+    cap(158, 162, 100, 44);
+    cap(261, 162, 27, 230);
+    cap(378, 139, 17, 82);
+    cap(358, 162, 17, 80);
+    cap(378, 162, 17, 81);
+    cap(398, 162, 17, 79);
+}
+
+// the lines from the sticks to the labels: light over the pad, black below it
+void draw_lines(ImDrawList* dl, float k, Art a) {
+    const Callouts at = callouts(a);
+    const std::vector<u32>& px = art_pixels(a);
+    for (int side = 0; side < 2; side++) {
+        const ImVec2 p = side ? at.right : at.left;
+        int end = (int)p.y * 2;   // the pad's lower edge there
+        while (end < ART_H && px[(size_t)end * ART_W + (int)p.x * 2] >> 24 >= 128) end++;
+        const float x = p.x + 257, y = p.y + 144, edge = std::min(end / 2.0f + 144, 411.0f), to = side ? 610.0f : 414.0f;
+        dl->AddLine(ImVec2(x * k, edge * k), ImVec2(x * k, 411 * k), BODY, 2 * k);
+        dl->AddLine(ImVec2(to * k, 410 * k), ImVec2((side ? x - 1 : x + 1) * k, 410 * k), BODY, 2 * k);
+        dl->AddLine(ImVec2(x * k, y * k), ImVec2(x * k, edge * k), CALLOUT, 1.6f * k);
+        dl->AddCircleFilled(ImVec2(x * k, y * k), 3 * k, CALLOUT, 24);
     }
-    static const struct { int in; float x, y; } FACE[] = {{B_SOUTH, 0, 25}, {B_EAST, 25, 0}, {B_WEST, -25, 0}, {B_NORTH, 0, -25}};
-    for (const auto& b : FACE) glyphs::draw(dl, f.bold, f.semi, P(face.x + b.x, face.y + b.y), 12.5f * k, 12.5f * k, glyphs::pad(s, b.in));
-    glyphs::draw(dl, f.bold, f.semi, P(228, 100), 9 * k, 9 * k, glyphs::pad(s, B_BACK));
-    glyphs::draw(dl, f.bold, f.semi, P(284, 100), 9 * k, 9 * k, glyphs::pad(s, B_START));
 }
 
 // the icons and lines of the Controls screen, 1024x512
 void draw_layout(ImDrawList* dl, const overlay::ImageFonts& f, float k, Style s) {
-    const ImVec2 off{257, 144};   // the pad picture's place
-    const Callouts at = callouts(s);
     auto P = [&](float x, float y) { return ImVec2(x * k, y * k); };
     auto line = [&](float x0, float y0, float x1, float y1) { dl->AddLine(P(x0, y0), P(x1, y1), BODY, 2 * k); };
     auto icon = [&](Control c, float x, float y, float r) { glyphs::draw(dl, f.bold, f.semi, P(x, y), r * k, r * k, glyph(c, s)); };
@@ -329,23 +379,30 @@ void draw_layout(ImDrawList* dl, const overlay::ImageFonts& f, float k, Style s)
         line(568, 390, 568, 411);
         line(567, 410, 610, 410);
     } else {
-        const float lx = at.left.x + off.x, rx = at.right.x + off.x;
-        // (light over the black pad, black below it, as far as each lies on it)
-        const float lb = s == glyphs::WHEEL ? at.left.y + off.y : at.left.y + off.y + 23;
-        line(lx, lb, lx, 411);
-        line(414, 410, lx + 1, 410);
-        line(rx, at.right.y + off.y, rx, 411);
-        line(rx - 1, 410, 610, 410);
-        if (s != glyphs::WHEEL) {
-            line(lx, at.left.y + off.y, lx, lb);
-            dl->AddLine(P(lx, at.left.y + off.y + 30), P(lx, 348), LINE, 1.2f * k);
-        }
+        draw_lines(dl, k, art_of(s));
     }
     for (const Cell& c : LAYOUT) {
         const Glyph g = glyph(c.c, s);
         const float hw = (c.x1 - c.x0) / 2.0f, hh = std::min((c.y1 - c.y0) / 2.0f, 15.5f), cx = (c.x0 + c.x1) / 2.0f, cy = (c.y0 + c.y1) / 2.0f;
         glyphs::draw(dl, f.bold, f.semi, P(cx, cy), (glyphs::is_cap(g) ? hw : std::min(hw, hh)) * k, hh * k, g);
     }
+}
+
+Picture::Level halve(const Picture::Level& a) {   // half the size, the colours weighted by their alpha
+    Picture::Level b{a.w / 2, a.h / 2, {}};
+    b.px.resize((size_t)b.w * b.h);
+    for (u32 y = 0; y < b.h; y++)
+        for (u32 x = 0; x < b.w; x++) {
+            u32 sum[4] = {};
+            for (u32 i = 0; i < 4; i++) {
+                const u32 v = a.px[(size_t)(y * 2 + i / 2) * a.w + x * 2 + i % 2], al = v >> 24;
+                for (int c = 0; c < 3; c++) sum[c] += (v >> (8 * c) & 255) * al;
+                sum[3] += al;
+            }
+            const u32 d = std::max(sum[3], 1u);
+            b.px[(size_t)y * b.w + x] = sum[0] / d | sum[1] / d << 8 | sum[2] / d << 16 | (sum[3] / 4) << 24;
+        }
+    return b;
 }
 }  // namespace
 
@@ -371,10 +428,12 @@ u32 texture_id(const u8* p, u32 w, u32 h) {
 
 bool picture(u32 id, const u8* p, u32 levels, Picture& out) {
     const Style s = style();
+    const Art art = art_of(s);
     // at the size it has on screen (no larger: the game's menus have no mipmaps to shrink it with)
     int k = std::clamp((int)std::ceil(std::max(rsx::res_scale_x(), rsx::res_scale_y()) - 0.01f), 1, 4);
     u32 w = 32, h = 32;
     std::vector<Cell> cells;   // the sheet's icons to draw over the game's picture
+    bool lines = false;        // and its lines, for another pad's sticks
     overlay::ImageDraw draw;
     if (id >= T_CROSS && id <= T_SQUARE) {
         static const Control C[] = {CROSS, CIRCLE, TRIANGLE, SQUARE};
@@ -384,10 +443,10 @@ bool picture(u32 id, const u8* p, u32 levels, Picture& out) {
             glyphs::draw(dl, f.bold, f.semi, ImVec2(16.0f * k, 16.0f * k), 15.5f * k, 15.5f * k, glyph(c, s));
         };
     } else if (id == T_PAD) {
-        if (s == glyphs::PLAYSTATION) return false;
+        if (s == glyphs::PLAYSTATION && art == NO_ART) return false;
         w = 512; h = 256;
         k = std::min(k, 2);
-        draw = [=](ImDrawList* dl, const overlay::ImageFonts& f) { draw_pad(dl, f, (float)k, s); };
+        draw = [=](ImDrawList* dl, const overlay::ImageFonts& f) { draw_keyboard(dl, f, (float)k); };
     } else if (id == T_LAYOUT && s != glyphs::PLAYSTATION) {
         w = 1024; h = 512;
         k = std::min(k, 2);
@@ -399,8 +458,10 @@ bool picture(u32 id, const u8* p, u32 levels, Picture& out) {
         if (pit) cells.assign(std::begin(PIT), std::end(PIT));
         else cells.assign(std::begin(LAYOUT), std::end(LAYOUT));
         std::erase_if(cells, [&](const Cell& c) { return original(c.c, s); });
-        if (cells.empty()) return false;
+        lines = !pit && art != NO_ART;
+        if (cells.empty() && !lines) return false;
         draw = [=](ImDrawList* dl, const overlay::ImageFonts& f) {
+            if (lines) draw_lines(dl, (float)k, art);
             for (const Cell& c : cells) {
                 const Glyph g = glyph(c.c, s);
                 const float hw = (c.x1 - c.x0) / 2.0f - 0.5f, hh = std::min((c.y1 - c.y0) / 2.0f - 0.5f, 16.0f);
@@ -413,8 +474,13 @@ bool picture(u32 id, const u8* p, u32 levels, Picture& out) {
     }
     std::vector<u32> img;
     const u32 W = w * k, H = h * k;
-    overlay::draw_image(W, H, draw, img);
-    if (!cells.empty()) {   // the rest of the sheet from the game's picture
+    if (id == T_PAD && art != NO_ART) {
+        img = art_pixels(art);
+        if (k == 1) img = halve({ART_W, ART_H, std::move(img)}).px;
+    } else {
+        overlay::draw_image(W, H, draw, img);
+    }
+    if (!cells.empty() || lines) {   // the rest of the sheet from the game's picture
         std::vector<u32> own;
         decode_dxt5(p, w, h, own);
         for (u32 y = 0; y < H; y++)
@@ -422,6 +488,7 @@ bool picture(u32 id, const u8* p, u32 levels, Picture& out) {
                 const int ox = (int)(x / k), oy = (int)(y / k);
                 bool in = false;
                 for (const Cell& c : cells) in |= ox >= c.x0 - 1 && ox <= c.x1 + 1 && oy >= c.y0 - 1 && oy <= c.y1 + 1;
+                in |= lines && oy >= 300 && oy <= 415 && ((ox >= 405 && ox <= 475) || (ox >= 545 && ox <= 615));
                 if (!in) img[(size_t)y * W + x] = own[(size_t)(h - 1 - oy) * w + ox];
             }
     }
@@ -430,20 +497,7 @@ bool picture(u32 id, const u8* p, u32 levels, Picture& out) {
     out.levels[0].px.resize(img.size());
     for (u32 y = 0; y < H; y++) memcpy(&out.levels[0].px[(size_t)y * W], &img[(size_t)(H - 1 - y) * W], W * 4);
     for (u32 l = 1; levels > 1 && std::min(W, H) >> l; l++) {   // mipmaps where the game's texture has them
-        const Picture::Level& a = out.levels.back();
-        Picture::Level b{a.w / 2, a.h / 2, {}};
-        b.px.resize((size_t)b.w * b.h);
-        for (u32 y = 0; y < b.h; y++)
-            for (u32 x = 0; x < b.w; x++) {
-                u32 sum[4] = {};
-                for (u32 i = 0; i < 4; i++) {
-                    const u32 v = a.px[(size_t)(y * 2 + i / 2) * a.w + x * 2 + i % 2], al = v >> 24;
-                    for (int c = 0; c < 3; c++) sum[c] += (v >> (8 * c) & 255) * al;
-                    sum[3] += al;
-                }
-                const u32 d = std::max(sum[3], 1u);
-                b.px[(size_t)y * b.w + x] = sum[0] / d | sum[1] / d << 8 | sum[2] / d << 16 | (sum[3] / 4) << 24;
-            }
+        Picture::Level b = halve(out.levels.back());
         out.levels.push_back(std::move(b));
     }
     LOG_I("buttons: %s icons in texture %u (%ux%u)", glyphs::STYLE_KEYS[s], id, W, H);

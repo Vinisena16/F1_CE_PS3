@@ -203,7 +203,7 @@ SDL_Gamepad* open_pad(SDL_JoystickID id) {
               SDL_GetBooleanProperty(SDL_GetGamepadProperties(gp), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false) ? "yes" : "no");
     else if (id)
         LOG_W("host: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError());
-    if (gp) buttons::pad_connected(SDL_GetGamepadTypeForID(id));
+    if (gp) buttons::pad_connected(SDL_GetGamepadTypeForID(id), SDL_GetGamepadName(gp));
     else buttons::pad_removed();
     return gp;
 }
