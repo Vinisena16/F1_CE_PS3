@@ -384,6 +384,11 @@ Combo g_combos[] = {
      L"New careers only. Living legend: every team offers its first seat, no trial. Famous driver: every team offers "
      L"its second seat, no trial. Rising star: every team offers a trial for its second seat. Pay driver: Toro Rosso, "
      L"Super Aguri and Midland offer their second seat, no trial. Who are you?: the original, three trials."},
+    // the button icons (runtime/buttons.cpp)
+    {L"Buttons Style", L"F1CE_BUTTONS",
+     {{L"Automatic", nullptr}, {L"Xbox", L"xbox"}, {L"PlayStation", L"playstation"}, {L"Nintendo Switch", L"switch"},
+      {L"Keyboard", L"keyboard"}, {L"Steering wheel", L"wheel"}}, 0, GAME,
+     L"The button icons in the game. Automatic: those of the controller in use."},
     // the game's language when its menu is skipped (F1CE_SKIP_INTRO); otherwise the one the menu starts on
     // (runtime/hle_boot.cpp)
     {L"Language", L"F1CE_LANGUAGE",

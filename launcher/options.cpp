@@ -102,6 +102,14 @@ std::vector<Option> make_options() {
                        "How fast the front wheels follow the stick (and the keyboard). The game turns them slowly on a "
                        "gamepad: almost a second to full lock at speed. Responsive: about three times faster. Direct: as "
                        "fast as on a steering wheel. Original: the game's own. Steering wheels are not affected."));
+    v.push_back(header(GENERAL, "Controller"));
+    v.push_back(choice(GENERAL, "Buttons Style", "F1CE_BUTTONS",
+                       {{"Automatic", nullptr}, {"Xbox", "xbox"}, {"PlayStation", "playstation"}, {"Nintendo Switch", "switch"},
+                        {"Keyboard", "keyboard"}, {"Steering wheel", "wheel"}},
+                       0,
+                       "The button icons in the game and in this launcher. Automatic: those of the controller in use, changing "
+                       "as soon as you use another one. Keyboard shows the keys set in the Keyboard section, Steering wheel the "
+                       "button numbers set in the Steering Wheel section."));
     v.push_back(header(GENERAL, "Discord"));
     v.push_back(toggle(GENERAL, "Discord Rich Presence", "F1CE_DISCORD_RPC",
                        "Shows your current circuit, team and lap on Discord via local IPC (requires a numeric "

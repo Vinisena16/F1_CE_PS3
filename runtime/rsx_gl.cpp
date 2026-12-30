@@ -12,6 +12,7 @@
 #endif
 #include "host.h"
 #include "kernel.h"
+#include "buttons.h"
 #include "overlay.h"
 #include "custom_env.h"
 #include "photo.h"
@@ -1181,7 +1182,7 @@ void evict_buffers() {
     if (!dead.empty()) glDeleteBuffers((GLsizei)dead.size(), dead.data());
 }
 
-struct TexEntry { GLuint tex = 0; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; ww::Watch watch; };
+struct TexEntry { GLuint tex = 0; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0, button = 0; u64 checked_frame = ~0ull, last_change = 0; ww::Watch watch; };
 std::unordered_map<u64, TexEntry> g_textures;
 // textures no draw has used for 3 minutes (evict_cutoff_frame; see rsx_vk.cpp): every track loaded used to keep its
 // textures until exit
@@ -1225,6 +1226,16 @@ void drop_textures() {
     LOG_I("rsx: %u textures released for the new texture resolution", n);
 }
 
+
+// the button icons are for another controller now: their textures are uploaded again when next used
+void drop_button_textures() {
+    for (auto it = g_textures.begin(); it != g_textures.end();) {
+        if (!it->second.button) { ++it; continue; }
+        if (it->second.tex) delete_tex(&it->second.tex);
+        it = g_textures.erase(it);
+    }
+    g_surf_epoch++;
+}
 
 // Texture decoding on the GPU (roadmap step 2): the raw level bytes go into a staging buffer texture and a compute
 // shader deswizzles and converts them (the formats of the CPU loop below, same results) straight into the texture
@@ -1390,6 +1401,22 @@ GLuint upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     te.hash = hsh;
     bind_tex2d(te.tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    te.button = 0;
+    if (base_fmt == 0x88)   // one of the game's button icons: the picture for the controller in use (buttons.cpp)
+        if ((te.button = buttons::texture_id(gmem(ea), w, h)); te.button) {
+            buttons::Picture pic;
+            if (buttons::picture(te.button, gmem(ea), std::max(1u, (format >> 16) & 0xF), pic)) {
+                for (size_t l = 0; l < pic.levels.size(); l++)
+                    glTexImage2D(GL_TEXTURE_2D, (GLint)l, GL_RGBA8, (GLsizei)pic.levels[l].w, (GLsizei)pic.levels[l].h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pic.levels[l].px.data());
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)pic.levels.size() - 1);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, pic.levels.size() > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                g_filter_of.erase(te.tex);
+                g_texparam_ver++;
+                te.w = w; te.h = h; te.fmt = fmt;
+                return te.tex;
+            }
+        }
     // mip chain: the level count is in bits 16-19 of the format register; levels follow level 0 contiguously
     // (DXT: block rows; swizzled: each level swizzled at its own size). Linear pitched textures keep level 0.
     u32 levels = std::max(1u, (format >> 16) & 0xF);
@@ -3650,11 +3677,17 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
                                   g_textures.size(), g_surfaces.size(), g_vtx_cache.size(), g_idx_cache.size());
     evict_index_caches(60);
     if (g_frame % 60 == 0) { evict_buffers(); evict_raw_regions(); evict_textures(); }
-    if (const u32 changed = settings_apply()) {
+    const u32 changed = settings_apply();
+    if (changed) {
         if (changed & CHANGED_MSAA) drop_msaa_images();
         if (changed & CHANGED_TARGETS) drop_rescaled_targets();
         if (changed & CHANGED_TEXTURES) drop_textures();
         if (changed & CHANGED_VSYNC) host::gl_set_vsync(vsync_setting());
+    }
+    static u32 button_version = 0;   // (a new controller, or icons to draw at another resolution)
+    if (const u32 v = buttons::version(); v != button_version || (changed & CHANGED_TARGETS)) {
+        button_version = v;
+        drop_button_textures();
     }
     heap_end_frame(g_heap);
     heap_end_frame(g_iheap);

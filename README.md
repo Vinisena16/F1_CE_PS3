@@ -92,6 +92,8 @@ repository, so you can read it or build it yourself.
 Any gamepad SDL recognises works as the PS3 controller. On the keyboard the default keys are: arrows = d-pad,
 **Z** = ✕, **X** = ◯, **A** = □, **S** = △, **Q/W** = L1/R1, **1/2** = L2/R2, **Enter** = Start,
 **Backspace** = Select, **I/J/K/L** = right stick. Both can be remapped in the launcher.
+The button icons in the game and in the launcher follow the controller you are using; **Buttons Style** on the
+launcher's General page sets them by hand.
 **P** opens Photo Mode, in the pause menu and in replays.
 
 | Key | |
@@ -167,6 +169,8 @@ environment and Time Trial environment, next to the built-in ones and your own p
 - **Steering wheels:** every wheel SDL sees (Logitech, Thrustmaster, Fanatec, MOZA, PXN and others) is presented to the
   game as a Logitech G25, so its own force feedback works. The launcher has a full setup page (rotation, pedal
   calibration, button mapping, force-feedback gains, separate pedal sets) and profiles for common wheels.
+- **Button icons of your controller:** Xbox, PlayStation, Nintendo Switch, your keyboard's keys or your wheel's button
+  numbers, in the menus, the Controls screen and the pit stop. They change as soon as you pick up another controller.
 - Controller vibration, ported from the game's 02.00 update.
 - Handling fixes: faster pad steering, and kerbs that no longer launch the car into the air. Both are on by default.
 - Onboard TV camera, chase camera look-around with the right stick, and a switch for the TV pod camera shake.

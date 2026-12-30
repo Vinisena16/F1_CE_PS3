@@ -675,5 +675,20 @@ void resume() {
     wheeldev::want([](wheeldev::Want& w) { w.open = true; });
 }
 
+bool connected() { return g_cfg.enabled && wheeldev::state().open; }
+bool is_wheel(SDL_JoystickID id) {
+    if (!g_cfg.enabled || SDL_IsGamepad(id)) return false;
+    const wheeldev::State st = wheeldev::state();
+    char guid[64];
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
+    return st.open && st.guid == guid;
+}
+int button_of(int control) { return control >= 0 && control < wheelcfg::BUTTONS ? g_cfg.buttons[control] : -1; }
+int nav_button(int button) {
+    for (int i = 0; i < wheelcfg::BUTTONS; i++)
+        if (g_cfg.buttons[i] == button) return i;
+    return -1;
+}
+bool hat_navigates() { return g_cfg.hat_dpad; }
 std::string name() { return g_st.open ? g_st.name : std::string(); }
 }  // namespace wheel

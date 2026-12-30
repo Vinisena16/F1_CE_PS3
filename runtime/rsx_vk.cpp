@@ -21,6 +21,7 @@
 #endif
 #include "host.h"
 #include "kernel.h"
+#include "buttons.h"
 #include "overlay.h"
 #include "custom_env.h"
 #include "photo.h"
@@ -1542,7 +1543,7 @@ void heap_check_draw(const DrawGeom& g, const VkDrawParams& dp) {
 }
 
 // ------------------------------------------------------------------ textures
-struct TexEntry { Img* tex = nullptr; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0; u64 checked_frame = ~0ull, last_change = 0; ww::Watch watch; };
+struct TexEntry { Img* tex = nullptr; u64 hash = 0, sentinel = 0; u32 w = 0, h = 0, fmt = 0, button = 0; u64 checked_frame = ~0ull, last_change = 0; ww::Watch watch; };
 std::unordered_map<u64, TexEntry> g_textures;
 VkPipeline g_tex_cs = 0;
 bool g_tex_gpu = false;
@@ -1716,6 +1717,28 @@ Img* upload_texture(u32 unit, bool* is_surface, int* depth_func) {
     const u32 iw = w >> drop, ih = h >> drop, ilevels = levels - drop;
     // a new image each time: draws already recorded in this frame keep sampling the old one
     if (te.tex) destroy_image(te.tex);
+    te.tex = nullptr;
+    te.button = 0;
+    if (base_fmt == 0x88)   // one of the game's button icons: the picture for the controller in use (buttons.cpp)
+        if ((te.button = buttons::texture_id(gmem(ea), w, h)); te.button) {
+            buttons::Picture pic;
+            if (buttons::picture(te.button, gmem(ea), std::max(1u, (format >> 16) & 0xF), pic)) {
+                te.tex = make_image(pic.levels[0].w, pic.levels[0].h, (u32)pic.levels.size(), COLOR_FMT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                te.w = w; te.h = h; te.fmt = fmt;
+                for (u32 l = 0; l < pic.levels.size(); l++) {
+                    const buttons::Picture::Level& v = pic.levels[l];
+                    VkBuffer buf;
+                    ptrdiff_t soff;
+                    memcpy(staging(v.w * v.h * 4, &buf, &soff), v.px.data(), (size_t)v.w * v.h * 4);
+                    VkBufferImageCopy c{};
+                    c.bufferOffset = (VkDeviceSize)soff;
+                    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+                    c.imageExtent = {v.w, v.h, 1};
+                    vkCmdCopyBufferToImage(g_ucb, buf, te.tex->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+                }
+                return te.tex;
+            }
+        }
     VkFormat vf = base_fmt == 0x86 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : base_fmt == 0x87 ? VK_FORMAT_BC2_UNORM_BLOCK : base_fmt == 0x88 ? VK_FORMAT_BC3_UNORM_BLOCK : COLOR_FMT;
     te.tex = make_image(iw, ih, ilevels, vf, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (dxt ? 0 : VK_IMAGE_USAGE_STORAGE_BIT));
     te.w = w; te.h = h; te.fmt = fmt;
@@ -1889,6 +1912,16 @@ void drop_textures() {
     g_textures.clear();
     g_surf_epoch++;
     LOG_I("rsx: %u textures released for the new texture resolution", n);
+}
+
+// the button icons are for another controller now: their textures are uploaded again when next used
+void drop_button_textures() {
+    for (auto it = g_textures.begin(); it != g_textures.end();) {
+        if (!it->second.button) { ++it; continue; }
+        if (it->second.tex) destroy_image(it->second.tex);
+        it = g_textures.erase(it);
+    }
+    g_surf_epoch++;
 }
 
 // Cube map of texture unit u: see cube_texture in rsx_gl.cpp
@@ -4141,11 +4174,17 @@ void flip(u32 ea, u32 pitch, u32 width, u32 height) {
     }
     evict_index_caches(60);
     if (g_frame % 60 == 0) { evict_raw_regions(); evict_textures(); }
-    if (const u32 changed = settings_apply()) {
+    const u32 changed = settings_apply();
+    if (changed) {
         if (changed & CHANGED_MSAA) drop_msaa_images();
         if (changed & CHANGED_TARGETS) { drop_rescaled_targets(); spec_settings_changed(); }
         if (changed & CHANGED_TEXTURES) drop_textures();
         if (changed & CHANGED_VSYNC) create_swapchain();
+    }
+    static u32 button_version = 0;   // (a new controller, or icons to draw at another resolution)
+    if (const u32 v = buttons::version(); v != button_version || (changed & CHANGED_TARGETS)) {
+        button_version = v;
+        drop_button_textures();
     }
 }
 

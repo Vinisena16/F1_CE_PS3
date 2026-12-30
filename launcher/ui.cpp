@@ -20,6 +20,7 @@
 #include "../third_party/imgui-1.93.0/backends/imgui_impl_sdl3.h"
 #include "../third_party/imgui-1.93.0/backends/imgui_impl_sdlrenderer3.h"
 #include "../third_party/imgui-1.93.0/imgui.h"
+#include "../runtime/button_glyphs.h"
 #include "../runtime/input_config.h"
 #include "ini.h"
 #include "input_page.h"
@@ -75,8 +76,13 @@ bool g_modal_last = false;       // a list or a text edit was open last frame (i
 std::string g_help;              // the focused (else hovered) row's description
 const char* g_help_hover = nullptr;
 
-// last input device, for the button prompts
-enum Prompts { KEYBOARD, PLAYSTATION, XBOX } g_prompts = KEYBOARD;
+// the button prompts: General > Buttons Style, else those of the last input device
+glyphs::Style g_last_input = glyphs::KEYBOARD;
+glyphs::Style prompt_style() {
+    glyphs::Style s = g_last_input;
+    if (const opts::Option* o = opts::find("F1CE_BUTTONS")) glyphs::parse_style(o->choices[o->sel].value, s);
+    return s;
+}
 
 // the folder picker answers from another thread
 std::mutex g_folder_m;
@@ -248,7 +254,8 @@ float prompt(ImDrawList* dl, Action a, ImVec2 p) {
     };
     const ImU32 cap_c = IM_COL32(158, 158, 158, 255);
     if (a == A_CHANGE) return arrows();
-    if (g_prompts == KEYBOARD) {
+    const glyphs::Style style = prompt_style();
+    if (style == glyphs::KEYBOARD) {
         switch (a) {
             case A_SECTION: return cap("TAB", cap_c, WHITE);
             case A_SELECT: return cap("ENTER", cap_c, WHITE);
@@ -258,7 +265,23 @@ float prompt(ImDrawList* dl, Action a, ImVec2 p) {
             default: return cap("F5", cap_c, WHITE);
         }
     }
-    if (g_prompts == XBOX) {
+    if (style == glyphs::SWITCH || style == glyphs::WHEEL) {
+        using namespace inputcfg;
+        // (wheel::nav_button: the same buttons of the wheel)
+        auto glyph = [&](int pad, int wheel_button) {
+            return style == glyphs::SWITCH ? glyphs::pad(style, pad) : glyphs::wheel(wheel::button_of(wheel_button));
+        };
+        auto put = [&](const glyphs::Glyph& g) { return glyphs::draw_at(dl, F.black, F.semi, p.x, p.y, r, g); };
+        switch (a) {
+            case A_SECTION: { const float w = put(glyph(B_LSHOULDER, 5)); p.x += w + 4 * S; return w + 4 * S + put(glyph(B_RSHOULDER, 4)); }
+            case A_SELECT: return put(glyph(B_SOUTH, 0));
+            case A_FOLDER: return put(glyph(B_NORTH, 3));
+            case A_QUIT: return put(glyph(B_EAST, 2));
+            case A_PAGE_START: return put(glyph(B_WEST, 1));
+            default: return put(glyph(B_START, 9));
+        }
+    }
+    if (style == glyphs::XBOX) {
         switch (a) {
             case A_SECTION: { const float w = cap("LB", cap_c, WHITE); p.x += w + 4 * S; return w + 4 * S + cap("RB", cap_c, WHITE); }
             case A_SELECT: return ball(IM_COL32(16, 124, 16, 255), "A");
@@ -461,6 +484,46 @@ bool capture_event(const SDL_Event& e) {
         return true;
     }
     return e.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
+}
+
+// the wheel's buttons work the launcher as a pad's do, sent to ImGui as the keyboard's keys for the same (its gamepad keys
+// belong to SDL's gamepads); not in the Steering Wheel section, where they are tried and assigned
+void wheel_event(const SDL_Event& e) {
+    static ImGuiKey dpad[4] = {};   // held through the hat
+    ImGuiIO& io = ImGui::GetIO();
+    static const ImGuiKey ARROWS[4] = {ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow};
+    auto section = [&](bool back, bool down) {
+        if (back) io.AddKeyEvent(ImGuiMod_Shift, down);
+        io.AddKeyEvent(ImGuiKey_Tab, down);
+    };
+    const bool button = e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || e.type == SDL_EVENT_JOYSTICK_BUTTON_UP;
+    if (!button && e.type != SDL_EVENT_JOYSTICK_HAT_MOTION) return;
+    if (!wheel::is_wheel(button ? e.jbutton.which : e.jhat.which)) return;
+    const bool off = g_page == opts::WHEEL || g_game_running;
+    if (button) {
+        const bool down = e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN;
+        if (down) g_last_input = glyphs::WHEEL;
+        if (off && down) return;   // (a release always goes through)
+        switch (const int b = wheel::nav_button(e.jbutton.button)) {
+            case 0: io.AddKeyEvent(ImGuiKey_Enter, down); break;
+            case 1: io.AddKeyEvent(ImGuiKey_F6, down); break;
+            case 2: io.AddKeyEvent(ImGuiKey_Escape, down); break;
+            case 3: io.AddKeyEvent(ImGuiKey_F2, down); break;
+            case 4: section(false, down); break;
+            case 5: section(true, down); break;
+            case 9: io.AddKeyEvent(ImGuiKey_F5, down); break;
+            case 12: case 13: case 14: case 15: io.AddKeyEvent(ARROWS[b - 12], down); break;
+            default: break;
+        }
+        return;
+    }
+    static const Uint8 HAT[4] = {SDL_HAT_UP, SDL_HAT_DOWN, SDL_HAT_LEFT, SDL_HAT_RIGHT};
+    if (e.jhat.value) g_last_input = glyphs::WHEEL;
+    for (int i = 0; i < 4; i++) {
+        const bool down = !off && wheel::hat_navigates() && (e.jhat.value & HAT[i]);
+        if (down != (dpad[i] != ImGuiKey_None)) io.AddKeyEvent(ARROWS[i], down);
+        dpad[i] = down ? ARROWS[i] : ImGuiKey_None;
+    }
 }
 
 void clean_shaders();   // (the Clean shader cache row's dialog, below)
@@ -1203,12 +1266,16 @@ int run() {
         switch (e.type) {
             case SDL_EVENT_QUIT: g_quit = true; break;
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED: if (e.window.windowID == SDL_GetWindowID(g_window)) g_quit = true; break;
-            case SDL_EVENT_KEY_DOWN: case SDL_EVENT_MOUSE_BUTTON_DOWN: g_prompts = KEYBOARD; break;
+            case SDL_EVENT_KEY_DOWN: case SDL_EVENT_MOUSE_BUTTON_DOWN: g_last_input = glyphs::KEYBOARD; break;
+            case SDL_EVENT_GAMEPAD_ADDED: g_last_input = glyphs::pad_style(SDL_GetGamepadTypeForID(e.gdevice.which)); break;
+            case SDL_EVENT_GAMEPAD_REMOVED: g_last_input = glyphs::KEYBOARD; break;
+            case SDL_EVENT_JOYSTICK_BUTTON_DOWN: case SDL_EVENT_JOYSTICK_BUTTON_UP: case SDL_EVENT_JOYSTICK_HAT_MOTION:
+                if (g_renderer) wheel_event(e);
+                break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
                 if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(e.gaxis.value) < 16000) break;
                 const SDL_JoystickID id = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? e.gbutton.which : e.gaxis.which;
-                const SDL_GamepadType t = SDL_GetGamepadTypeForID(id);
-                g_prompts = t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5 ? PLAYSTATION : XBOX;
+                g_last_input = glyphs::pad_style(SDL_GetGamepadTypeForID(id));
                 break;
             }
             default:
@@ -1251,6 +1318,12 @@ int run() {
                 opts::game_path() = g_folder_pick;
                 g_folder_new = false;
             }
+        }
+        // the wheel is opened by its own thread: its prompts from then on, as in the game (runtime/buttons.cpp)
+        if (static bool had = false; wheel::connected() != had) {
+            had = !had;
+            if (had) g_last_input = glyphs::WHEEL;
+            else if (g_last_input == glyphs::WHEEL) g_last_input = glyphs::KEYBOARD;
         }
         if (g_cap.on && g_cap.kind == Capture::PAD && !g_cap.armed && !pad_active()) g_cap.armed = true;
         if (g_cap.on && SDL_GetTicks() - g_cap.t0 > 8000) finish_capture(0);

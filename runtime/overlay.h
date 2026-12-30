@@ -4,8 +4,12 @@
 #pragma once
 #include "ppu_runtime.h"
 
+#include <functional>
 #include <string>
 #include <vector>
+
+struct ImDrawList;
+struct ImFont;
 
 namespace overlay {
 // ---- renderer side (the RSX thread, once per presented frame)
@@ -16,6 +20,10 @@ struct Image {
 };
 // Runs the open dialog for this frame (input, layout, drawing). False: nothing to draw.
 bool frame(u32 win_w, u32 win_h, Image* out);
+// Draws a picture of its own with Dear ImGui (buttons.cpp: the game's button icons): straight RGBA8, top row first.
+struct ImageFonts { ImFont *bold, *semi; };
+using ImageDraw = std::function<void(ImDrawList*, const ImageFonts&)>;
+void draw_image(u32 w, u32 h, const ImageDraw& draw, std::vector<u32>& out);
 // The game reads a released pad while this is true: a dialog has the input (and until its buttons are let go).
 bool input_captured();
 // Toggles the on-screen FPS counter (also enabled at launch with F1CE_SHOW_FPS=1; F3 in-game).

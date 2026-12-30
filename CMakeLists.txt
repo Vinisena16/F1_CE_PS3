@@ -129,7 +129,7 @@ if(F1CE_HOST STREQUAL "SDL")
     list(APPEND RUNTIME_SOURCES ${OVERLAY_GEN}/${name}.h)
   endforeach()
   set(OVERLAY_IMGUI third_party/imgui-1.93.0)
-  list(APPEND RUNTIME_SOURCES runtime/overlay.cpp ${OVERLAY_IMGUI}/imgui.cpp ${OVERLAY_IMGUI}/imgui_draw.cpp
+  list(APPEND RUNTIME_SOURCES runtime/overlay.cpp runtime/buttons.cpp ${OVERLAY_IMGUI}/imgui.cpp ${OVERLAY_IMGUI}/imgui_draw.cpp
     ${OVERLAY_IMGUI}/imgui_tables.cpp ${OVERLAY_IMGUI}/imgui_widgets.cpp)
   set(SDL_SHARED OFF CACHE BOOL "" FORCE)
   set(SDL_STATIC ON CACHE BOOL "" FORCE)

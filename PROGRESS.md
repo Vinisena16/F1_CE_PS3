@@ -1453,3 +1453,11 @@ in seconds) and a Watch a race session: paused frames differ only by a sub-pixel
 - Second limit: a driver's total is one byte (+0x1F22), enough for 18 x 10 but not for 25 a win (above 255 it would start again at 0).
 - Fix (`runtime/mods.cpp`, only with a pack's points system): totals are worked out from the standings' own count of finishes per position (+0x1D28 drivers, +0x1F7E teams), which the save holds too. Hooks: driver total 0x1CC818, team total 0x1CA5E0, driver sort 0x1D241C. The save's layout is unchanged; a season under way gets its missing points, and changing the pack's points system recounts the whole season.
 - Checked hidden, World Championship, Bahrain: 2010 table (9th 2, 10th 1, teams add up to 101) and a table with 300 for a win (totals of 300 and 580 shown and sorted). Not tried: career mode, loading an older save.
+
+## Button icons of the controller in use (2026-12-30)
+
+- `F1CE_BUTTONS` / launcher General "Buttons Style": Automatic, Xbox, PlayStation (original), Nintendo Switch, Keyboard (the bound keys), Steering wheel (button numbers). Affects the game and the launcher; the RecompLauncher settings have the row too.
+- `runtime/buttons.cpp` keeps the style and draws the pictures (Dear ImGui, the overlay's rasteriser); the renderers put them in place of the game's textures at upload, by content hash. A change of style drops only those textures, so it shows at once.
+- The save data list, the replay bar and Photo / Environment Mode show the same icons instead of button names.
+- The launcher can be worked with the wheel's buttons (not in the Steering Wheel section, where they are assigned).
+- Checked by hidden runs: main menu, Controls screen, pit stop prompt, save data list, Photo Mode, replay bar, live changes between the styles; OpenGL and Vulkan. Automatic detection was only tried with the scripted device changes, not with real gamepads or a wheel.

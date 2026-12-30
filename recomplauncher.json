@@ -225,6 +225,19 @@
       "when": { "options/F1CE_SKIP_INTRO": "1" }
     },
     {
+      "id": "buttons", "label": "Buttons Style", "group": "Game",
+      "help": "The button icons in the game. Automatic: those of the controller in use.",
+      "choices": [
+        { "label": "Automatic", "set": { "options/F1CE_BUTTONS": "" } },
+        { "label": "Xbox", "set": { "options/F1CE_BUTTONS": "xbox" } },
+        { "label": "PlayStation", "set": { "options/F1CE_BUTTONS": "playstation" } },
+        { "label": "Nintendo Switch", "set": { "options/F1CE_BUTTONS": "switch" } },
+        { "label": "Keyboard", "set": { "options/F1CE_BUTTONS": "keyboard" } },
+        { "label": "Steering wheel", "set": { "options/F1CE_BUTTONS": "wheel" } }
+      ],
+      "defaults": { "options/F1CE_BUTTONS": "" }
+    },
+    {
       "id": "rumble", "label": "Controller vibration", "group": "Game",
       "choices": [
         { "label": "Off", "set": { "options/F1CE_RUMBLE": "0" } },

@@ -3,6 +3,7 @@
 // The guest's main thread runs on the process main thread, so the window and its event loop live
 // on a dedicated UI thread. The RSX thread owns the OpenGL context (created for that window).
 #include "host.h"
+#include "buttons.h"
 #include "kernel.h"
 #include "overlay.h"
 #include "photo.h"
@@ -71,6 +72,14 @@ void load_input() {
         auto it = m.find(k);
         return it == m.end() ? nullptr : it->second.c_str();
     });
+    wheelcfg::Config wheel;   // (its button numbers, for the icons: the wheel found gives its own)
+    wheelcfg::defaults_for(wheel, 0);
+    const wheelcfg::Section ws = wheelcfg::read_section(path);
+    wheelcfg::load(wheel, [&](const char* k) -> const char* {
+        auto it = ws.find(k);
+        return it == ws.end() ? nullptr : it->second.c_str();
+    });
+    buttons::configure(g_in, wheel);
 }
 
 void update_pad(SDL_Gamepad* gp) {
@@ -112,6 +121,9 @@ void update_pad(SDL_Gamepad* gp) {
             const bool trigger = a == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || a == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
             pad[c] = std::clamp(trigger ? v : (in - AXIS) % 2 ? v : -v, 0.0f, 1.0f);
         }
+    // the button icons follow the device in use
+    if (std::any_of(std::begin(pad), std::end(pad), [](float v) { return v > 0.5f; })) buttons::used(buttons::PAD);
+    else if (g_photo_keys || std::any_of(key, key + PAD_CONTROLS, [](float v) { return v > 0; })) buttons::used(buttons::KEYBOARD);
     PadState p;
     // digital buttons and their pressure (CELL_PAD_CTRL_* order of the pressure array)
     static const struct { int c, word; u16 bit; int idx; } buttons[] = {
@@ -191,6 +203,8 @@ SDL_Gamepad* open_pad(SDL_JoystickID id) {
               SDL_GetBooleanProperty(SDL_GetGamepadProperties(gp), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false) ? "yes" : "no");
     else if (id)
         LOG_W("host: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError());
+    if (gp) buttons::pad_connected(SDL_GetGamepadTypeForID(id));
+    else buttons::pad_removed();
     return gp;
 }
 
@@ -311,6 +325,7 @@ void ui_thread() {
             gp = open_pad(pick_pad(0));
         }
         update_pad(gp);
+        buttons::test_devices();
         if (gp) {   // refreshed every 100 ms with a 200 ms duration, so the motors stop if the game stops updating them
             static u32 sent = 0;
             static u64 sent_at = 0;

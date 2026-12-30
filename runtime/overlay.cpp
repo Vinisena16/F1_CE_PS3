@@ -6,6 +6,7 @@
 bool is_f1tv_mode();
 bool replay_or_tv();   // hle_replay.cpp: F1 TV or a replay on screen
 
+#include "buttons.h"
 #include "host.h"
 #include "kernel.h"
 #include "mods.h"
@@ -102,6 +103,7 @@ inline float ui_scale(float W, float H) { return std::min(W / 1280.0f, H / 720.0
 inline float snap_px(float v) { return std::floor(v + 0.5f); }
 
 // ------------------------------------------------------------------ software rasteriser for ImGui draw data
+constexpr int kTile = 64;   // raster()'s tiles
 struct SoftTex { int w = 0, h = 0; const u8* px = nullptr; };   // RGBA8, straight alpha
 
 struct Target {
@@ -204,10 +206,11 @@ void raster_tri(Target& t, const ImDrawVert* v0, const ImDrawVert* v1, const ImD
     }
 }
 
+void raster_lists(Target& t, const ImDrawData* dd, u8* dirty, int tw);
+
 void raster(Target& t, const ImDrawData* dd) {
     // Dirty-tile clearing (64x64 px tiles): avoids clearing all 14.7 MB at 2560x1440 when only small
     // overlays (e.g. Timing Tower / FPS) are drawn. Every rasterised triangle marks its overlapping tiles.
-    constexpr int kTile = 64;
     static int s_tw = 0, s_th = 0, s_w = 0, s_h = 0;
     static std::vector<u8> s_dirty;
     const int tw = ((int)t.w + kTile - 1) / kTile;
@@ -235,6 +238,11 @@ void raster(Target& t, const ImDrawData* dd) {
             }
         }
     }
+    raster_lists(t, dd, s_dirty.data(), tw);
+}
+
+// draws over what is in the target; dirty: the tiles touched, tw per row (may be null)
+void raster_lists(Target& t, const ImDrawData* dd, u8* dirty, int tw) {
     for (const ImDrawList* dl : dd->CmdLists)
         for (const ImDrawCmd& cmd : dl->CmdBuffer) {
             if (cmd.UserCallback) continue;
@@ -252,12 +260,12 @@ void raster(Target& t, const ImDrawData* dd) {
                 const int bx1 = std::min(cx1 - 1, (int)std::ceil(std::max({v0->pos.x, v1->pos.x, v2->pos.x})));
                 const int by0 = std::max(cy0, (int)std::floor(std::min({v0->pos.y, v1->pos.y, v2->pos.y})));
                 const int by1 = std::min(cy1 - 1, (int)std::ceil(std::max({v0->pos.y, v1->pos.y, v2->pos.y})));
-                if (bx0 <= bx1 && by0 <= by1) {
+                if (dirty && bx0 <= bx1 && by0 <= by1) {
                     const int tx0 = bx0 / kTile, tx1 = bx1 / kTile;
                     const int ty0 = by0 / kTile, ty1 = by1 / kTile;
                     for (int ty = ty0; ty <= ty1; ++ty)
                         for (int tx = tx0; tx <= tx1; ++tx)
-                            s_dirty[(size_t)ty * tw + tx] = 1;
+                            dirty[(size_t)ty * tw + tx] = 1;
                 }
                 raster_tri(t, v0, v1, v2, tex, cx0, cy0, cx1, cy1);
             }
@@ -487,28 +495,44 @@ void text(ImDrawList* dl, ImFont* f, float size, ImVec2 p, ImU32 c, const std::s
     dl->AddText(f, size, p, c, s.c_str(), s.c_str() + s.size(), wrap);
 }
 
-// the pad symbol in a dark disc: 'x' cross, 'o' circle
-void button_icon(ImDrawList* dl, ImVec2 c, float r, char sym) {
-    dl->AddCircleFilled(c, r, CARBON, 32);
-    if (sym == 'x') {
-        const float d = r * 0.42f, th = std::max(1.5f, r * 0.2f);
-        const ImU32 col = IM_COL32(124, 178, 232, 255);
-        dl->AddLine(ImVec2(c.x - d, c.y - d), ImVec2(c.x + d, c.y + d), col, th);
-        dl->AddLine(ImVec2(c.x - d, c.y + d), ImVec2(c.x + d, c.y - d), col, th);
-    } else {
-        dl->AddCircle(c, r * 0.48f, IM_COL32(255, 102, 102, 255), 32, std::max(1.5f, r * 0.18f));
+// The keys of a hint: names between spaces, the pad controls among them ("CROSS", "L1") as the icons of the controller in
+// use (buttons.h), the rest ("/", "MOUSE") as text. Drawn from x, centred on cy, for text of this size; returns the
+// width (dl null: only measured).
+float keys(ImDrawList* dl, float x, float cy, float size, ImU32 col, const char* names, glyphs::Style style) {
+    static const struct { const char* name; inputcfg::Control c; } kControls[] = {
+        {"CROSS", inputcfg::CROSS}, {"CIRCLE", inputcfg::CIRCLE}, {"SQUARE", inputcfg::SQUARE}, {"TRIANGLE", inputcfg::TRIANGLE},
+        {"L1", inputcfg::L1}, {"R1", inputcfg::R1}, {"L2", inputcfg::L2}, {"R2", inputcfg::R2}, {"L3", inputcfg::L3},
+        {"R3", inputcfg::R3}, {"SELECT", inputcfg::SELECT}, {"START", inputcfg::START}};
+    const float x0 = x, gap = size * 0.25f;
+    for (const char* p = names; *p;) {
+        const char* e = strchr(p, ' ');
+        const std::string word = e ? std::string(p, e) : std::string(p);
+        p = e ? e + 1 : p + word.size();
+        if (x > x0) x += gap;
+        bool icon = false;
+        for (const auto& k : kControls)
+            if (word == k.name) {
+                const glyphs::Glyph g = buttons::glyph(k.c, style);
+                x += dl ? glyphs::draw_at(dl, F.black, F.semi, x, cy, size * 0.62f, g) : glyphs::width(F.semi, size * 0.62f, g);
+                icon = true;
+            }
+        if (icon) continue;
+        if (dl) text(dl, F.semi, size, ImVec2(x, std::floor(cy - size * 0.62f + 0.5f)), col, word);
+        x += text_w(F.semi, size, word.c_str());
     }
+    return x - x0;
 }
 // hints right-aligned at (right, cy): returns the left end
-float hints(ImDrawList* dl, float right, float cy, float S, std::initializer_list<std::pair<char, const char*>> items) {
+float hints(ImDrawList* dl, float right, float cy, float S, std::initializer_list<std::pair<const char*, const char*>> items) {
+    const glyphs::Style style = buttons::style();
     float x = right;
     for (auto it = std::rbegin(items); it != std::rend(items); ++it) {
         const float tw = text_w(F.semi, 17 * S, it->second);
         x -= tw;
         text(dl, F.semi, 17 * S, ImVec2(x, cy - 11 * S), INK, it->second);
+        x -= 8 * S + keys(nullptr, 0, cy, 19 * S, INK, it->first, style);
+        keys(dl, x, cy, 19 * S, INK, it->first, style);
         x -= 20 * S;
-        button_icon(dl, ImVec2(x, cy), 12 * S, it->first);
-        x -= 32 * S;
     }
     return x;
 }
@@ -631,7 +655,7 @@ void draw_dialog_locked(ImDrawList* dl, float W, float H) {   // requires g_m
         snprintf(cnt, sizeof(cnt), "%d / %d", s.sel + 1, n);
         text(dl, F.medium, 16 * S, ImVec2(a.x + 30 * S, fy - 10 * S), GREY, cnt);
     }
-    hints(dl, b.x - 30 * S, fy, S, {{'x', "Select"}, {'o', "Back"}});
+    hints(dl, b.x - 30 * S, fy, S, {{"CROSS", "Select"}, {"CIRCLE", "Back"}});
     if (s.asking && n) {
         const char* q = s.mode == SaveMode::Delete ? "Delete this data?" : "Do you want to overwrite the saved data?";
         draw_box(dl, W, H, S, q, &s.items[s.sel], true, s.answer);
@@ -846,9 +870,9 @@ void draw_bar_locked(ImDrawList* dl, float W, float H) {   // requires g_m
     const float hs = 13 * S, hy = (L.r2 + L.r3) / 2;
     dl->PushClipRect(ImVec2(L.l, L.r2), ImVec2(L.cr - 6 * S, L.r3), true);
     float hx = L.l + 12 * S;
+    const glyphs::Style style = buttons::style();
     for (const auto& [key, what] : kHints) {
-        cap_text(dl, hs, hx, hy, WHITE, key, S);
-        hx += cap_w(hs, key, S) + 6 * S;
+        hx += keys(dl, hx, hy, hs, WHITE, key, style) + 6 * S;
         text(dl, F.medium, hs, ImVec2(hx, std::floor(hy - hs * 0.62f + 0.5f)), IM_COL32(176, 176, 176, 255), what);
         hx += text_w(F.medium, hs, what) + 18 * S;
     }
@@ -1005,15 +1029,22 @@ void draw_photo_locked(ImDrawList* dl, float W, float H) {   // requires g_m
         {"SELECT", "next camera"}, {"R STICK", "turn chase cam"}};
     static const std::pair<const char*, const char*> kEnvKeys[] = {
         {"R", "reset value"}, {"H", "hide panel"}, {"ESC", "exit"}, {"TAB", "tab"}, {"F", "next camera"}, {"WHEEL", "scroll"}};
-    const auto* hint = p.environment ? p.keyboard ? kEnvKeys : kEnvPad : p.keyboard ? kKeys : kPad;
-    const int nh = (int)(p.environment ? p.keyboard ? std::size(kEnvKeys) : std::size(kEnvPad) : p.keyboard ? std::size(kKeys) : std::size(kPad)), lines = (nh + 1) / 2;
+    // (the keyboard's keys are fixed here, not the bindings: PK_* in host_sdl.cpp)
+    const bool kb = buttons::forced() ? buttons::style() == glyphs::KEYBOARD : p.keyboard;
+    const glyphs::Style style = buttons::pad_style();
+    const auto* hint = p.environment ? kb ? kEnvKeys : kEnvPad : kb ? kKeys : kPad;
+    const int nh = (int)(p.environment ? kb ? std::size(kEnvKeys) : std::size(kEnvPad) : kb ? std::size(kKeys) : std::size(kPad)), lines = (nh + 1) / 2;
     const float hs = 13 * S, lh = 17 * S, y1 = snap_px(y + lines * lh + 8 * S);
     cell_dark(dl, L.x0, y, L.x1, y1, S);
     for (int i = 0; i < nh; i++) {
         float hx = i % 2 ? (L.x0 + L.x1) / 2 + 4 * S : L.x0 + 12 * S;
         const float hy = y + 4 * S + lh * (i / 2 + 0.5f);
-        cap_text(dl, hs, hx, hy, WHITE, hint[i].first, S);
-        hx += cap_w(hs, hint[i].first, S) + 6 * S;
+        if (kb) {
+            cap_text(dl, hs, hx, hy, WHITE, hint[i].first, S);
+            hx += cap_w(hs, hint[i].first, S) + 6 * S;
+        } else {
+            hx += keys(dl, hx, hy, hs, WHITE, hint[i].first, style) + 6 * S;
+        }
         text(dl, F.medium, hs, ImVec2(hx, std::floor(hy - hs * 0.62f + 0.5f)), SOFT, hint[i].second);
     }
 }
@@ -3198,8 +3229,8 @@ Target g_target;
 std::unordered_map<ImTextureData*, SoftTex> g_texes;   // ImGui's textures (the font atlas): their pixels as ImGui keeps them
 u64 g_hash = 0, g_image_serial = 0;
 
-void imgui_init() {
-    ImGui::CreateContext();
+Fonts make_context() {   // a new Dear ImGui context, made the current one
+    ImGui::SetCurrentContext(ImGui::CreateContext());
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
@@ -3210,11 +3241,63 @@ void imgui_init() {
         c.FontDataOwnedByAtlas = false;
         return io.Fonts->AddFontFromMemoryTTF((void*)data, (int)size, 20.0f, &c);
     };
-    F.black = add(font_black_italic, font_black_italic_size);
-    F.semi = add(font_semibold_italic, font_semibold_italic_size);
-    F.medium = add(font_medium, font_medium_size);
+    return {add(font_black_italic, font_black_italic_size), add(font_semibold_italic, font_semibold_italic_size),
+            add(font_medium, font_medium_size)};
+}
+void imgui_init() { F = make_context(); }
+
+// the textures ImGui made, changed or dropped for this frame; true when any did
+bool update_textures(const ImDrawData* dd) {
+    bool changed = false;
+    if (dd->Textures)
+        for (ImTextureData* tex : *dd->Textures) {
+            if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates) {
+                SoftTex& st = g_texes[tex];
+                st = {tex->Width, tex->Height, (const u8*)tex->Pixels};   // (RGBA32, ImGui's default format)
+                tex->SetTexID((ImTextureID)(uintptr_t)&st);
+                tex->SetStatus(ImTextureStatus_OK);
+                changed = true;
+            } else if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames > 0) {
+                g_texes.erase(tex);
+                tex->SetTexID(ImTextureID_Invalid);
+                tex->SetStatus(ImTextureStatus_Destroyed);
+            }
+        }
+    return changed;
 }
 }  // namespace
+
+void draw_image(u32 w, u32 h, const ImageDraw& draw, std::vector<u32>& out) {
+    // (a context of its own: called by the renderer in the middle of a frame, on the thread frame() runs on)
+    static ImGuiContext* ctx = nullptr;
+    static Fonts fonts;
+    ImGuiContext* const prev = ImGui::GetCurrentContext();
+    if (!ctx) {
+        fonts = make_context();
+        ctx = ImGui::GetCurrentContext();
+    }
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2((float)w, (float)h);
+    io.DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    draw(ImGui::GetForegroundDrawList(), {fonts.black, fonts.semi});
+    ImGui::Render();
+    update_textures(ImGui::GetDrawData());
+    Target t;
+    t.w = w;
+    t.h = h;
+    t.px.assign((size_t)w * h, 0);
+    raster_lists(t, ImGui::GetDrawData(), nullptr, 0);
+    ImGui::SetCurrentContext(prev);
+    for (u32& p : t.px)
+        if (const u32 a = p >> 24; a && a < 255) {   // straight alpha
+            u32 v = a << 24;
+            for (int c = 0; c < 24; c += 8) v |= std::min(((p >> c & 255) * 255 + a / 2) / a, 255u) << c;
+            p = v;
+        }
+    out = std::move(t.px);
+}
 
 void toggle_fps() {
     const bool now_on = !g_fps_on.load();
@@ -3402,21 +3485,7 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     if (note_on && !dialog) draw_note_locked(dl, (float)win_w, (float)win_h);
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
-    bool tex_changed = false;
-    if (dd->Textures)
-        for (ImTextureData* tex : *dd->Textures) {
-            if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates) {
-                SoftTex& st = g_texes[tex];
-                st = {tex->Width, tex->Height, (const u8*)tex->Pixels};   // (RGBA32, ImGui's default format)
-                tex->SetTexID((ImTextureID)(uintptr_t)&st);
-                tex->SetStatus(ImTextureStatus_OK);
-                tex_changed = true;
-            } else if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames > 0) {
-                g_texes.erase(tex);
-                tex->SetTexID(ImTextureID_Invalid);
-                tex->SetStatus(ImTextureStatus_Destroyed);
-            }
-        }
+    const bool tex_changed = update_textures(dd);
     const u64 h = hash_draw_data(dd);
     if (h != g_hash || tex_changed || g_target.w != win_w || g_target.h != win_h) {
         g_target.w = win_w;

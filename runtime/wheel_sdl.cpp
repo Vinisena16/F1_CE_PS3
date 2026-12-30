@@ -9,6 +9,7 @@
 // Measured on a Thrustmaster TX (2026-11-11): a positive constant force along +x turns the wheel towards negative axis
 // values; only one process can own the effects (a second one waits in SDL_OpenHapticFromJoystick).
 #include "host.h"
+#include "buttons.h"
 #include "kernel.h"
 #include "wheel_config.h"
 #include "wheel_joys.h"
@@ -153,7 +154,10 @@ void close_wheel() {
     close_pedals();
     close_haptic();
     g_twins.close();
-    if (g_joy) SDL_CloseJoystick(g_joy);
+    if (g_joy) {
+        SDL_CloseJoystick(g_joy);
+        buttons::wheel_removed();
+    }
     g_joy = nullptr;
     g_joy_id = 0;
     std::lock_guard lk(g_mutex);
@@ -208,6 +212,7 @@ void open_wheel() {
           g_haptic ? "on" : g_cfg.ffb ? "unavailable" : "off", feat, g_cfg.range, g_cfg.lock, g_cfg.steer_axis,
           g_cfg.throttle.axis, g_cfg.brake.axis, g_cfg.clutch.axis);
     g_logged_none = false;
+    buttons::wheel_connected(g_cfg);
     open_pedals();
 }
 
@@ -255,6 +260,7 @@ void read_input() {
         w.hshifter = true;
         if (button(g_cfg.gears[g])) w.gear = g == 0 ? -1 : g;
     }
+    if (w.buttons || w.throttle > 0.5f || w.brake > 0.5f) buttons::used(buttons::WHEEL);
     std::lock_guard lk(g_mutex);
     g_input = w;
 }
